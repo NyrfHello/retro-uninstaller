@@ -162,3 +162,30 @@ fn tree_stays_in_current_subdir_after_delete_changes_sort_order() {
     assert!(!sub_a.join("big.dat").exists());
     assert!(sub_a.join("keep.dat").exists());
 }
+
+#[test]
+fn tui_requires_tty_and_tree_ascii_renders_in_pipe() {
+    let dir = TempDir::new().unwrap();
+    let app_dir = dir.path().join("workspace/demo");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(app_dir.join("file.bin"), vec![1u8; 256]).unwrap();
+
+    bin_cmd(dir.path())
+        .arg("tui")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interactive terminal"));
+
+    bin_cmd(dir.path())
+        .args(["tui", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--dry-run is not supported"));
+
+    bin_cmd(dir.path())
+        .args(["tree", app_dir.to_str().unwrap(), "--ascii"])
+        .write_stdin("e\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("file.bin"));
+}

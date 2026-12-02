@@ -37,6 +37,34 @@ pub fn run(cli: Cli) -> Result<()> {
     );
     let guard = SafetyGuard::new(&paths, &config);
     let runner = RealCommandRunner::from_paths(&paths);
+
+    // Avoid holding stdin/stdout locks across full-screen TUI mode
+    let launches_tui = match &cli.command {
+        None | Some(Command::Tui { .. }) => true,
+        Some(Command::Tree { ascii, .. }) => {
+            !*ascii
+                && !cli.opts.dry_run
+                && !cli.opts.yes
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+        }
+        _ => false,
+    };
+    if launches_tui {
+        let mut empty_in = std::io::empty();
+        let mut sink_out = std::io::sink();
+        return run_with_io(
+            cli,
+            &paths,
+            &config,
+            &guard,
+            &runner,
+            palette,
+            &mut empty_in,
+            &mut sink_out,
+        );
+    }
+
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
@@ -76,13 +104,15 @@ pub fn run_with_io<R: BufRead, W: Write>(
     };
 
     match cli.command {
-        Command::Purge { pkg, skip_native } => {
+        None => commands::tui::execute(None, &mut ctx),
+        Some(Command::Tui { target }) => commands::tui::execute(target.as_deref(), &mut ctx),
+        Some(Command::Purge { pkg, skip_native }) => {
             commands::purge::execute(&pkg, skip_native, &mut ctx)
         }
-        Command::Tree { target } => commands::tree::execute(&target, &mut ctx),
-        Command::Scan { orphans } => commands::scan::execute(orphans, &mut ctx),
-        Command::Clean { target } => commands::clean::execute(target.as_deref(), &mut ctx),
-        Command::Restore { file } => commands::restore::execute(&file, &mut ctx),
-        Command::Version => commands::version::execute(&mut ctx),
+        Some(Command::Tree { target, ascii }) => commands::tree::execute(&target, ascii, &mut ctx),
+        Some(Command::Scan { orphans }) => commands::scan::execute(orphans, &mut ctx),
+        Some(Command::Clean { target }) => commands::clean::execute(target.as_deref(), &mut ctx),
+        Some(Command::Restore { file }) => commands::restore::execute(&file, &mut ctx),
+        Some(Command::Version) => commands::version::execute(&mut ctx),
     }
 }

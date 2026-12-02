@@ -1,4 +1,4 @@
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backup;
@@ -19,7 +19,7 @@ enum TreeTarget {
     },
 }
 
-fn looks_like_path(raw: &str) -> bool {
+pub(crate) fn looks_like_path(raw: &str) -> bool {
     raw.contains('/')
         || raw == "."
         || raw == ".."
@@ -29,7 +29,7 @@ fn looks_like_path(raw: &str) -> bool {
         || raw.starts_with("~/")
 }
 
-fn resolve_fs_path(raw: &str, ctx_paths: &crate::paths::SystemPaths) -> Result<PathBuf> {
+pub(crate) fn resolve_fs_path(raw: &str, ctx_paths: &crate::paths::SystemPaths) -> Result<PathBuf> {
     let expanded = ctx_paths.expand_tilde(raw);
     let abs = if expanded.is_absolute() {
         expanded
@@ -48,7 +48,19 @@ fn build_tree(target: &TreeTarget, ctx_paths: &crate::paths::SystemPaths) -> Res
     }
 }
 
-pub fn execute<R: BufRead, W: Write>(target: &str, ctx: &mut AppContext<'_, R, W>) -> Result<()> {
+pub fn execute<R: BufRead, W: Write>(
+    target: &str,
+    ascii: bool,
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<()> {
+    if !ascii
+        && !ctx.opts.dry_run
+        && !ctx.opts.yes
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        return crate::commands::tui::execute_with_hint(Some(target), true, ctx);
+    }
     ctx.printer.banner("RETRO-UNINSTALLER DISKTREE")?;
 
     let tree_target = if looks_like_path(target) {

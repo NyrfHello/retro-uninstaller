@@ -69,6 +69,11 @@ pub struct GlobalOpts {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Launch interactive ncdu-style TUI explorer & uninstaller (default if no command given)
+    Tui {
+        /// Optional directory path or package name to open
+        target: Option<String>,
+    },
     /// Uninstall software and purge all lingering data/config/cache
     Purge {
         /// Package or application name to purge
@@ -77,10 +82,13 @@ pub enum Command {
         #[arg(long = "skip-native")]
         skip_native: bool,
     },
-    /// Render an interactive DiskTree of package or directory weight
+    /// Render an interactive DiskTree (TUI in terminal, ASCII with --ascii/--dry-run)
     Tree {
         /// Package name or directory path to analyze
         target: String,
+        /// Force static ASCII tree output instead of full-screen TUI
+        #[arg(long = "ascii")]
+        ascii: bool,
     },
     /// Scan system for orphaned packages, broken configs, and dead links
     Scan {
@@ -106,14 +114,14 @@ pub enum Command {
 #[command(
     name = "retro-uninstaller",
     version,
-    about = "The deep, residual-hunting uninstaller & DiskTree analyzer for the Linux terminal"
+    about = "The deep, residual-hunting uninstaller & ncdu-style DiskTree explorer for Linux"
 )]
 pub struct Cli {
     #[command(flatten)]
     pub opts: GlobalOpts,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[cfg(test)]
@@ -139,7 +147,7 @@ mod tests {
         assert!(cli.opts.deep);
         assert_eq!(cli.opts.color, Some(ColorChoice::Amber));
         match cli.command {
-            Command::Purge { pkg, skip_native } => {
+            Some(Command::Purge { pkg, skip_native }) => {
                 assert_eq!(pkg, "discord");
                 assert!(!skip_native);
             }
@@ -153,6 +161,18 @@ mod tests {
             Cli::try_parse_from(["retro-uninstaller", "-c", "cyan", "scan", "--orphans"]).unwrap();
 
         assert_eq!(cli.opts.color, Some(ColorChoice::Cyber));
-        assert!(matches!(cli.command, Command::Scan { orphans: true }));
+        assert!(matches!(cli.command, Some(Command::Scan { orphans: true })));
+    }
+
+    #[test]
+    fn parses_no_subcommand_as_none_for_tui_launch() {
+        let cli = Cli::try_parse_from(["retro-uninstaller"]).unwrap();
+        assert!(cli.command.is_none());
+
+        let tui_cli = Cli::try_parse_from(["retro-uninstaller", "tui", "/tmp"]).unwrap();
+        assert!(matches!(
+            tui_cli.command,
+            Some(Command::Tui { target: Some(t) }) if t == "/tmp"
+        ));
     }
 }

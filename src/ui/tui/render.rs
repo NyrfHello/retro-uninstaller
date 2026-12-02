@@ -1,0 +1,813 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::config::ThemeName;
+use crate::disktree::size::format_bytes;
+use crate::ui::theme::Palette;
+use crate::ui::tui::model::{DisplayRow, GraphMode, Popup, SizeMode, TuiState, ViewTab};
+
+struct TuiTheme {
+    fg: Color,
+    accent: Color,
+    dim: Color,
+    warn: Color,
+    danger: Color,
+    sel_bg: Color,
+    sel_fg: Color,
+}
+
+impl TuiTheme {
+    fn from_palette(palette: &Palette) -> Self {
+        match palette.theme {
+            ThemeName::RetroGreen => Self {
+                fg: Color::Green,
+                accent: Color::LightGreen,
+                dim: Color::DarkGray,
+                warn: Color::Yellow,
+                danger: Color::LightRed,
+                sel_bg: Color::Green,
+                sel_fg: Color::Black,
+            },
+            ThemeName::Amber => Self {
+                fg: Color::Yellow,
+                accent: Color::LightYellow,
+                dim: Color::DarkGray,
+                warn: Color::LightRed,
+                danger: Color::Red,
+                sel_bg: Color::Yellow,
+                sel_fg: Color::Black,
+            },
+            ThemeName::Cyber => Self {
+                fg: Color::Cyan,
+                accent: Color::LightMagenta,
+                dim: Color::DarkGray,
+                warn: Color::Yellow,
+                danger: Color::LightRed,
+                sel_bg: Color::Cyan,
+                sel_fg: Color::Black,
+            },
+            ThemeName::Plain => Self {
+                fg: Color::Reset,
+                accent: Color::Reset,
+                dim: Color::Reset,
+                warn: Color::Reset,
+                danger: Color::Reset,
+                sel_bg: Color::Reset,
+                sel_fg: Color::Reset,
+            },
+        }
+    }
+
+    fn selected_style(&self, is_plain: bool) -> Style {
+        if is_plain {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .bg(self.sel_bg)
+                .fg(self.sel_fg)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+}
+
+pub fn draw(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    list_state: &mut ListState,
+    palette: &Palette,
+) {
+    let theme = TuiTheme::from_palette(palette);
+    let is_plain = palette.theme == ThemeName::Plain;
+    let area = frame.area();
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    draw_header(frame, chunks[0], state, &theme);
+    draw_breadcrumb(frame, chunks[1], state, &theme);
+
+    if state.fs_scanning && state.active_tab == ViewTab::Files {
+        draw_main_placeholder(frame, chunks[2], "Scanning filesystem...", &theme);
+        draw_fs_scanning_modal(frame, area, state, &theme);
+    } else if state.apps_scanning && state.active_tab == ViewTab::Apps {
+        draw_main_placeholder(
+            frame,
+            chunks[2],
+            "Scanning installed apps & residuals...",
+            &theme,
+        );
+        draw_apps_scanning_modal(frame, area, state, &theme);
+    } else {
+        draw_rows_list(frame, chunks[2], state, list_state, &theme, is_plain);
+    }
+
+    draw_footer(frame, chunks[3], state, &theme);
+    draw_popup(frame, area, state, &theme, is_plain);
+}
+
+fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+    let tab_files = if state.active_tab == ViewTab::Files {
+        "[Files]"
+    } else {
+        " Files "
+    };
+    let tab_apps = if state.active_tab == ViewTab::Apps {
+        "[Apps]"
+    } else {
+        " Apps "
+    };
+    let backup_flag = if state.auto_backup { "ON" } else { "OFF" };
+
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" retro-uninstaller v{} ", env!("CARGO_PKG_VERSION")),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{tab_files} {tab_apps}"),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                " | Sort: {} {} | {} | Backup: {backup_flag} | ? Help",
+                state.sort_field.label(),
+                state.sort_order.arrow(),
+                state.size_mode.label()
+            ),
+            Style::default().fg(theme.dim),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_breadcrumb(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+    let loc = match state.active_tab {
+        ViewTab::Files => state.paths.display_path(&state.current_dir_path()),
+        ViewTab::Apps => match &state.selected_app_name {
+            Some(name) => format!("Apps / {name}"),
+            None => "Installed Apps & Orphan Residuals".to_string(),
+        },
+    };
+    let mut spans = vec![Span::styled(
+        format!(" --- {loc} "),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if state.filter_active || !state.filter_query.is_empty() {
+        spans.push(Span::styled(
+            format!(" [/{}]", state.filter_query),
+            Style::default().fg(theme.warn),
+        ));
+    }
+    if !state.status_msg.is_empty() {
+        spans.push(Span::styled(
+            format!("  {}", state.status_msg),
+            Style::default().fg(theme.fg),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_main_placeholder(frame: &mut Frame<'_>, area: Rect, msg: &str, theme: &TuiTheme) {
+    let block = Block::default().borders(Borders::TOP | Borders::BOTTOM);
+    let p = Paragraph::new(msg)
+        .style(Style::default().fg(theme.dim))
+        .block(block);
+    frame.render_widget(p, area);
+}
+
+fn draw_rows_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    list_state: &mut ListState,
+    theme: &TuiTheme,
+    is_plain: bool,
+) {
+    let rows = state.visible_rows();
+    let max_size = rows
+        .iter()
+        .map(|r| match r {
+            DisplayRow::Parent => 0,
+            DisplayRow::FsChild { size_bytes, .. }
+            | DisplayRow::App {
+                total_bytes: size_bytes,
+                ..
+            }
+            | DisplayRow::AppArtifact { size_bytes, .. } => *size_bytes,
+        })
+        .max()
+        .unwrap_or(0);
+    let parent_total = state.current_total_bytes();
+
+    let items: Vec<ListItem<'_>> = if rows.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "  (empty)",
+            Style::default().fg(theme.dim),
+        ))]
+    } else {
+        rows.iter()
+            .map(|row| format_row(row, max_size, parent_total, state, theme))
+            .collect()
+    };
+
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::TOP | Borders::BOTTOM))
+        .highlight_style(theme.selected_style(is_plain));
+
+    if rows.is_empty() {
+        list_state.select(None);
+    } else {
+        list_state.select(Some(state.cursor.min(rows.len() - 1)));
+    }
+    frame.render_stateful_widget(list, area, list_state);
+}
+
+fn format_bar_and_pct(size: u64, max_sibling: u64, total: u64, mode: GraphMode) -> String {
+    let ratio_bar = if max_sibling > 0 {
+        (size as f64 / max_sibling as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = (ratio_bar * 10.0).round() as usize;
+    let empty = 10usize.saturating_sub(filled);
+    let bar = format!("[{}{}]", "#".repeat(filled), " ".repeat(empty));
+    let pct = if total > 0 {
+        format!("{:5.1}%", (size as f64 / total as f64) * 100.0)
+    } else {
+        "  0.0%".to_string()
+    };
+    match mode {
+        GraphMode::Both => format!("{bar} {pct} "),
+        GraphMode::Bar => format!("{bar} "),
+        GraphMode::Percent => format!("{pct} "),
+        GraphMode::None => String::new(),
+    }
+}
+
+fn format_mtime(secs: u64) -> String {
+    if secs == 0 {
+        return "---- -- --".to_string();
+    }
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+fn format_row<'a>(
+    row: &DisplayRow,
+    max_size: u64,
+    parent_total: u64,
+    state: &TuiState,
+    theme: &TuiTheme,
+) -> ListItem<'a> {
+    match row {
+        DisplayRow::Parent => ListItem::new(Line::from(vec![Span::styled(
+            "   .. (parent directory)",
+            Style::default().fg(theme.accent),
+        )])),
+        DisplayRow::FsChild {
+            name,
+            size_bytes,
+            item_count,
+            mtime_secs,
+            is_dir,
+            is_symlink,
+            is_cache,
+            read_error,
+            marked,
+            ..
+        } => {
+            let mark = if *marked { "*" } else { " " };
+            let flag = if *read_error {
+                "!"
+            } else if *is_symlink {
+                "@"
+            } else if *is_dir {
+                "/"
+            } else {
+                " "
+            };
+            let size_col = format!("{:>9}", format_bytes(*size_bytes));
+            let graph_col =
+                format_bar_and_pct(*size_bytes, max_size, parent_total, state.graph_mode);
+            let count_col = if state.show_counts {
+                format!("{:>7} ", item_count)
+            } else {
+                String::new()
+            };
+            let mtime_col = if state.show_mtime {
+                format!("{} ", format_mtime(*mtime_secs))
+            } else {
+                String::new()
+            };
+            let cache_badge = if *is_cache { " [cache]" } else { "" };
+            let name_style = if *read_error {
+                Style::default().fg(theme.danger)
+            } else if *is_dir {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{mark}{flag} "),
+                    Style::default().fg(if *marked { theme.warn } else { theme.dim }),
+                ),
+                Span::styled(format!("{size_col} "), Style::default().fg(theme.fg)),
+                Span::styled(graph_col, Style::default().fg(theme.fg)),
+                Span::styled(count_col, Style::default().fg(theme.dim)),
+                Span::styled(mtime_col, Style::default().fg(theme.dim)),
+                Span::styled(format!("{name}{cache_badge}"), name_style),
+            ]))
+        }
+        DisplayRow::App {
+            name,
+            manager,
+            is_orphan,
+            total_bytes,
+            artifact_count,
+            ..
+        } => {
+            let size_col = format!("{:>9}", format_bytes(*total_bytes));
+            let graph_col =
+                format_bar_and_pct(*total_bytes, max_size, parent_total, state.graph_mode);
+            let tag = if *is_orphan {
+                "[ORPHAN]".to_string()
+            } else {
+                format!("[{manager}]")
+            };
+            let tag_color = if *is_orphan { theme.warn } else { theme.fg };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("  {size_col} "), Style::default().fg(theme.fg)),
+                Span::styled(graph_col, Style::default().fg(theme.fg)),
+                Span::styled(format!("{tag:<16} "), Style::default().fg(tag_color)),
+                Span::styled(
+                    format!("{name} ({artifact_count} path(s))"),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+        }
+        DisplayRow::AppArtifact {
+            category,
+            path,
+            size_bytes,
+            marked,
+        } => {
+            let mark = if *marked { "*" } else { " " };
+            let size_col = format!("{:>9}", format_bytes(*size_bytes));
+            let graph_col =
+                format_bar_and_pct(*size_bytes, max_size, parent_total, state.graph_mode);
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{mark} "),
+                    Style::default().fg(if *marked { theme.warn } else { theme.dim }),
+                ),
+                Span::styled(format!("{size_col} "), Style::default().fg(theme.fg)),
+                Span::styled(graph_col, Style::default().fg(theme.fg)),
+                Span::styled(
+                    format!("{:<8} ", category.label()),
+                    Style::default().fg(theme.warn),
+                ),
+                Span::styled(
+                    state.paths.display_path(path),
+                    Style::default().fg(theme.fg),
+                ),
+            ]))
+        }
+    }
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+    let total_label = match state.size_mode {
+        SizeMode::DiskUsage => "Disk usage",
+        SizeMode::Apparent => "Apparent",
+    };
+    let line1 = Line::from(vec![Span::styled(
+        format!(
+            " {total_label}: {}  Apparent: {}  Items: {}  Marked: {}",
+            format_bytes(state.current_total_bytes()),
+            format_bytes(state.current_apparent_bytes()),
+            state.current_item_count(),
+            state.marked.len()
+        ),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let line2 = Line::from(vec![Span::styled(
+        " [↑↓/jk] Move  [Enter/l] Open  [h/←] Up  [s/n/C/M] Sort  [d] Del  [T] Cache  [Space] Mark  [Tab] Apps  [q] Quit",
+        Style::default().fg(theme.dim),
+    )]);
+    frame.render_widget(Paragraph::new(vec![line1, line2]), area);
+}
+
+fn draw_fs_scanning_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+    let spinner = ["|", "/", "-", "\\"][state.spinner_tick % 4];
+    let rect = centered_rect(72, 9, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(format!(" Scanning... [{spinner}] "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent));
+    let cur = state.paths.display_path(&state.fs_progress.current_path);
+    let text = vec![
+        Line::from(format!("Current: {cur}")),
+        Line::from(format!(
+            "Items: {}   Dirs: {}   Errors: {}",
+            state.fs_progress.items_scanned,
+            state.fs_progress.dirs_scanned,
+            state.fs_progress.errors
+        )),
+        Line::from(format!(
+            "Disk usage: {}   Apparent size: {}",
+            format_bytes(state.fs_progress.disk_bytes),
+            format_bytes(state.fs_progress.apparent_bytes)
+        )),
+        Line::from(""),
+        Line::styled("Esc: abort scan   q: quit", Style::default().fg(theme.dim)),
+    ];
+    let para = Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .block(block)
+        .style(Style::default().fg(theme.fg));
+    frame.render_widget(para, rect);
+}
+
+fn draw_apps_scanning_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+    let spinner = ["|", "/", "-", "\\"][state.spinner_tick % 4];
+    let rect = centered_rect(66, 8, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(format!(" Scanning Installed Apps & Residuals [{spinner}] "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent));
+    let text = vec![
+        Line::from(format!("Inspecting: {}", state.apps_progress.current_label)),
+        Line::from(format!(
+            "Progress: {}/{}",
+            state.apps_progress.scanned, state.apps_progress.total
+        )),
+        Line::from(""),
+        Line::styled("Esc: abort scan   q: quit", Style::default().fg(theme.dim)),
+    ];
+    let para = Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .block(block)
+        .style(Style::default().fg(theme.fg));
+    frame.render_widget(para, rect);
+}
+
+fn draw_popup(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    theme: &TuiTheme,
+    is_plain: bool,
+) {
+    match &state.popup {
+        Popup::None => {}
+        Popup::Help => {
+            let rect = centered_rect(76, 20, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(" ncdu + retro-uninstaller Keybinds ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent));
+            let lines = vec![
+                Line::styled(
+                    "Navigation",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from(
+                    "  ↑/k, ↓/j       Move cursor       PgUp/PgDn, ^/G  Page / Top / Bottom",
+                ),
+                Line::from("  Enter, →, l    Open dir / app    ←, h, Backspace Go up / parent"),
+                Line::from(
+                    "  ~              Jump to $HOME     /               Filter current list",
+                ),
+                Line::from("  Tab / u        Switch Files <-> Installed Apps & Residuals"),
+                Line::from(""),
+                Line::styled(
+                    "Sorting & Display (ncdu)",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from(
+                    "  s / n / C / M  Sort by Size / Name / Items / Mtime (press again to flip)",
+                ),
+                Line::from("  a              Toggle Disk vs Apparent size   t  Dirs before files"),
+                Line::from("  c / m / g / e  Toggle Counts / Mtime / Bar Graph / Hidden files"),
+                Line::from(""),
+                Line::styled(
+                    "Actions & Safety",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from("  Space          Mark / unmark item for batch delete"),
+                Line::from("  d              Delete selected / marked (with SafetyGuard + backup)"),
+                Line::from("  T              Trim cache dirs    p  Purge selected app (Apps tab)"),
+                Line::from(
+                    "  B              Toggle auto-backup b  Spawn $SHELL   r  Rescan   i  Info",
+                ),
+                Line::styled(
+                    "Press Esc, q, or ? to close",
+                    Style::default().fg(theme.dim),
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
+        Popup::Info(info) => {
+            let rect = centered_rect(74, 13, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(format!(" Info: {} ", info.title))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent));
+            let lines = vec![
+                Line::from(format!("Path:          {}", info.path)),
+                Line::from(format!("Type:          {}", info.kind)),
+                Line::from(format!("Disk usage:    {}", format_bytes(info.disk_usage))),
+                Line::from(format!(
+                    "Apparent size: {}",
+                    format_bytes(info.apparent_size)
+                )),
+                Line::from(format!("Items:         {}", info.item_count)),
+                Line::from(format!("Modified:      {}", format_mtime(info.mtime_secs))),
+                Line::from(format!("Safety:        {}", info.safelist_status)),
+                Line::from(""),
+                Line::styled("Press Esc or i to close", Style::default().fg(theme.dim)),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: true })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
+        Popup::ConfirmDelete {
+            title,
+            targets,
+            total_bytes,
+            confirm_yes,
+        } => {
+            let rect = centered_rect(76, 13, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(" Confirm Safe Deletion ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.warn));
+            let backup_str = if state.auto_backup { "ON" } else { "OFF" };
+            let preview = targets
+                .iter()
+                .take(3)
+                .map(|p| state.paths.display_path(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = if targets.len() > 3 {
+                format!(" (+{} more)", targets.len() - 3)
+            } else {
+                String::new()
+            };
+            let no_style = if !*confirm_yes {
+                theme.selected_style(is_plain)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let yes_style = if *confirm_yes {
+                theme.selected_style(is_plain)
+            } else {
+                Style::default().fg(theme.danger)
+            };
+            let lines = vec![
+                Line::from(format!("Delete {title} ({})?", format_bytes(*total_bytes))),
+                Line::styled(
+                    format!("Targets: {preview}{more}"),
+                    Style::default().fg(theme.dim),
+                ),
+                Line::from(format!(
+                    "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled(" [ No (cancel) ] ", no_style),
+                    Span::raw("   "),
+                    Span::styled(" [ Yes (delete) ] ", yes_style),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: true })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
+        Popup::ConfirmPurgeApp { app, confirm_yes } => {
+            let rect = centered_rect(76, 13, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(format!(" Purge Application: {} ", app.name))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.warn));
+            let backup_str = if state.auto_backup { "ON" } else { "OFF" };
+            let no_style = if !*confirm_yes {
+                theme.selected_style(is_plain)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let yes_style = if *confirm_yes {
+                theme.selected_style(is_plain)
+            } else {
+                Style::default().fg(theme.danger)
+            };
+            let pkg_note = if app.packages.is_empty() {
+                "Orphaned residual entries only".to_string()
+            } else {
+                let desc = app
+                    .packages
+                    .iter()
+                    .map(|p| format!("{}:{}", p.manager, p.canonical_id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Packages: {desc}")
+            };
+            let lines = vec![
+                Line::from(pkg_note),
+                Line::from(format!(
+                    "Matched paths: {} ({})",
+                    app.artifacts.len(),
+                    format_bytes(app.total_bytes)
+                )),
+                Line::from(format!(
+                    "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled(" [ No ] ", no_style),
+                    Span::raw("   "),
+                    Span::styled(" [ Yes, Purge ] ", yes_style),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: true })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
+        Popup::Notice {
+            title,
+            message,
+            is_error,
+        } => {
+            let rect = centered_rect(72, 11, area);
+            frame.render_widget(Clear, rect);
+            let border = if *is_error {
+                theme.danger
+            } else {
+                theme.accent
+            };
+            let block = Block::default()
+                .title(format!(" {title} "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border));
+            let lines = vec![
+                Line::from(message.as_str()),
+                Line::from(""),
+                Line::styled(
+                    "Press Enter or Esc to continue",
+                    Style::default().fg(theme.dim),
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: true })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
+    }
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width
+        .min(area.width.saturating_sub(2).max(1))
+        .min(area.width);
+    let h = height
+        .min(area.height.saturating_sub(2).max(1))
+        .min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ThemeName;
+    use crate::paths::SystemPaths;
+    use crate::ui::tui::model::ViewTab;
+    use crate::ui::tui::scanner_bg::FsNode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
+
+    #[test]
+    fn renders_scanning_screen_and_file_browser_in_test_backend() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_progress.items_scanned = 42;
+        st.fs_progress.current_path = paths.home.join(".config");
+
+        let backend = TestBackend::new(100, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        let pal = Palette::new(ThemeName::RetroGreen);
+        let mut ls = ListState::default();
+
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let buf_str = format!("{:?}", term.backend().buffer());
+        assert!(buf_str.contains("Scanning"));
+        assert!(buf_str.contains("42"));
+
+        st.fs_scanning = false;
+        st.fs_tree = Some(FsNode {
+            name: "home".into(),
+            path: paths.home.clone(),
+            apparent_size: 2048,
+            disk_usage: 4096,
+            item_count: 2,
+            mtime_secs: 0,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![FsNode {
+                name: "big-cache".into(),
+                path: paths.home.join("big-cache"),
+                apparent_size: 2048,
+                disk_usage: 4096,
+                item_count: 1,
+                mtime_secs: 0,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: true,
+                read_error: false,
+                children: vec![],
+            }],
+        });
+
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let browser_str = format!("{:?}", term.backend().buffer());
+        assert!(browser_str.contains("big-cache"));
+        assert!(browser_str.contains("4.0 KB"));
+    }
+}

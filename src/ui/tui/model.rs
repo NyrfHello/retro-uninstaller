@@ -1,0 +1,1499 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use crate::disktree::size::path_size;
+use crate::paths::SystemPaths;
+use crate::safety::SafetyGuard;
+use crate::scanner::ArtifactCategory;
+use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewTab {
+    Files,
+    Apps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortField {
+    Size,
+    Name,
+    Items,
+    Mtime,
+}
+
+impl SortField {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Size => "Size",
+            Self::Name => "Name",
+            Self::Items => "Items",
+            Self::Mtime => "Mtime",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Desc,
+    Asc,
+}
+
+impl SortOrder {
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Self::Desc => "↓",
+            Self::Asc => "↑",
+        }
+    }
+
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::Desc => Self::Asc,
+            Self::Asc => Self::Desc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeMode {
+    DiskUsage,
+    Apparent,
+}
+
+impl SizeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DiskUsage => "Disk",
+            Self::Apparent => "Apparent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphMode {
+    Both,
+    Bar,
+    Percent,
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub enum DisplayRow {
+    Parent,
+    FsChild {
+        name: String,
+        path: PathBuf,
+        size_bytes: u64,
+        item_count: u64,
+        mtime_secs: u64,
+        is_dir: bool,
+        is_symlink: bool,
+        is_hidden: bool,
+        is_cache: bool,
+        read_error: bool,
+        marked: bool,
+    },
+    App {
+        name: String,
+        manager: String,
+        is_orphan: bool,
+        total_bytes: u64,
+        artifact_count: usize,
+        marked: bool,
+    },
+    AppArtifact {
+        category: ArtifactCategory,
+        path: PathBuf,
+        size_bytes: u64,
+        marked: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemInfo {
+    pub title: String,
+    pub path: String,
+    pub apparent_size: u64,
+    pub disk_usage: u64,
+    pub item_count: u64,
+    pub mtime_secs: u64,
+    pub kind: String,
+    pub safelist_status: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Popup {
+    None,
+    Help,
+    Info(ItemInfo),
+    ConfirmDelete {
+        title: String,
+        targets: Vec<PathBuf>,
+        total_bytes: u64,
+        confirm_yes: bool,
+    },
+    ConfirmPurgeApp {
+        app: AppFootprint,
+        confirm_yes: bool,
+    },
+    Notice {
+        title: String,
+        message: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum TuiEffect {
+    None,
+    Quit,
+    CancelScan,
+    StartFsScan(PathBuf),
+    StartAppsScan,
+    ExecuteDelete {
+        targets: Vec<PathBuf>,
+        label: String,
+        backup: bool,
+    },
+    ExecutePurgeApp {
+        app: AppFootprint,
+        backup: bool,
+    },
+    SpawnShell(PathBuf),
+}
+
+pub struct TuiState {
+    pub active_tab: ViewTab,
+    pub scan_root: PathBuf,
+    pub fs_tree: Option<FsNode>,
+    pub fs_trail: Vec<PathBuf>,
+    pub fs_cursor_history: Vec<usize>,
+    pub fs_scanning: bool,
+    pub fs_progress: ScanProgress,
+    pub apps: Vec<AppFootprint>,
+    pub selected_app_name: Option<String>,
+    pub apps_cursor_saved: usize,
+    pub apps_scanning: bool,
+    pub apps_loaded: bool,
+    pub apps_progress: AppsScanProgress,
+    pub cursor: usize,
+    pub sort_field: SortField,
+    pub sort_order: SortOrder,
+    pub size_mode: SizeMode,
+    pub graph_mode: GraphMode,
+    pub dirs_first: bool,
+    pub show_counts: bool,
+    pub show_mtime: bool,
+    pub show_hidden: bool,
+    pub auto_backup: bool,
+    pub marked: BTreeSet<PathBuf>,
+    pub filter_active: bool,
+    pub filter_query: String,
+    pub popup: Popup,
+    pub status_msg: String,
+    pub paths: SystemPaths,
+    pub spinner_tick: usize,
+}
+
+impl TuiState {
+    pub fn new(
+        scan_root: PathBuf,
+        initial_tab: ViewTab,
+        auto_backup: bool,
+        paths: SystemPaths,
+    ) -> Self {
+        Self {
+            active_tab: initial_tab,
+            scan_root,
+            fs_tree: None,
+            fs_trail: Vec::new(),
+            fs_cursor_history: Vec::new(),
+            fs_scanning: initial_tab == ViewTab::Files,
+            fs_progress: ScanProgress::default(),
+            apps: Vec::new(),
+            selected_app_name: None,
+            apps_cursor_saved: 0,
+            apps_scanning: initial_tab == ViewTab::Apps,
+            apps_loaded: false,
+            apps_progress: AppsScanProgress::default(),
+            cursor: 0,
+            sort_field: SortField::Size,
+            sort_order: SortOrder::Desc,
+            size_mode: SizeMode::DiskUsage,
+            graph_mode: GraphMode::Both,
+            dirs_first: false,
+            show_counts: true,
+            show_mtime: false,
+            show_hidden: true,
+            auto_backup,
+            marked: BTreeSet::new(),
+            filter_active: false,
+            filter_query: String::new(),
+            popup: Popup::None,
+            status_msg: String::new(),
+            paths,
+            spinner_tick: 0,
+        }
+    }
+
+    fn node_size(&self, node: &FsNode) -> u64 {
+        match self.size_mode {
+            SizeMode::DiskUsage => node.disk_usage,
+            SizeMode::Apparent => node.apparent_size,
+        }
+    }
+
+    fn lookup_fs_node<'a>(node: &'a FsNode, target: &PathBuf) -> Option<&'a FsNode> {
+        if &node.path == target {
+            return Some(node);
+        }
+        if target.starts_with(&node.path) {
+            for child in &node.children {
+                if let Some(found) = Self::lookup_fs_node(child, target) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn size_for_path(&self, path: &PathBuf) -> u64 {
+        if let Some(ref tree) = self.fs_tree
+            && let Some(node) = Self::lookup_fs_node(tree, path)
+        {
+            return self.node_size(node);
+        }
+        for app in &self.apps {
+            if let Some(art) = app.artifacts.iter().find(|a| &a.path == path) {
+                return art.size_bytes;
+            }
+        }
+        path_size(path)
+    }
+
+    pub fn current_fs_node(&self) -> Option<&FsNode> {
+        let mut cur = self.fs_tree.as_ref()?;
+        for p in &self.fs_trail {
+            cur = cur.children.iter().find(|c| &c.path == p)?;
+        }
+        Some(cur)
+    }
+
+    pub fn current_dir_path(&self) -> PathBuf {
+        self.current_fs_node()
+            .map(|n| n.path.clone())
+            .unwrap_or_else(|| self.scan_root.clone())
+    }
+
+    pub fn current_total_bytes(&self) -> u64 {
+        match self.active_tab {
+            ViewTab::Files => self
+                .current_fs_node()
+                .map(|n| self.node_size(n))
+                .unwrap_or(0),
+            ViewTab::Apps => {
+                if let Some(ref app_name) = self.selected_app_name {
+                    self.apps
+                        .iter()
+                        .find(|a| &a.name == app_name)
+                        .map(|a| a.total_bytes)
+                        .unwrap_or(0)
+                } else {
+                    self.apps.iter().map(|a| a.total_bytes).sum()
+                }
+            }
+        }
+    }
+
+    pub fn current_apparent_bytes(&self) -> u64 {
+        match self.active_tab {
+            ViewTab::Files => self.current_fs_node().map(|n| n.apparent_size).unwrap_or(0),
+            ViewTab::Apps => self.current_total_bytes(),
+        }
+    }
+
+    pub fn current_item_count(&self) -> u64 {
+        match self.active_tab {
+            ViewTab::Files => self.current_fs_node().map(|n| n.item_count).unwrap_or(0),
+            ViewTab::Apps => {
+                if let Some(ref app_name) = self.selected_app_name {
+                    self.apps
+                        .iter()
+                        .find(|a| &a.name == app_name)
+                        .map(|a| a.artifacts.len() as u64)
+                        .unwrap_or(0)
+                } else {
+                    self.apps.len() as u64
+                }
+            }
+        }
+    }
+
+    pub fn visible_rows(&self) -> Vec<DisplayRow> {
+        let filter_lower = self.filter_query.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+
+        match self.active_tab {
+            ViewTab::Files => {
+                if !self.fs_trail.is_empty() {
+                    rows.push(DisplayRow::Parent);
+                }
+                let Some(node) = self.current_fs_node() else {
+                    return rows;
+                };
+                let mut children: Vec<&FsNode> = node
+                    .children
+                    .iter()
+                    .filter(|c| self.show_hidden || !c.is_hidden)
+                    .filter(|c| {
+                        filter_lower.is_empty()
+                            || c.name.to_ascii_lowercase().contains(&filter_lower)
+                    })
+                    .collect();
+
+                children.sort_by(|a, b| {
+                    if self.dirs_first && a.is_dir != b.is_dir {
+                        return b.is_dir.cmp(&a.is_dir);
+                    }
+                    let primary = match self.sort_field {
+                        SortField::Size => self.node_size(a).cmp(&self.node_size(b)),
+                        SortField::Name => a
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase()),
+                        SortField::Items => a.item_count.cmp(&b.item_count),
+                        SortField::Mtime => a.mtime_secs.cmp(&b.mtime_secs),
+                    };
+                    let ordered = match self.sort_order {
+                        SortOrder::Asc => primary,
+                        SortOrder::Desc => primary.reverse(),
+                    };
+                    ordered.then_with(|| a.name.cmp(&b.name))
+                });
+
+                for c in children {
+                    rows.push(DisplayRow::FsChild {
+                        name: c.name.clone(),
+                        path: c.path.clone(),
+                        size_bytes: self.node_size(c),
+                        item_count: c.item_count,
+                        mtime_secs: c.mtime_secs,
+                        is_dir: c.is_dir,
+                        is_symlink: c.is_symlink,
+                        is_hidden: c.is_hidden,
+                        is_cache: c.is_cache,
+                        read_error: c.read_error,
+                        marked: self.marked.contains(&c.path),
+                    });
+                }
+            }
+            ViewTab::Apps => {
+                if let Some(ref app_name) = self.selected_app_name {
+                    rows.push(DisplayRow::Parent);
+                    if let Some(app) = self.apps.iter().find(|a| &a.name == app_name) {
+                        let mut arts: Vec<_> = app
+                            .artifacts
+                            .iter()
+                            .filter(|a| {
+                                filter_lower.is_empty()
+                                    || a.path
+                                        .to_string_lossy()
+                                        .to_ascii_lowercase()
+                                        .contains(&filter_lower)
+                            })
+                            .collect();
+                        arts.sort_by(|a, b| {
+                            let ord = match self.sort_field {
+                                SortField::Name => a
+                                    .path
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.path.to_string_lossy().to_ascii_lowercase()),
+                                _ => a.size_bytes.cmp(&b.size_bytes),
+                            };
+                            let directed = match self.sort_order {
+                                SortOrder::Asc => ord,
+                                SortOrder::Desc => ord.reverse(),
+                            };
+                            directed.then_with(|| a.path.cmp(&b.path))
+                        });
+                        for a in arts {
+                            rows.push(DisplayRow::AppArtifact {
+                                category: a.category,
+                                path: a.path.clone(),
+                                size_bytes: a.size_bytes,
+                                marked: self.marked.contains(&a.path),
+                            });
+                        }
+                    }
+                } else {
+                    let mut list: Vec<&AppFootprint> = self
+                        .apps
+                        .iter()
+                        .filter(|a| {
+                            filter_lower.is_empty()
+                                || a.name.to_ascii_lowercase().contains(&filter_lower)
+                        })
+                        .collect();
+                    list.sort_by(|a, b| {
+                        let ord = match self.sort_field {
+                            SortField::Name => a
+                                .name
+                                .to_ascii_lowercase()
+                                .cmp(&b.name.to_ascii_lowercase()),
+                            SortField::Items => a.artifacts.len().cmp(&b.artifacts.len()),
+                            _ => a.total_bytes.cmp(&b.total_bytes),
+                        };
+                        let directed = match self.sort_order {
+                            SortOrder::Asc => ord,
+                            SortOrder::Desc => ord.reverse(),
+                        };
+                        directed.then_with(|| a.name.cmp(&b.name))
+                    });
+                    for a in list {
+                        rows.push(DisplayRow::App {
+                            name: a.name.clone(),
+                            manager: a.manager.clone(),
+                            is_orphan: a.is_orphan,
+                            total_bytes: a.total_bytes,
+                            artifact_count: a.artifacts.len(),
+                            marked: false,
+                        });
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    pub fn clamp_cursor(&mut self) {
+        let len = self.visible_rows().len();
+        if len == 0 {
+            self.cursor = 0;
+        } else if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+    }
+
+    pub fn remove_deleted_paths(&mut self, deleted: &[PathBuf]) {
+        for p in deleted {
+            self.marked.remove(p);
+        }
+        if let Some(ref tree) = self.fs_tree
+            && deleted.iter().any(|d| tree.path.starts_with(d))
+        {
+            self.fs_tree = None;
+            self.fs_trail.clear();
+            self.fs_cursor_history.clear();
+        } else if let Some(ref mut tree) = self.fs_tree {
+            prune_fs_node(tree, deleted);
+        }
+        while !self.fs_trail.is_empty() && self.current_fs_node().is_none() {
+            self.fs_trail.pop();
+        }
+        for app in &mut self.apps {
+            app.artifacts
+                .retain(|a| !deleted.iter().any(|d| a.path.starts_with(d)));
+            app.total_bytes = app
+                .artifacts
+                .iter()
+                .fold(0u64, |acc, a| acc.saturating_add(a.size_bytes));
+        }
+        self.apps
+            .retain(|a| !a.artifacts.is_empty() || !a.packages.is_empty());
+        if let Some(ref sel) = self.selected_app_name
+            && !self.apps.iter().any(|a| &a.name == sel)
+        {
+            self.selected_app_name = None;
+        }
+        self.clamp_cursor();
+    }
+
+    pub fn mark_app_packages_uninstalled(&mut self, app_name: &str) {
+        if let Some(app) = self.apps.iter_mut().find(|a| a.name == app_name) {
+            app.packages.clear();
+            app.manager = "orphan".into();
+            app.is_orphan = true;
+        }
+    }
+
+    pub fn remove_purged_app(&mut self, app_name: &str, deleted_paths: &[PathBuf]) {
+        self.remove_deleted_paths(deleted_paths);
+        self.apps.retain(|a| a.name != app_name);
+        if self.selected_app_name.as_deref() == Some(app_name) {
+            self.selected_app_name = None;
+        }
+        self.clamp_cursor();
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent, guard: &SafetyGuard) -> TuiEffect {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return TuiEffect::Quit;
+        }
+
+        if self.fs_scanning || self.apps_scanning {
+            return match key.code {
+                KeyCode::Esc => TuiEffect::CancelScan,
+                KeyCode::Char('q') => TuiEffect::Quit,
+                _ => TuiEffect::None,
+            };
+        }
+
+        if !matches!(self.popup, Popup::None) {
+            return self.handle_popup_key(key);
+        }
+
+        if self.filter_active {
+            return self.handle_filter_key(key);
+        }
+
+        let rows = self.visible_rows();
+        let row_count = rows.len();
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('u') => {
+                    self.cursor = self.cursor.saturating_sub(10);
+                    TuiEffect::None
+                }
+                KeyCode::Char('d') => {
+                    if row_count > 0 {
+                        self.cursor = (self.cursor + 10).min(row_count - 1);
+                    }
+                    TuiEffect::None
+                }
+                _ => TuiEffect::None,
+            };
+        }
+
+        match key.code {
+            KeyCode::Char('q') => TuiEffect::Quit,
+            KeyCode::Char('?') => {
+                self.popup = Popup::Help;
+                TuiEffect::None
+            }
+            KeyCode::Tab | KeyCode::Char('u') => self.toggle_tab(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                TuiEffect::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if row_count > 0 && self.cursor + 1 < row_count {
+                    self.cursor += 1;
+                }
+                TuiEffect::None
+            }
+            KeyCode::PageUp => {
+                self.cursor = self.cursor.saturating_sub(10);
+                TuiEffect::None
+            }
+            KeyCode::PageDown => {
+                if row_count > 0 {
+                    self.cursor = (self.cursor + 10).min(row_count - 1);
+                }
+                TuiEffect::None
+            }
+            KeyCode::Home | KeyCode::Char('^') => {
+                self.cursor = 0;
+                TuiEffect::None
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if row_count > 0 {
+                    self.cursor = row_count - 1;
+                }
+                TuiEffect::None
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter_selected(&rows),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Char('<') => {
+                self.go_up()
+            }
+            KeyCode::Char('~') => {
+                self.active_tab = ViewTab::Files;
+                self.fs_trail.clear();
+                self.fs_cursor_history.clear();
+                self.marked.clear();
+                self.filter_query.clear();
+                self.filter_active = false;
+                self.cursor = 0;
+                self.scan_root = self.paths.home.clone();
+                self.fs_scanning = true;
+                TuiEffect::StartFsScan(self.scan_root.clone())
+            }
+            KeyCode::Char('/') => {
+                self.filter_active = true;
+                TuiEffect::None
+            }
+            KeyCode::Char('s') => {
+                self.toggle_sort(SortField::Size, SortOrder::Desc);
+                TuiEffect::None
+            }
+            KeyCode::Char('n') => {
+                self.toggle_sort(SortField::Name, SortOrder::Asc);
+                TuiEffect::None
+            }
+            KeyCode::Char('C') => {
+                self.toggle_sort(SortField::Items, SortOrder::Desc);
+                TuiEffect::None
+            }
+            KeyCode::Char('M') => {
+                self.toggle_sort(SortField::Mtime, SortOrder::Desc);
+                TuiEffect::None
+            }
+            KeyCode::Char('t') => {
+                self.dirs_first = !self.dirs_first;
+                self.clamp_cursor();
+                TuiEffect::None
+            }
+            KeyCode::Char('a') => {
+                self.size_mode = match self.size_mode {
+                    SizeMode::DiskUsage => SizeMode::Apparent,
+                    SizeMode::Apparent => SizeMode::DiskUsage,
+                };
+                self.clamp_cursor();
+                TuiEffect::None
+            }
+            KeyCode::Char('c') => {
+                self.show_counts = !self.show_counts;
+                TuiEffect::None
+            }
+            KeyCode::Char('m') => {
+                self.show_mtime = !self.show_mtime;
+                TuiEffect::None
+            }
+            KeyCode::Char('g') => {
+                self.graph_mode = match self.graph_mode {
+                    GraphMode::Both => GraphMode::Bar,
+                    GraphMode::Bar => GraphMode::Percent,
+                    GraphMode::Percent => GraphMode::None,
+                    GraphMode::None => GraphMode::Both,
+                };
+                TuiEffect::None
+            }
+            KeyCode::Char('e') => {
+                self.show_hidden = !self.show_hidden;
+                self.clamp_cursor();
+                TuiEffect::None
+            }
+            KeyCode::Char('B') => {
+                self.auto_backup = !self.auto_backup;
+                self.status_msg = format!(
+                    "Auto-backup {}",
+                    if self.auto_backup { "ON" } else { "OFF" }
+                );
+                TuiEffect::None
+            }
+            KeyCode::Char(' ') => {
+                if let Some(row) = rows.get(self.cursor) {
+                    let path_opt = match row {
+                        DisplayRow::FsChild { path, .. } | DisplayRow::AppArtifact { path, .. } => {
+                            Some(path.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(p) = path_opt {
+                        if !self.marked.remove(&p) {
+                            self.marked.insert(p);
+                        }
+                        if self.cursor + 1 < row_count {
+                            self.cursor += 1;
+                        }
+                    }
+                }
+                TuiEffect::None
+            }
+            KeyCode::Char('i') => {
+                self.open_info(&rows, guard);
+                TuiEffect::None
+            }
+            KeyCode::Char('d') => {
+                self.prepare_delete(&rows, guard);
+                TuiEffect::None
+            }
+            KeyCode::Char('T') => {
+                self.prepare_trim_cache(guard);
+                TuiEffect::None
+            }
+            KeyCode::Char('p') => {
+                self.prepare_purge_app(&rows);
+                TuiEffect::None
+            }
+            KeyCode::Char('r') => self.refresh_current(),
+            KeyCode::Char('b') => TuiEffect::SpawnShell(self.current_dir_path()),
+            _ => TuiEffect::None,
+        }
+    }
+
+    fn handle_popup_key(&mut self, key: KeyEvent) -> TuiEffect {
+        match &mut self.popup {
+            Popup::None => TuiEffect::None,
+            Popup::Help | Popup::Info(_) | Popup::Notice { .. } => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc
+                        | KeyCode::Enter
+                        | KeyCode::Char('q')
+                        | KeyCode::Char('?')
+                        | KeyCode::Char('i')
+                ) {
+                    self.popup = Popup::None;
+                }
+                TuiEffect::None
+            }
+            Popup::ConfirmDelete {
+                title,
+                targets,
+                confirm_yes,
+                ..
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                    self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    self.auto_backup = !self.auto_backup;
+                    TuiEffect::None
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *confirm_yes = !*confirm_yes;
+                    TuiEffect::None
+                }
+                KeyCode::Char('y') => {
+                    let eff = TuiEffect::ExecuteDelete {
+                        targets: targets.clone(),
+                        label: title.clone(),
+                        backup: self.auto_backup,
+                    };
+                    self.popup = Popup::None;
+                    eff
+                }
+                KeyCode::Enter => {
+                    if *confirm_yes {
+                        let eff = TuiEffect::ExecuteDelete {
+                            targets: targets.clone(),
+                            label: title.clone(),
+                            backup: self.auto_backup,
+                        };
+                        self.popup = Popup::None;
+                        eff
+                    } else {
+                        self.popup = Popup::None;
+                        TuiEffect::None
+                    }
+                }
+                _ => TuiEffect::None,
+            },
+            Popup::ConfirmPurgeApp { app, confirm_yes } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                    self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    self.auto_backup = !self.auto_backup;
+                    TuiEffect::None
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *confirm_yes = !*confirm_yes;
+                    TuiEffect::None
+                }
+                KeyCode::Char('y') => {
+                    let eff = TuiEffect::ExecutePurgeApp {
+                        app: app.clone(),
+                        backup: self.auto_backup,
+                    };
+                    self.popup = Popup::None;
+                    eff
+                }
+                KeyCode::Enter => {
+                    if *confirm_yes {
+                        let eff = TuiEffect::ExecutePurgeApp {
+                            app: app.clone(),
+                            backup: self.auto_backup,
+                        };
+                        self.popup = Popup::None;
+                        eff
+                    } else {
+                        self.popup = Popup::None;
+                        TuiEffect::None
+                    }
+                }
+                _ => TuiEffect::None,
+            },
+        }
+    }
+
+    fn handle_filter_key(&mut self, key: KeyEvent) -> TuiEffect {
+        match key.code {
+            KeyCode::Esc => {
+                self.filter_query.clear();
+                self.filter_active = false;
+                self.clamp_cursor();
+            }
+            KeyCode::Enter => {
+                self.filter_active = false;
+                self.clamp_cursor();
+            }
+            KeyCode::Backspace => {
+                self.filter_query.pop();
+                self.clamp_cursor();
+            }
+            KeyCode::Char(ch) => {
+                self.filter_query.push(ch);
+                self.clamp_cursor();
+            }
+            _ => {}
+        }
+        TuiEffect::None
+    }
+
+    fn toggle_tab(&mut self) -> TuiEffect {
+        self.marked.clear();
+        self.filter_query.clear();
+        self.filter_active = false;
+        self.cursor = 0;
+        match self.active_tab {
+            ViewTab::Files => {
+                self.active_tab = ViewTab::Apps;
+                if !self.apps_loaded && !self.apps_scanning {
+                    self.apps_scanning = true;
+                    return TuiEffect::StartAppsScan;
+                }
+            }
+            ViewTab::Apps => {
+                self.active_tab = ViewTab::Files;
+                if self.fs_tree.is_none() && !self.fs_scanning {
+                    self.fs_scanning = true;
+                    return TuiEffect::StartFsScan(self.scan_root.clone());
+                }
+            }
+        }
+        TuiEffect::None
+    }
+
+    fn toggle_sort(&mut self, field: SortField, default_order: SortOrder) {
+        if self.sort_field == field {
+            self.sort_order = self.sort_order.flipped();
+        } else {
+            self.sort_field = field;
+            self.sort_order = default_order;
+        }
+        self.clamp_cursor();
+    }
+
+    fn enter_selected(&mut self, rows: &[DisplayRow]) -> TuiEffect {
+        let Some(row) = rows.get(self.cursor) else {
+            return TuiEffect::None;
+        };
+        match row {
+            DisplayRow::Parent => self.go_up(),
+            DisplayRow::FsChild { path, is_dir, .. } => {
+                if *is_dir {
+                    self.fs_cursor_history.push(self.cursor);
+                    self.fs_trail.push(path.clone());
+                    self.filter_query.clear();
+                    self.filter_active = false;
+                    self.cursor = 0;
+                }
+                TuiEffect::None
+            }
+            DisplayRow::App { name, .. } => {
+                self.apps_cursor_saved = self.cursor;
+                self.selected_app_name = Some(name.clone());
+                self.marked.clear();
+                self.filter_query.clear();
+                self.filter_active = false;
+                self.cursor = 0;
+                TuiEffect::None
+            }
+            DisplayRow::AppArtifact { path, .. } => {
+                if path.is_dir() {
+                    self.active_tab = ViewTab::Files;
+                    self.fs_trail.clear();
+                    self.fs_cursor_history.clear();
+                    self.marked.clear();
+                    self.filter_query.clear();
+                    self.filter_active = false;
+                    self.cursor = 0;
+                    self.scan_root = path.clone();
+                    self.fs_scanning = true;
+                    return TuiEffect::StartFsScan(path.clone());
+                }
+                TuiEffect::None
+            }
+        }
+    }
+
+    fn go_up(&mut self) -> TuiEffect {
+        self.filter_query.clear();
+        self.filter_active = false;
+        match self.active_tab {
+            ViewTab::Files => {
+                if self.fs_trail.pop().is_some() {
+                    self.cursor = self.fs_cursor_history.pop().unwrap_or(0);
+                    self.clamp_cursor();
+                } else if let Some(parent) = self.scan_root.parent().map(|p| p.to_path_buf())
+                    && parent != self.scan_root
+                {
+                    self.scan_root = parent;
+                    self.fs_trail.clear();
+                    self.fs_cursor_history.clear();
+                    self.marked.clear();
+                    self.cursor = 0;
+                    self.fs_scanning = true;
+                    return TuiEffect::StartFsScan(self.scan_root.clone());
+                }
+            }
+            ViewTab::Apps => {
+                if self.selected_app_name.take().is_some() {
+                    self.marked.clear();
+                    self.cursor = self.apps_cursor_saved;
+                    self.clamp_cursor();
+                }
+            }
+        }
+        TuiEffect::None
+    }
+
+    fn refresh_current(&mut self) -> TuiEffect {
+        match self.active_tab {
+            ViewTab::Files => {
+                self.fs_scanning = true;
+                TuiEffect::StartFsScan(self.scan_root.clone())
+            }
+            ViewTab::Apps => {
+                self.apps_scanning = true;
+                TuiEffect::StartAppsScan
+            }
+        }
+    }
+
+    fn open_info(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) {
+        let Some(row) = rows.get(self.cursor) else {
+            return;
+        };
+        match row {
+            DisplayRow::FsChild { path, .. } => {
+                if let Some(node) = self
+                    .current_fs_node()
+                    .and_then(|cur| cur.children.iter().find(|c| &c.path == path))
+                {
+                    let safelist_status = match guard.check_deletable(&node.path) {
+                        Ok(()) => "Deletable (with confirmation)".into(),
+                        Err(err) => format!("Protected: {err}"),
+                    };
+                    self.popup = Popup::Info(ItemInfo {
+                        title: node.name.clone(),
+                        path: self.paths.display_path(&node.path),
+                        apparent_size: node.apparent_size,
+                        disk_usage: node.disk_usage,
+                        item_count: node.item_count,
+                        mtime_secs: node.mtime_secs,
+                        kind: if node.is_symlink {
+                            "Symbolic Link".into()
+                        } else if node.is_dir {
+                            "Directory".into()
+                        } else {
+                            "Regular File".into()
+                        },
+                        safelist_status,
+                    });
+                }
+            }
+            DisplayRow::App {
+                name,
+                manager,
+                is_orphan,
+                total_bytes,
+                artifact_count,
+                ..
+            } => {
+                self.popup = Popup::Info(ItemInfo {
+                    title: name.clone(),
+                    path: format!("Manager: {manager}"),
+                    apparent_size: *total_bytes,
+                    disk_usage: *total_bytes,
+                    item_count: *artifact_count as u64,
+                    mtime_secs: 0,
+                    kind: if *is_orphan {
+                        "Orphaned Residual".into()
+                    } else {
+                        "Installed Application".into()
+                    },
+                    safelist_status: "Press Enter to inspect paths, or 'p' to purge".into(),
+                });
+            }
+            DisplayRow::AppArtifact {
+                category,
+                path,
+                size_bytes,
+                ..
+            } => {
+                let safelist_status = match guard.check_deletable(path) {
+                    Ok(()) => "Deletable (with confirmation)".into(),
+                    Err(err) => format!("Protected: {err}"),
+                };
+                self.popup = Popup::Info(ItemInfo {
+                    title: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: self.paths.display_path(path),
+                    apparent_size: *size_bytes,
+                    disk_usage: *size_bytes,
+                    item_count: 1,
+                    mtime_secs: 0,
+                    kind: category.label().to_string(),
+                    safelist_status,
+                });
+            }
+            DisplayRow::Parent => {}
+        }
+    }
+
+    fn prepare_delete(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) {
+        if !self.marked.is_empty() {
+            let mut targets = Vec::new();
+            let mut total_bytes = 0u64;
+            for p in &self.marked {
+                if let Err(err) = guard.check_deletable(p) {
+                    self.popup = Popup::Notice {
+                        title: "Safety Guardrail Blocked".into(),
+                        message: err.to_string(),
+                        is_error: true,
+                    };
+                    return;
+                }
+                total_bytes = total_bytes.saturating_add(self.size_for_path(p));
+                targets.push(p.clone());
+            }
+            self.popup = Popup::ConfirmDelete {
+                title: format!("{} marked item(s)", targets.len()),
+                targets,
+                total_bytes,
+                confirm_yes: false,
+            };
+            return;
+        }
+
+        let Some(row) = rows.get(self.cursor) else {
+            return;
+        };
+        match row {
+            DisplayRow::FsChild {
+                name,
+                path,
+                size_bytes,
+                ..
+            } => {
+                if let Err(err) = guard.check_deletable(path) {
+                    self.popup = Popup::Notice {
+                        title: "Safety Guardrail Blocked".into(),
+                        message: err.to_string(),
+                        is_error: true,
+                    };
+                    return;
+                }
+                self.popup = Popup::ConfirmDelete {
+                    title: name.clone(),
+                    targets: vec![path.clone()],
+                    total_bytes: *size_bytes,
+                    confirm_yes: false,
+                };
+            }
+            DisplayRow::AppArtifact {
+                path, size_bytes, ..
+            } => {
+                if let Err(err) = guard.check_deletable(path) {
+                    self.popup = Popup::Notice {
+                        title: "Safety Guardrail Blocked".into(),
+                        message: err.to_string(),
+                        is_error: true,
+                    };
+                    return;
+                }
+                self.popup = Popup::ConfirmDelete {
+                    title: self.paths.display_path(path),
+                    targets: vec![path.clone()],
+                    total_bytes: *size_bytes,
+                    confirm_yes: false,
+                };
+            }
+            DisplayRow::App { .. } => self.prepare_purge_app(rows),
+            DisplayRow::Parent => {}
+        }
+    }
+
+    fn prepare_trim_cache(&mut self, guard: &SafetyGuard) {
+        let mut caches = Vec::new();
+        let mut total = 0u64;
+
+        match self.active_tab {
+            ViewTab::Files => {
+                let Some(node) = self.current_fs_node() else {
+                    return;
+                };
+                collect_cache_fs_nodes(node, self.size_mode, guard, &mut caches, &mut total);
+            }
+            ViewTab::Apps => {
+                if let Some(ref sel) = self.selected_app_name
+                    && let Some(app) = self.apps.iter().find(|a| &a.name == sel)
+                {
+                    for art in &app.artifacts {
+                        if art.category == ArtifactCategory::Cache
+                            && guard.check_deletable(&art.path).is_ok()
+                        {
+                            caches.push(art.path.clone());
+                            total = total.saturating_add(art.size_bytes);
+                        }
+                    }
+                }
+            }
+        }
+
+        if caches.is_empty() {
+            self.popup = Popup::Notice {
+                title: "Trim Cache".into(),
+                message: "No safe cache directories found under current view.".into(),
+                is_error: false,
+            };
+            return;
+        }
+        self.popup = Popup::ConfirmDelete {
+            title: format!("{} cache dir(s)", caches.len()),
+            targets: caches,
+            total_bytes: total,
+            confirm_yes: false,
+        };
+    }
+
+    fn prepare_purge_app(&mut self, rows: &[DisplayRow]) {
+        if self.active_tab != ViewTab::Apps {
+            return;
+        }
+        let app_name_opt = if let Some(ref selected) = self.selected_app_name {
+            Some(selected.clone())
+        } else if let Some(DisplayRow::App { name, .. }) = rows.get(self.cursor) {
+            Some(name.clone())
+        } else {
+            None
+        };
+
+        let Some(name) = app_name_opt else {
+            return;
+        };
+        if let Some(app) = self.apps.iter().find(|a| a.name == name) {
+            self.popup = Popup::ConfirmPurgeApp {
+                app: app.clone(),
+                confirm_yes: false,
+            };
+        }
+    }
+}
+
+fn collect_cache_fs_nodes(
+    node: &FsNode,
+    size_mode: SizeMode,
+    guard: &SafetyGuard,
+    out: &mut Vec<PathBuf>,
+    total: &mut u64,
+) {
+    if node.is_dir && node.is_cache && guard.check_deletable(&node.path).is_ok() {
+        out.push(node.path.clone());
+        let sz = match size_mode {
+            SizeMode::DiskUsage => node.disk_usage,
+            SizeMode::Apparent => node.apparent_size,
+        };
+        *total = total.saturating_add(sz);
+        return;
+    }
+    for c in &node.children {
+        collect_cache_fs_nodes(c, size_mode, guard, out, total);
+    }
+}
+
+fn prune_fs_node(node: &mut FsNode, deleted: &[PathBuf]) {
+    if !node.is_dir || node.children.is_empty() {
+        return;
+    }
+    node.children.retain(|c| !deleted.contains(&c.path));
+    let mut app_sum = 0u64;
+    let mut disk_sum = 0u64;
+    let mut item_sum = 1u64;
+    let mut max_mtime = 0u64;
+    for child in &mut node.children {
+        prune_fs_node(child, deleted);
+        app_sum = app_sum.saturating_add(child.apparent_size);
+        disk_sum = disk_sum.saturating_add(child.disk_usage);
+        item_sum = item_sum.saturating_add(child.item_count);
+        max_mtime = max_mtime.max(child.mtime_secs);
+    }
+    node.apparent_size = app_sum;
+    node.disk_usage = disk_sum;
+    node.item_count = item_sum;
+    if max_mtime > 0 {
+        node.mtime_secs = max_mtime;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crossterm::event::KeyModifiers;
+    use tempfile::TempDir;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn sample_tree(root: &std::path::Path) -> FsNode {
+        FsNode {
+            name: "root".into(),
+            path: root.to_path_buf(),
+            apparent_size: 4000,
+            disk_usage: 4096,
+            item_count: 5,
+            mtime_secs: 200,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![
+                FsNode {
+                    name: "small.txt".into(),
+                    path: root.join("small.txt"),
+                    apparent_size: 500,
+                    disk_usage: 512,
+                    item_count: 1,
+                    mtime_secs: 100,
+                    is_dir: false,
+                    is_symlink: false,
+                    is_hidden: false,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                },
+                FsNode {
+                    name: "sub".into(),
+                    path: root.join("sub"),
+                    apparent_size: 3000,
+                    disk_usage: 3072,
+                    item_count: 3,
+                    mtime_secs: 300,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_hidden: false,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![FsNode {
+                        name: "inner.bin".into(),
+                        path: root.join("sub/inner.bin"),
+                        apparent_size: 3000,
+                        disk_usage: 3072,
+                        item_count: 1,
+                        mtime_secs: 300,
+                        is_dir: false,
+                        is_symlink: false,
+                        is_hidden: false,
+                        is_cache: false,
+                        read_error: false,
+                        children: vec![],
+                    }],
+                },
+                FsNode {
+                    name: ".cache".into(),
+                    path: root.join(".cache"),
+                    apparent_size: 500,
+                    disk_usage: 512,
+                    item_count: 1,
+                    mtime_secs: 150,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_hidden: true,
+                    is_cache: true,
+                    read_error: false,
+                    children: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn sorts_biggest_to_lowest_and_supports_ncdu_navigation_and_sorting_keys() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.home.join("work");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+
+        let rows = st.visible_rows();
+        assert!(matches!(&rows[0], DisplayRow::FsChild { name, .. } if name == "sub"));
+
+        st.handle_key(key(KeyCode::Char('l')), &guard);
+        assert_eq!(st.fs_trail, vec![root.join("sub")]);
+        let sub_rows = st.visible_rows();
+        assert!(matches!(sub_rows[0], DisplayRow::Parent));
+        assert!(matches!(&sub_rows[1], DisplayRow::FsChild { name, .. } if name == "inner.bin"));
+
+        st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert!(st.fs_trail.is_empty());
+
+        st.handle_key(key(KeyCode::Char('n')), &guard);
+        let by_name = st.visible_rows();
+        assert!(matches!(&by_name[0], DisplayRow::FsChild { name, .. } if name == ".cache"));
+
+        st.handle_key(key(KeyCode::Char('e')), &guard);
+        let no_hidden = st.visible_rows();
+        assert_eq!(no_hidden.len(), 2);
+    }
+
+    #[test]
+    fn delete_key_enforces_safety_guard_and_requires_confirmation() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.fs_tree = Some(FsNode {
+            name: "home".into(),
+            path: paths.home.clone(),
+            apparent_size: 2000,
+            disk_usage: 2048,
+            item_count: 2,
+            mtime_secs: 100,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![FsNode {
+                name: ".ssh".into(),
+                path: paths.home.join(".ssh"),
+                apparent_size: 2000,
+                disk_usage: 2048,
+                item_count: 1,
+                mtime_secs: 100,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: true,
+                is_cache: false,
+                read_error: false,
+                children: vec![],
+            }],
+        });
+
+        let eff = st.handle_key(key(KeyCode::Char('d')), &guard);
+        assert!(matches!(eff, TuiEffect::None));
+        assert!(matches!(st.popup, Popup::Notice { is_error: true, .. }));
+    }
+
+    #[test]
+    fn delete_confirmed_and_remove_deleted_paths_recalculates_sizes() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.config_dir.join("demo");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+
+        st.handle_key(key(KeyCode::Char('d')), &guard);
+        assert!(matches!(
+            st.popup,
+            Popup::ConfirmDelete {
+                confirm_yes: false,
+                ..
+            }
+        ));
+        let eff = st.handle_key(key(KeyCode::Char('y')), &guard);
+        assert!(matches!(eff, TuiEffect::ExecuteDelete { .. }));
+
+        st.remove_deleted_paths(&[root.join("sub")]);
+        let tree = st.fs_tree.as_ref().unwrap();
+        assert_eq!(tree.apparent_size, 1000);
+        assert_eq!(tree.disk_usage, 1024);
+    }
+
+    #[test]
+    fn supports_marking_tab_switch_filter_and_spawn_shell_keys() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.config_dir.join("demo");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+
+        st.handle_key(key(KeyCode::Char(' ')), &guard);
+        assert!(st.marked.contains(&root.join("sub")));
+        assert_eq!(st.cursor, 1);
+
+        st.handle_key(key(KeyCode::Char('a')), &guard);
+        assert_eq!(st.size_mode, SizeMode::Apparent);
+
+        let eff = st.handle_key(key(KeyCode::Char('b')), &guard);
+        assert!(matches!(eff, TuiEffect::SpawnShell(p) if p == root));
+
+        let eff = st.handle_key(key(KeyCode::Tab), &guard);
+        assert_eq!(st.active_tab, ViewTab::Apps);
+        assert!(matches!(eff, TuiEffect::StartAppsScan));
+    }
+
+    #[test]
+    fn esc_during_scan_cancels_instead_of_quitting_and_ctrl_u_respects_popups() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.config_dir.join("demo");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+
+        assert!(matches!(
+            st.handle_key(key(KeyCode::Esc), &guard),
+            TuiEffect::CancelScan
+        ));
+        assert!(matches!(
+            st.handle_key(key(KeyCode::Char('q')), &guard),
+            TuiEffect::Quit
+        ));
+
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+        st.cursor = 2;
+        st.popup = Popup::Help;
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &guard,
+        );
+        assert_eq!(st.cursor, 2);
+    }
+
+    #[test]
+    fn tab_switch_clears_marked_and_root_delete_clears_fs_tree() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.config_dir.join("demo");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+        st.marked.insert(root.join("sub"));
+
+        st.handle_key(key(KeyCode::Tab), &guard);
+        assert!(st.marked.is_empty());
+
+        st.remove_deleted_paths(&[root]);
+        assert!(st.fs_tree.is_none());
+    }
+}

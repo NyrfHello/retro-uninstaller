@@ -122,8 +122,12 @@ pub fn create_backup(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(RetroError::Io(e)),
         };
+        let ft = meta.file_type();
+        if !(ft.is_dir() || ft.is_file() || ft.is_symlink()) {
+            continue;
+        }
         let item_idx = items.len();
-        let is_symlink = meta.file_type().is_symlink();
+        let is_symlink = ft.is_symlink();
         let is_dir = !is_symlink && meta.is_dir();
         items.push((
             src.clone(),

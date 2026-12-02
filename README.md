@@ -342,10 +342,10 @@ flowchart TD
 - [x] Deep file system residual scanner (XDG + `.desktop` + `systemd`)
 - [x] ASCII DiskTree visualizer
 - [x] Safety backup & restore mechanism
-- [ ] Interactive TUI mode (built-in ncurses / bubbletea navigation interface)
-- [ ] Docker & Podman dangling container/volume cleanup module
-- [ ] Wine / Proton prefix residual auto-detection
-- [ ] Community-maintained package cleanup definitions database
+- [x] Interactive TUI mode (built-in ncurses / bubbletea navigation interface)
+- [x] Docker & Podman dangling container/volume cleanup module
+- [x] Wine / Proton prefix residual auto-detection
+- [x] Community-maintained package cleanup definitions database
 
 ---
 

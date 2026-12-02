@@ -16,6 +16,18 @@ pub(crate) fn search_dirs(paths: &SystemPaths) -> Vec<PathBuf> {
     ]
 }
 
+pub(crate) fn normalized_standalone_base(entry_name: &str) -> String {
+    let lower = entry_name.to_ascii_lowercase();
+    let no_ext = lower.strip_suffix(".appimage").unwrap_or(&lower);
+    if let Some((prefix, rest)) = no_ext.split_once('-')
+        && !prefix.is_empty()
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return prefix.to_string();
+    }
+    no_ext.to_string()
+}
+
 pub(crate) fn normalized_standalone_stems(entry_name: &str) -> Vec<String> {
     let lower = entry_name.to_ascii_lowercase();
     let mut stems = vec![lower.clone()];
@@ -23,11 +35,9 @@ pub(crate) fn normalized_standalone_stems(entry_name: &str) -> Vec<String> {
     if no_ext != lower {
         stems.push(no_ext.to_string());
     }
-    if let Some((prefix, rest)) = no_ext.split_once('-')
-        && !prefix.is_empty()
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        stems.push(prefix.to_string());
+    let base = normalized_standalone_base(entry_name);
+    if !stems.contains(&base) {
+        stems.push(base);
     }
     stems
 }
@@ -87,7 +97,7 @@ impl PackageManager for StandaloneManager {
 
         Some(InstalledPackage {
             manager: self.name(),
-            canonical_id: query.to_string(),
+            canonical_id: normalized_standalone_base(query),
             display_name: format!("{query} ({} standalone binary/dir)", matched.len()),
             extra_identifiers: vec![query.to_string()],
             uninstall_cmd: Vec::new(),

@@ -3,6 +3,7 @@ pub mod purge;
 pub mod restore;
 pub mod scan;
 pub mod tree;
+pub mod tui;
 pub mod version;
 
 use std::io::{BufRead, Write};
