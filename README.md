@@ -1,378 +1,322 @@
-# 🕹️ retro-uninstaller
+# retro-uninstaller
 
-<h6 align="center">
-  <pre align="center">               
- ______     ______     ______   ______     ______    
-/\  == \   /\  ___\   /\__  _\ /\  == \   /\  __ \   
-\ \  __<   \ \  __\   \/_/\ \/ \ \  __<   \ \ \/\ \  
- \ \_\ \_\  \ \_____\    \ \_\  \ \_\ \_\  \ \_____\ 
-ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ\/_/ /_/   \/_____/     \/_/   \/_/ /_/   \/_____/                                             
- __  __     __   __     __     __   __     ______     ______   ______     __         __         ______     ______    
-/\ \/\ \   /\ "-.\ \   /\ \   /\ "-.\ \   /\  ___\   /\__  _\ /\  __ \   /\ \       /\ \       /\  ___\   /\  == \   
-\ \ \_\ \  \ \ \-.  \  \ \ \  \ \ \-.  \  \ \___  \  \/_/\ \/ \ \  __ \  \ \ \____  \ \ \____  \ \  __\   \ \  __<   
- \ \_____\  \ \_\\"\_\  \ \_\  \ \_\\"\_\  \/\_____\    \ \_\  \ \_\ \_\  \ \_____\  \ \_____\  \ \_____\  \ \_\ \_\ 
-  \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/ 
-                                                                                                                     
-                                                                                                                                                                             
-                                    
-  </pre>
-</h6>
-
-<p align="center">
-  <strong>The deep, residual-hunting uninstaller & disk visualizer for the Linux terminal.</strong><br>
-  <em>Think Revo Uninstaller meets DiskTree / ncdu — ultra-lightweight, blazing fast, and 100% open source.</em>
-</p>
-
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge" alt="MIT License"></a>
-  <a href="https://github.com/"><img src="https://img.shields.io/badge/platform-Linux-FCC624.svg?style=for-the-badge&logo=linux&logoColor=black" alt="Platform: Linux"></a>
-  <a href="https://github.com/"><img src="https://img.shields.io/badge/design-CLI%20%2F%20Lightweight-brightgreen.svg?style=for-the-badge" alt="Lightweight CLI"></a>
-  <a href="https://github.com/"><img src="https://img.shields.io/badge/PRs-welcome-orange.svg?style=for-the-badge" alt="PRs Welcome"></a>
-</p>
-
----
-
-## 📌 Table of Contents
-
-- [Overview](#-overview)
-- [The Problem vs. The Solution](#-the-problem-vs-the-solution)
-- [Terminal Preview](#-terminal-preview)
-- [Key Features](#-key-features)
-- [Installation](#-installation)
-- [Quick Start & Common Workflows](#-quick-start--common-workflows)
-- [Command-Line Reference](#-command-line-reference)
-- [Configuration](#-configuration)
-- [How It Works (Under the Hood)](#-how-it-works-under-the-hood)
-- [Safety & Whitelist Safeguards](#-safety--whitelist-safeguards)
-- [Roadmap](#-roadmap)
-- [Contributing](#-contributing)
-- [License & Acknowledgments](#-license--acknowledgments)
-
----
-
-## 💡 Overview
-
-When you remove software on Linux using traditional package managers (`apt remove`, `pacman -R`, `dnf remove`), only core system binaries are touched. Months later, your `$HOME` directory and system roots accumulate gigabytes of forgotten digital clutter:
-
-* Orphaned application configs in `~/.config/`
-* Cache heaps in `~/.cache/` and runtime data in `~/.local/share/`
-* Isolated runtime junk from sandboxed packages (Flatpak `~/.var/app/` and Snap directories)
-* Stranded `.desktop` launchers, custom icons, and dead `systemd` user units
-
-**`retro-uninstaller`** is an ultra-fast, dependency-free terminal utility built to solve this once and for all. It pairs deep-scan residual file removal (inspired by **Revo Uninstaller**) with hierarchical disk usage tree analysis (inspired by **DiskTree** and `ncdu`), wrapped in a slick, nostalgic, retro-terminal CLI experience.
-
----
-
-## ⚖️ The Problem vs. The Solution
-
-| What Gets Handled | Standard Package Managers (`apt`, `pacman`, etc.) | Flatpak / Snap Defaults | `retro-uninstaller` 🚀 |
-| :--- | :---: | :---: | :---: |
-| **System Binaries (`/usr/bin`, `/bin`)** | ✅ Removed | ✅ Removed | ✅ Cleaned |
-| **Global Configs (`/etc`)**              | ⚠️ Only with `--purge` | ❌ Skipped | ✅ Scanned & Purged |
-| **User Configurations (`~/.config`)**    | ❌ Never touched | ❌ Never touched | ✅ Deep-scanned & Cleaned |
-| **Application Data (`~/.local/share`)**  | ❌ Never touched | ❌ Never touched | ✅ Deep-scanned & Cleaned |
-| **Caches & Temp Logs (`~/.cache`)**      | ❌ Lingers indefinitely | ❌ Lingers indefinitely | ✅ Identified & Reclaimed |
-| **Dead `.desktop` & Icon Entries**       | ⚠️ Often orphaned | ⚠️ Often orphaned | ✅ Detected & Purged |
-| **Sandboxed Residue (`~/.var/app/`)**    | ❌ Ignored | ⚠️ Manual command needed | ✅ Auto-discovered |
-| **Interactive Disk Tree Breakdown**      | ❌ None | ❌ None | ✅ Built-in DiskTree CLI |
-| **Pre-deletion Safety Dry-Run**          | ⚠️ Minimal | ❌ None | ✅ Interactive preview & backups |
-
----
-
-## 🖥️ Terminal Preview
-
-### 1. Deep Residual Purge (`retro-uninstaller purge <package>`)
-
+```text
+ ______     ______     ______   ______     ______
+/\  == \   /\  ___\   /\__  _\ /\  == \   /\  __ \
+\ \  __<   \ \  __\   \/_/\ \/ \ \  __<   \ \ \/\ \
+ \ \_\ \_\  \ \_____\    \ \_\  \ \_\ \_\  \ \_____\
+  \/_/ /_/   \/_____/     \/_/   \/_/ /_/   \/_____/
+ __  __     __   __     __     __   __     ______     ______   ______     __         __         ______     ______
+/\ \/\ \   /\ "-.\ \   /\ \   /\ "-.\ \   /\  ___\   /\__  _\ /\  __ \   /\ \       /\ \       /\  ___\   /\  == \
+\ \ \_\ \  \ \ \-.  \  \ \ \  \ \ \-.  \  \ \___  \  \/_/\ \/ \ \  __ \  \ \ \____  \ \ \____  \ \  __\   \ \  __<
+ \ \_____\  \ \_\\"\_\  \ \_\  \ \_\\"\_\  \/\_____\    \ \_\  \ \_\ \_\  \ \_____\  \ \_____\  \ \_____\  \ \_\ \_\
+  \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
 ```
-$ retro-uninstaller purge discord
 
-[RETRO-UNINSTALLER v1.0.0]
+**An `ncdu`-style interactive disk explorer and deep residual-hunting uninstaller for Linux terminals, written in Rust.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
+[![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+
+---
+
+## Overview
+
+Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`) remove system binaries when uninstalling software, but leave behind user-space configuration, caches, runtime state, sandbox directories, `.desktop` launchers, and `systemd` user units across `$HOME`.
+
+`retro-uninstaller` pairs two workflows in a single lightweight native binary:
+
+1. **Interactive `ncdu`-style TUI (`ratatui`):** Scans directories in the background with live progress, sorts entries largest-to-smallest, tracks disk usage (`blocks * 512`) vs. apparent size, deduplicates hardlinks, and lets you inspect, mark, trim caches, or switch to an **Installed Apps & Orphan Residuals** view.
+2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
+
+---
+
+## Terminal Preview
+
+### Interactive TUI (`retro-uninstaller` / `retro-uninstaller tui ~`)
+
+```text
+ retro-uninstaller v0.1.0 [Files]  Apps  | Sort: Size ↓ | Disk | Backup: ON | ? Help
+ --- ~/.cache --------------------------------------------------------------------------
+   4.5 GB [##########]  74.2%    1842  /lutris [cache]
+   1.1 GB [##        ]  18.1%     412  /mesa_shader_cache [cache]
+ 298.4 MB [#         ]   4.9%      96  /discord [cache]
+  42.0 MB [          ]   0.7%      15  /thumbnails [cache]
+ ---------------------------------------------------------------------------------------
+ Disk usage: 6.06 GB  Apparent: 5.98 GB  Items: 2410  Marked: 0
+ [↑↓/jk] Move  [Enter/l] Open  [h/←] Up  [s/n/C/M] Sort  [d] Del  [T] Cache  [Space] Mark  [Tab] Apps  [q] Quit
+```
+
+### Deep Residual Purge (`retro-uninstaller purge discord`)
+
+```text
+[RETRO-UNINSTALLER v0.1.0]
 -------------------------------------------------------------------------
-Target: discord (Installed via Flatpak & Pacman residue detected)
+Target: discord (Detected via flatpak, pacman)
 -------------------------------------------------------------------------
 
 [*] Phase 1: Native Uninstallation
-    -> Executing flatpak uninstall com.discordapp.Discord ... [DONE]
+    -> Executed flatpak uninstall -y com.discordapp.Discord ... [DONE]
 
 [*] Phase 2: Deep Scanning Residual Artifacts...
-    [!] Found 5 leftover path(s) related to 'discord':
-
+[!] Found 5 leftover path(s) related to 'discord':
     TYPE     SIZE       PATH
     ---------------------------------------------------------------------
     CONFIG   4.2 MB     ~/.config/discord
     DATA     148.6 MB   ~/.local/share/discord
     CACHE    842.1 MB   ~/.cache/discord
-    SANDBOX  1.1 GB     ~/.var/app/com.discordapp.Discord
+    SANDBOX  1.10 GB    ~/.var/app/com.discordapp.Discord
     DESKTOP  1.2 KB     ~/.local/share/applications/discord.desktop
     ---------------------------------------------------------------------
     Total Reclaimable Space: 2.09 GB
 
-[?] Reclaim 2.09 GB by safely purging these paths? [Y/n/select]: y
-[+] Creating safety rollback point in ~/.cache/retro-uninstaller/backups/
+[?] Reclaim 2.09 GB by safely purging these paths? [y/N/select]: y
+[+] Creating safety rollback point in ~/.cache/retro-uninstaller/backups/discord-1796244612.tar.gz
 [+] Purging artifacts...
     ✓ Removed ~/.config/discord
     ✓ Removed ~/.local/share/discord
     ✓ Removed ~/.cache/discord
     ✓ Removed ~/.var/app/com.discordapp.Discord
-    ✓ Removed discord.desktop
+    ✓ Removed ~/.local/share/applications/discord.desktop
 
 [★] Complete! Reclaimed 2.09 GB of disk space. System is clean.
 ```
 
-### 2. DiskTree Visualizer (`retro-uninstaller tree <package|path>`)
+---
 
-```
-$ retro-uninstaller tree lutris
+## Key Features
 
-[RETRO-UNINSTALLER DISKTREE]
-Analyzing disk footprint for: lutris
-Total Disk Usage: 4.82 GB across 3 locations
-
-lutris (4.82 GB)
-├── 📁 ~/.local/share/lutris (4.51 GB) [93.5%]
-│   ├── 📁 runners (3.82 GB)
-│   │   ├── 📁 wine (3.10 GB)
-│   │   └── 📁 dxvk (720.0 MB)
-│   ├── 📁 banners (45.2 MB)
-│   └── 📄 pga.db (1.8 MB)
-├── 📁 ~/.cache/lutris (298.4 MB) [6.1%]
-│   ├── 📁 installer (240.0 MB)
-│   └── 📁 covers (58.4 MB)
-└── 📁 ~/.config/lutris (12.2 MB) [0.4%]
-    └── 📄 lutris.conf (4.1 KB)
-
-Select action: [P]urge all | [T]rim Cache only | [E]xit: 
-```
+- **Interactive `ncdu` Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and `rofl0r/ncdu`-style single-key navigation.
+- **Installed Apps & Orphan Residuals Tab:** Press `Tab` inside the TUI to view installed apps and orphaned app directories sorted by total footprint, inspect individual residual paths, or purge them directly.
+- **Multi-Backend Package Detection:** Integrates with `pacman`, `apt` (`apt-get` / `dpkg-query`), `dnf`, `zypper`, `flatpak`, `snap`, and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `/opt`, and `/usr/local/bin`.
+- **Deep Heuristic Residual Scanner:** Traverses `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and icon assets, `systemd` user units, `/etc`, `/var`, `/opt`, and optional `--deep` home dotfiles or custom scan paths.
+- **System Health Diagnostics (`scan`):** Detects orphaned app directories, broken `.desktop` launchers (including uninstalled Flatpak launchers and quoted `Exec=` paths), dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`).
+- **Safety & Rollback Engine:** Hardcoded protection for critical OS roots and personal user directories, symlink-safe removal and restoration, dry-run simulation (`--dry-run`), and `.tar.gz` rollback archives restorable via `retro-uninstaller restore <archive>`.
 
 ---
 
-## ✨ Key Features
+## Installation
 
-* **🔍 Deep Residual Sweeper:** Automatically traverses XDG standard paths (`$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`), `/etc`, `/var`, `~/.var/app`, systemd user units, and application desktop shortcuts.
-* **🌲 Built-in DiskTree Visualizer:** Interactive, tree-structured disk inspection. See exactly which directory, cache branch, or hidden folder is consuming disk space before taking action.
-* **📦 Multi-Package Manager Agnostic:** Works alongside:
-  * **Pacman / AUR** (Arch, Manjaro, EndeavourOS)
-  * **APT** (Debian, Ubuntu, Mint, Pop!_OS)
-  * **DNF** (Fedora, RHEL)
-  * **Zypper** (openSUSE)
-  * **Flatpak & Snap**
-  * **AppImages & Standalone binary installs** in `~/.local/bin` or `/opt`
-* **🛡️ Bulletproof Safety Engine:**
-  * **System Critical Whitelist:** Hard-coded guardrails prevent touching `/bin`, `/boot`, `/usr/lib`, `/etc/shadow`, `$HOME`, or user personal folders (Documents, Pictures, etc.).
-  * **Dry-Run Mode (`-n`, `--dry-run`):** Inspect exact files that would be removed without touching disk contents.
-  * **Auto-Backups (`--backup`):** Archive remnants to a tarball prior to deletion so any accidental removal can be restored immediately.
-* **⚡ Pure CLI & Zero Bloat:** Written with zero heavy GUI dependencies. Starts in milliseconds, runs smoothly over SSH, and respects system resources.
-* **📟 Retro Terminal Vibes:** Crisp ASCII borders, optional green/amber phosphor color themes, and readable human-centric metrics (KB, MB, GB).
+### Prerequisites
 
----
+- Linux (`x86_64` or `aarch64`)
+- Rust `1.85+` and `cargo` (for building from source)
 
-## 📥 Installation
-
-### Method 1: Automated Script (Recommended)
+### Build and Install with Cargo
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/your-username/retro-uninstaller/main/install.sh | bash
-```
-
-### Method 2: Package Managers
-
-#### Arch Linux (AUR)
-```bash
-paru -S retro-uninstaller
-# or
-yay -S retro-uninstaller
-```
-
-#### Debian / Ubuntu (.deb)
-Download the latest `.deb` from the [Releases](https://github.com/your-username/retro-uninstaller/releases) page:
-```bash
-sudo dpkg -i retro-uninstaller_amd64.deb
-sudo apt-get install -f
-```
-
-#### Fedora / RHEL (.rpm)
-```bash
-sudo rpm -i retro-uninstaller.rpm
-```
-
-### Method 3: Build from Source
-
-```bash
-git clone https://github.com/your-username/retro-uninstaller.git
+git clone https://github.com/NyrfHello/retro-uninstaller.git
 cd retro-uninstaller
-make build
-sudo make install
+cargo install --path .
+```
+
+This installs the binary to `~/.cargo/bin/retro-uninstaller`. To uninstall later:
+
+```bash
+cargo uninstall retro-uninstaller
+```
+
+### Automated Install Script
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
+```
+
+Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
+
+### Using Make
+
+```bash
+make build          # builds target/release/retro-uninstaller
+sudo make install   # installs to /usr/local/bin/retro-uninstaller
+make test           # runs unit + integration tests
+make lint           # runs rustfmt --check and clippy -D warnings
 ```
 
 ---
 
-## 🚀 Quick Start & Common Workflows
+## Quick Start
 
-### 1. Perform a Complete, Clean Uninstallation
-Uninstalls the package via your system package manager, then tracks down and purges all hidden user files:
 ```bash
-retro-uninstaller purge <package-name>
-```
+# Launch the ncdu-style interactive TUI in the current directory
+retro-uninstaller
 
-### 2. Visualize an Application's Disk Usage
-Display a visual DiskTree breakdown of where an application stores files and caches:
-```bash
-retro-uninstaller tree <package-name>
-```
+# Launch the TUI scanning your home directory
+retro-uninstaller ~
 
-### 3. Scan for Orphaned Leftovers from Already-Deleted Apps
-Find leftovers from software you removed weeks ago using ordinary package managers:
-```bash
+# Inspect a package or directory in TUI (or static ASCII with --ascii)
+retro-uninstaller tree lutris
+retro-uninstaller tree ~/.cache --ascii
+
+# Preview what purging a package would remove without deleting anything
+retro-uninstaller purge discord --dry-run --tree
+
+# Uninstall a package and purge residuals with a rollback backup
+retro-uninstaller purge discord --backup
+
+# Scan for orphaned app folders, broken .desktop files, and dead symlinks
+retro-uninstaller scan
 retro-uninstaller scan --orphans
-```
 
-### 4. Run a Safe Dry Run
-See everything that *would* be deleted without making any real filesystem changes:
-```bash
-retro-uninstaller purge <package-name> --dry-run
-```
+# Clean user application caches (retro-uninstaller backups are always preserved)
+retro-uninstaller clean
 
-### 5. Create a Rollback Backup
-Compress remnants into a timestamped archive before purging:
-```bash
-retro-uninstaller purge <package-name> --backup
+# Restore files from a rollback archive
+retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.tar.gz
 ```
 
 ---
 
-## 📖 Command-Line Reference
+## TUI Keybindings
 
-```
-Usage: retro-uninstaller <COMMAND> [OPTIONS] [TARGET]
+### Navigation
+
+| Key | Action |
+| :--- | :--- |
+| `Up` / `k`, `Down` / `j` | Move cursor up or down |
+| `PgUp` / `Ctrl+u`, `PgDn` / `Ctrl+d` | Page up or down (10 rows) |
+| `Home` / `^`, `End` / `G` | Jump to top or bottom |
+| `Enter` / `Right` / `l` | Open directory or inspect app residuals |
+| `Left` / `h` / `Backspace` / `<` | Go up to parent directory / app list |
+| `~` | Jump to `$HOME` and scan |
+| `/` | Filter current list (`Esc` clears, `Enter` locks) |
+| `Tab` / `u` | Switch between **Files** and **Apps** views |
+
+### Sorting & Display
+
+| Key | Action |
+| :--- | :--- |
+| `s` | Sort by size (default: descending; press again to flip) |
+| `n` | Sort by name |
+| `C` | Sort by descendant item count |
+| `M` | Sort by modification time |
+| `t` | Toggle grouping directories before files |
+| `a` | Toggle disk usage (`blocks * 512`) vs. apparent size |
+| `c` | Toggle item count column |
+| `m` | Toggle modification time column |
+| `g` | Cycle usage bar / percentage display |
+| `e` | Toggle hidden dotfiles visibility |
+
+### Actions & Safety
+
+| Key | Action |
+| :--- | :--- |
+| `Space` | Mark or unmark item for batch deletion |
+| `d` | Delete selected or marked items (safety-checked confirmation) |
+| `T` | Trim cache directories under current view |
+| `p` | Purge selected application and residuals (Apps tab) |
+| `B` | Toggle automatic `.tar.gz` rollback backup before deletion |
+| `r` | Rescan current directory or app list |
+| `i` | Show metadata and safelist status modal |
+| `b` | Spawn `$SHELL` in the current directory |
+| `?` | Open keybinding help overlay |
+| `Esc` / `q` / `Ctrl+c` | Abort active scan (`Esc`), close modal, or quit |
+
+---
+
+## Command-Line Reference
+
+```text
+Usage: retro-uninstaller [OPTIONS] [COMMAND]
 
 Commands:
-  purge <pkg>       Uninstall software and purge all lingering data/config/cache
-  tree <pkg|path>   Render an interactive DiskTree of package or directory weight
-  scan              Scan system for orphaned packages, broken configs, and dead links
-  clean             Quick-clean known application cache and temp folders
-  restore <file>    Restore purged files from a previous rollback archive
-  version           Print retro-uninstaller version details
+  tui [target]      Launch interactive ncdu-style TUI (default if no command given)
+  purge <pkg>       Uninstall software and purge lingering data, config, and cache
+  tree <pkg|path>   Render an interactive DiskTree (TUI in TTY, ASCII with --ascii/--dry-run)
+  scan              Scan system for orphaned residuals, broken launchers, and dead links
+  clean [target]    Clean user application cache directories
+  restore <file>    Restore purged files from a .tar.gz rollback archive
+  version           Print version, platform, and detected package backends
 
 Options:
-  -d, --deep        Enable deep heuristic scanning (searches custom dotfiles and XDG paths)
-  -n, --dry-run     Simulate uninstallation and print matching files without deleting
-  -b, --backup      Create a compressed rollback archive before deletion
-  -y, --yes         Skip interactive confirmation prompt (scripting mode)
-  -t, --tree        Display DiskTree hierarchy before asking for confirmation
-  -v, --verbose     Verbose output with fine-grained scan logs
-  -c, --color <thm> Terminal theme: 'retro-green', 'amber', 'cyber', or 'plain'
-  -h, --help        Show help and exit
+  -d, --deep              Enable deep heuristic scanning (home dotfiles & custom_scan_dirs)
+  -n, --dry-run           Simulate operations without modifying disk (CLI commands)
+  -b, --backup            Create a .tar.gz rollback archive before deletion
+      --no-backup         Skip automatic rollback backup creation
+  -y, --yes               Skip confirmation prompts (CLI scripting mode)
+  -t, --tree              Display DiskTree hierarchy before confirmation
+  -v, --verbose           Show detailed scan logs and matched reasons
+  -c, --color <COLOR>     Theme: 'retro-green', 'amber', 'cyber' ('cyan'), or 'plain'
+      --config <CONFIG>   Path to custom config.toml
+  -h, --help              Print help
+  -V, --version           Print version
+
+Command-Specific Flags:
+  purge --skip-native     Skip system package manager removal and scan residuals only
+  tree  --ascii           Force static ASCII output with text prompt instead of TUI
+  scan  --orphans         Limit output to orphaned residuals and unused package dependencies
 ```
 
 ---
 
-## ⚙️ Configuration
+## Configuration
 
-`retro-uninstaller` operates seamlessly out of the box with zero setup, but you can customize rules, theme styles, and protection safelists in `~/.config/retro-uninstaller/config.toml`:
+`retro-uninstaller` works out of the box without configuration. To customize defaults, create `$XDG_CONFIG_HOME/retro-uninstaller/config.toml` (typically `~/.config/retro-uninstaller/config.toml`):
 
 ```toml
 [general]
-theme = "retro-green"         # Options: retro-green, amber, cyan, plain
-confirm_prompt = true         # Always ask before file deletion
-auto_backup = true            # Create rollback archive on deep purge
+theme = "retro-green"         # retro-green, amber, cyber (or cyan), plain
+confirm_prompt = true         # prompt before CLI deletions
+auto_backup = true            # create rollback archives before purge/TUI deletions
 
 [paths]
-# Additional search locations for proprietary or self-hosted apps
 custom_scan_dirs = [
     "~/.wine/drive_c/Program Files",
-    "~/Applications"
+    "~/Applications",
 ]
 
 [safelist]
-# Paths retro-uninstaller will NEVER touch under any circumstance
 protected = [
     "/etc/fstab",
     "/etc/passwd",
     "~/.ssh",
     "~/.gnupg",
     "~/Documents",
-    "~/Pictures"
+    "~/Pictures",
 ]
 ```
 
 ---
 
-## 🔍 How It Works (Under the Hood)
+## Safety Model
 
-```mermaid
-flowchart TD
-    A["User triggers: retro-uninstaller purge &lt;app&gt;"] --> B["Detect Package Type &amp; Manager"]
-    B --> C["Call Native Removal (APT / Pacman / DNF / Flatpak)"]
-    C --> D["Heuristic Residual Scanner"]
-    D --> E["Scan XDG Paths (~/.config, ~/.local/share, ~/.cache)"]
-    D --> F["Scan Sandboxes (~/.var/app, ~/snap)"]
-    D --> G["Scan System Remnants (/etc, systemd, .desktop)"]
-    E & F & G --> H["Filter through Whitelist &amp; Safety Checks"]
-    H --> I["Generate DiskTree &amp; Space Summary"]
-    I --> J{"User Confirms?"}
-    J -- No / Dry Run --> K["Abort / Display report"]
-    J -- Yes --> L["Optional: Create Rollback Backup"]
-    L --> M["Safely Purge Residual Files"]
-    M --> N["Disk Space Reclaimed ★"]
-```
+Deletion and restoration paths are validated by `SafetyGuard` before any filesystem write or unlink:
 
-1. **Manager Identification:** Automatically checks whether the program was installed via native packaging (`pacman`, `apt`, `dnf`), universal containers (`flatpak`, `snap`), or custom paths (`/opt`, `~/.local/bin`).
-2. **Native Package Removal:** Calls the system package manager's standard uninstall procedure.
-3. **Residual Heuristic Scan:** Cross-references binary names, desktop ID strings, known vendor paths, and process identifiers against common storage locations.
-4. **Safety Check:** Evaluates each target path against strict exclusion rules and whitelists to ensure no critical configuration or personal document is affected.
-5. **Interactive DiskTree:** Computes disk footprints and outputs a clear, visual disk consumption tree with human-readable space metrics.
-6. **Execution & Backup:** Optionally compresses targets into a safe backup archive and systematically purges the leftovers.
+- **Critical Root Lockout:** Container roots (`/`, `/etc`, `/var`, `/opt`, `/usr`, `/home`, `$HOME`, `~/.config`, `~/.local/share`, `~/.cache`, `~/.var/app`, `~/snap`) cannot be deleted directly.
+- **Protected Subtrees:** System directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/lib*`), sensitive `/etc` and `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}` paths, user directories (`~/Documents`, `~/Downloads`, `~/Pictures`, `~/Videos`, `~/Music`, `~/Desktop`, `~/.ssh`, `~/.gnupg`, `~/.pki`), shell dotfiles (`.bashrc`, `.zshrc`, `.gitconfig`), `~/.local/share/flatpak`, `~/.config/autostart`, `~/.cache/retro-uninstaller`, and `[safelist].protected` entries are blocked from deletion and restore overwrites.
+- **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, ancestor symlink escapes are resolved, `..` traversal and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip and intra-archive symlink traversal before writing (including in `--dry-run`).
 
 ---
 
-## 🛡️ Safety & Whitelist Safeguards
+## Roadmap
 
-`retro-uninstaller` is engineered with security and system stability at its core:
-
-* 🚫 **Critical Root Lockout:** Hard-coded guards protect critical system roots (`/`, `/bin`, `/boot`, `/dev`, `/lib`, `/proc`, `/sys`, `/usr/bin`).
-* 🚫 **User Data Isolation:** Personal user directories (`~/Documents`, `~/Downloads`, `~/Pictures`, `~/Videos`, `~/.ssh`, `~/.gnupg`) are strictly blacklisted from automated deletion.
-* 🛡️ **Interactive Multi-Choice:** By default, `retro-uninstaller` presents a line-by-line itemized file list and requires explicit user verification before unlinking anything.
-* 📦 **Instant Undo Support:** If you purge a file by accident with `--backup`, you can instantly restore it using `retro-uninstaller restore <archive.tar.gz>`.
-
----
-
-## 🗺️ Roadmap
-
-- [x] Core package manager detection (APT, Pacman, DNF, Flatpak)
-- [x] Deep file system residual scanner (XDG + `.desktop` + `systemd`)
-- [x] ASCII DiskTree visualizer
-- [x] Safety backup & restore mechanism
-- [x] Interactive TUI mode (built-in ncurses / bubbletea navigation interface)
-- [ ] Docker & Podman dangling container/volume cleanup module
+- [x] Multi-package-manager detection (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, standalone)
+- [x] Deep residual, orphan, `.desktop`, and `systemd` user-unit scanner
+- [x] Interactive `ncdu`-style TUI (`ratatui`) with live scanning and keybindings
+- [x] ASCII `DiskTree` visualizer and interactive CLI prompts
+- [x] `.tar.gz` rollback backup and traversal-safe restore
+- [ ] Docker and Podman dangling container/volume cleanup module
 - [ ] Wine / Proton prefix residual auto-detection
 - [ ] Community-maintained package cleanup definitions database
+- [ ] Native packaging (AUR `PKGBUILD`, `.deb`, `.rpm`)
 
 ---
 
-## 🤝 Contributing
+## Contributing
 
-Contributions make the open-source community an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**!
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-Feel free to check the [Issues](https://github.com/your-username/retro-uninstaller/issues) page to report bugs or suggest new features!
+1. Fork the repository and create a feature branch (`git checkout -b feature/my-change`).
+2. Run formatting, linting, and tests before opening a pull request:
+   ```bash
+   make lint
+   make test
+   ```
+3. Open an issue or pull request at [NyrfHello/retro-uninstaller](https://github.com/NyrfHello/retro-uninstaller/issues).
 
 ---
 
-## 📜 License & Acknowledgments
+## License
 
-Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
+Distributed under the MIT License. See [LICENSE](LICENSE) for details.
 
-### 💖 Inspired By
-* **[Revo Uninstaller](https://www.revouninstaller.com/)** — For pioneering thorough, deep software removal.
-* **DiskTree / [ncdu](https://dev.yorhel.nl/ncdu) / [dust](https://github.com/bootandy/dust)** — For making terminal disk usage visualization fast, beautiful, and intuitive.
-
----
-
-<p align="center">
-  <sub>Crafted with passion for the Linux terminal community. If you found this tool useful, give it a ⭐️ on GitHub!</sub>
-</p>
+Inspired by [ncdu](https://dev.yorhel.nl/ncdu), [dust](https://github.com/bootandy/dust), and [Revo Uninstaller](https://www.revouninstaller.com/).
