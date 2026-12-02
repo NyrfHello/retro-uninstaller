@@ -1,0 +1,517 @@
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+use crate::config::Config;
+use crate::error::{Result, RetroError};
+use crate::paths::SystemPaths;
+
+#[derive(Debug, Clone)]
+pub struct SafetyGuard {
+    protected_roots_only: Vec<PathBuf>,
+    protected_subtrees: Vec<PathBuf>,
+}
+
+const CRITICAL_ETC_ENTRIES: &[&str] = &[
+    "fstab",
+    "passwd",
+    "shadow",
+    "group",
+    "gshadow",
+    "sudoers",
+    "sudoers.d",
+    "pam.d",
+    "ssh",
+    "systemd",
+    "pacman.d",
+    "pacman.conf",
+    "apt",
+    "dnf",
+    "zypp",
+    "ssl",
+    "ca-certificates",
+    "ld.so.preload",
+    "cron.d",
+    "default",
+    "NetworkManager",
+];
+
+const CRITICAL_VAR_ENTRIES: &[&str] = &[
+    "lib/pacman",
+    "lib/dpkg",
+    "lib/apt",
+    "lib/rpm",
+    "lib/systemd",
+    "lib/flatpak",
+    "lib/snapd",
+];
+
+const CRITICAL_HOME_SUBTREES: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".pki",
+    ".password-store",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".gitconfig",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Videos",
+    "Music",
+    "Desktop",
+    "Public",
+    "Templates",
+];
+
+impl SafetyGuard {
+    pub fn new(paths: &SystemPaths, config: &Config) -> Self {
+        let mut roots = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/etc"),
+            PathBuf::from("/var"),
+            PathBuf::from("/opt"),
+            PathBuf::from("/usr"),
+            PathBuf::from("/usr/local"),
+            PathBuf::from("/home"),
+            PathBuf::from("/root"),
+            PathBuf::from("/tmp"),
+            paths.home.clone(),
+            paths.config_dir.clone(),
+            paths.data_dir.clone(),
+            paths.cache_dir.clone(),
+            paths.state_dir.clone(),
+            paths.home.join(".local"),
+            paths.home.join(".local/bin"),
+            paths.home.join(".var"),
+            paths.home.join(".var/app"),
+            paths.home.join("snap"),
+            paths.data_dir.join("applications"),
+            paths.data_dir.join("icons"),
+            paths.config_dir.join("systemd"),
+            paths.config_dir.join("systemd/user"),
+            paths.data_dir.join("systemd"),
+            paths.data_dir.join("systemd/user"),
+            paths.system_etc.clone(),
+            paths.system_var.clone(),
+            paths.system_opt.clone(),
+            paths.system_usr_share.clone(),
+            paths.system_local_bin.clone(),
+        ];
+
+        let mut subtrees = vec![
+            PathBuf::from("/bin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/boot"),
+            PathBuf::from("/dev"),
+            PathBuf::from("/lib"),
+            PathBuf::from("/lib64"),
+            PathBuf::from("/proc"),
+            PathBuf::from("/sys"),
+            PathBuf::from("/run"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/usr/lib"),
+            PathBuf::from("/usr/lib64"),
+            paths.data_dir.join("flatpak"),
+            paths.data_dir.join("keyrings"),
+            paths.config_dir.join("autostart"),
+            paths.cache_dir.join("retro-uninstaller"),
+            paths.config_dir.join("retro-uninstaller"),
+        ];
+
+        for rel in CRITICAL_ETC_ENTRIES {
+            subtrees.push(Path::new("/etc").join(rel));
+            subtrees.push(paths.system_etc.join(rel));
+        }
+        for rel in CRITICAL_VAR_ENTRIES {
+            subtrees.push(Path::new("/var").join(rel));
+            subtrees.push(paths.system_var.join(rel));
+        }
+        for rel in CRITICAL_HOME_SUBTREES {
+            subtrees.push(paths.home.join(rel));
+        }
+
+        for custom in &config.safelist.protected {
+            let expanded = paths.expand_tilde(custom);
+            subtrees.push(expanded);
+        }
+
+        let protected_roots_only = dedup_resolved(roots.drain(..));
+        let protected_subtrees = dedup_resolved(subtrees.drain(..));
+
+        Self {
+            protected_roots_only,
+            protected_subtrees,
+        }
+    }
+
+    pub fn validate_package_query(query: &str) -> Result<&str> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(RetroError::InvalidTarget(
+                "package name cannot be empty".into(),
+            ));
+        }
+        if trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || trimmed.contains('*')
+            || trimmed.contains('?')
+            || trimmed.contains('[')
+            || trimmed.contains(']')
+        {
+            return Err(RetroError::InvalidTarget(format!(
+                "unsafe or invalid package query '{query}'"
+            )));
+        }
+        Ok(trimmed)
+    }
+
+    pub fn check_deletable(&self, path: &Path) -> Result<()> {
+        self.check_path_allowed(path, "deletion")
+    }
+
+    pub fn check_restorable(&self, path: &Path) -> Result<()> {
+        self.check_path_allowed(path, "restore")
+    }
+
+    pub fn check_symlink_target(&self, link_path: &Path, target: &Path) -> Result<()> {
+        let candidate = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            link_path
+                .parent()
+                .map(|p| p.join(target))
+                .unwrap_or_else(|| target.to_path_buf())
+        };
+        if let Some(norm) = normalize_lexical(&candidate) {
+            let canon = resolve_parent_canonical(&norm);
+            for check in [&norm, &canon] {
+                for subtree in &self.protected_subtrees {
+                    if check == subtree || check.starts_with(subtree) {
+                        return Err(RetroError::SafetyViolation {
+                            path: link_path.to_path_buf(),
+                            reason: format!(
+                                "symlink target resolves inside protected location {}",
+                                subtree.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn safe_remove(&self, path: &Path) -> Result<()> {
+        self.check_deletable(path)?;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(RetroError::Io(e)),
+        };
+
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            std::fs::remove_file(path)?;
+        } else {
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(())
+    }
+
+    fn check_path_allowed(&self, path: &Path, action: &str) -> Result<()> {
+        let raw_str = path.to_string_lossy();
+        if raw_str.is_empty() || raw_str.contains('\0') {
+            return Err(RetroError::SafetyViolation {
+                path: path.to_path_buf(),
+                reason: format!("invalid empty or null-containing path for {action}"),
+            });
+        }
+        if !path.is_absolute() {
+            return Err(RetroError::SafetyViolation {
+                path: path.to_path_buf(),
+                reason: format!("path must be absolute for {action}"),
+            });
+        }
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(RetroError::SafetyViolation {
+                path: path.to_path_buf(),
+                reason: format!("parent traversal ('..') is forbidden for {action}"),
+            });
+        }
+
+        let lexical = normalize_lexical(path).ok_or_else(|| RetroError::SafetyViolation {
+            path: path.to_path_buf(),
+            reason: "failed to normalize path".into(),
+        })?;
+        let ancestor_resolved = resolve_parent_canonical(&lexical);
+
+        for candidate in [&lexical, &ancestor_resolved] {
+            for root in &self.protected_roots_only {
+                if candidate == root || root.starts_with(candidate) {
+                    return Err(RetroError::SafetyViolation {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "cannot modify protected root or ancestor of {}",
+                            root.display()
+                        ),
+                    });
+                }
+            }
+
+            for subtree in &self.protected_subtrees {
+                if candidate == subtree
+                    || candidate.starts_with(subtree)
+                    || subtree.starts_with(candidate)
+                {
+                    return Err(RetroError::SafetyViolation {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "path falls inside protected location {}",
+                            subtree.display()
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+pub fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push("/"),
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    Some(out)
+}
+
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut out = canon;
+            for seg in tail.iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn resolve_parent_canonical(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolve_existing_prefix(parent).join(name),
+        _ => resolve_existing_prefix(path),
+    }
+}
+
+fn dedup_resolved(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let lex = normalize_lexical(&raw).unwrap_or(raw);
+        let canon = resolve_existing_prefix(&lex);
+        if !out.contains(&lex) {
+            out.push(lex);
+        }
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    fn make_guard(root: &Path) -> (SystemPaths, SafetyGuard) {
+        let paths = SystemPaths::from_root(root);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.cache_dir).unwrap();
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+        (paths, guard)
+    }
+
+    #[test]
+    fn blocks_critical_system_roots_and_user_data_subtrees() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+
+        let blocked = [
+            PathBuf::from("/"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/bin/bash"),
+            PathBuf::from("/etc"),
+            PathBuf::from("/etc/shadow"),
+            PathBuf::from("/etc/fstab"),
+            paths.home.clone(),
+            paths.config_dir.clone(),
+            paths.cache_dir.clone(),
+            paths.home.join("Documents"),
+            paths.home.join("Documents/taxes.pdf"),
+            paths.home.join(".ssh"),
+            paths.home.join(".ssh/id_ed25519"),
+            paths.cache_dir.join("retro-uninstaller"),
+            paths.cache_dir.join("retro-uninstaller/backups/x.tar.gz"),
+            PathBuf::from("/etc/pam.d/system-auth"),
+            PathBuf::from("/etc/pacman.d/mirrorlist"),
+            PathBuf::from("/var/lib/pacman/local"),
+            paths.data_dir.join("flatpak/repo"),
+            paths.config_dir.join("autostart/app.desktop"),
+            paths.home.join(".bashrc"),
+            paths.home.join(".zshrc"),
+            paths.home.join(".gitconfig"),
+        ];
+
+        for path in blocked {
+            assert!(
+                guard.check_deletable(&path).is_err(),
+                "expected {:?} to be blocked",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn allows_app_residuals_inside_xdg_and_etc() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+
+        let allowed = [
+            paths.config_dir.join("discord"),
+            paths.cache_dir.join("discord"),
+            paths.data_dir.join("lutris"),
+            paths.system_etc.join("discord"),
+            paths.home.join(".var/app/com.discordapp.Discord"),
+        ];
+
+        for path in allowed {
+            assert!(
+                guard.check_deletable(&path).is_ok(),
+                "expected {:?} to be allowed",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_parent_traversal_and_symlink_escape_into_protected_dir() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+
+        let docs = paths.home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let secret = docs.join("secret.txt");
+        std::fs::write(&secret, "keep me").unwrap();
+
+        let escape_link = paths.config_dir.join("evil-app");
+        symlink(&docs, &escape_link).unwrap();
+
+        let via_symlink = escape_link.join("secret.txt");
+        assert!(guard.check_deletable(&via_symlink).is_err());
+
+        let traversal = paths.config_dir.join("../Documents/secret.txt");
+        assert!(guard.check_deletable(&traversal).is_err());
+        assert!(secret.exists());
+    }
+
+    #[test]
+    fn safe_remove_unlinks_symlink_without_deleting_target_dir() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+
+        let docs = paths.home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let keep = docs.join("keep.txt");
+        std::fs::write(&keep, "important").unwrap();
+
+        let link = paths.config_dir.join("app-link");
+        symlink(&docs, &link).unwrap();
+
+        guard.safe_remove(&link).unwrap();
+        assert!(!link.exists());
+        assert!(keep.exists());
+    }
+
+    #[test]
+    fn validates_package_queries_against_empty_globs_and_paths() {
+        assert!(SafetyGuard::validate_package_query("discord").is_ok());
+        assert!(SafetyGuard::validate_package_query("com.discordapp.Discord").is_ok());
+        for bad in ["", "   ", ".", "..", "*", "foo/bar", "foo*", "a\0b"] {
+            assert!(
+                SafetyGuard::validate_package_query(bad).is_err(),
+                "expected query {:?} to fail",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_custom_safelist_entries_from_config() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut cfg = Config::default();
+        cfg.safelist.protected.push("~/.config/my-precious".into());
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        assert!(
+            guard
+                .check_deletable(&paths.config_dir.join("my-precious"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_deletable(&paths.config_dir.join("my-precious/sub"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_deletable(&paths.config_dir.join("discord"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn check_restorable_allows_app_config_and_blocks_passwd() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+        assert!(
+            guard
+                .check_restorable(&paths.config_dir.join("discord/settings.json"))
+                .is_ok()
+        );
+        assert!(guard.check_restorable(Path::new("/etc/passwd")).is_err());
+        assert!(guard.check_restorable(Path::new("relative/path")).is_err());
+    }
+}

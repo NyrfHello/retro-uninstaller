@@ -1,0 +1,521 @@
+pub mod apt;
+pub mod dnf;
+pub mod flatpak;
+pub mod pacman;
+pub mod snap;
+pub mod standalone;
+pub mod zypper;
+
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::error::{Result, RetroError};
+use crate::paths::SystemPaths;
+use crate::safety::SafetyGuard;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub status_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait CommandRunner: Send + Sync {
+    fn is_available(&self, program: &str) -> bool;
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
+    fn run_interactive(&self, program: &str, args: &[&str]) -> Result<i32> {
+        Ok(self.run(program, args)?.status_code)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RealCommandRunner {
+    pub path_dirs: Vec<PathBuf>,
+}
+
+impl RealCommandRunner {
+    pub fn from_paths(paths: &SystemPaths) -> Self {
+        Self {
+            path_dirs: paths.path_dirs.clone(),
+        }
+    }
+}
+
+impl CommandRunner for RealCommandRunner {
+    fn is_available(&self, program: &str) -> bool {
+        if program.contains('/') {
+            return is_executable_file(Path::new(program));
+        }
+        self.path_dirs
+            .iter()
+            .map(|dir| dir.join(program))
+            .any(|cand| is_executable_file(&cand))
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        let out = Command::new(program).args(args).output()?;
+        Ok(CommandOutput {
+            status_code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    fn run_interactive(&self, program: &str, args: &[&str]) -> Result<i32> {
+        let status = Command::new(program).args(args).status()?;
+        Ok(status.code().unwrap_or(-1))
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPackage {
+    pub manager: &'static str,
+    pub canonical_id: String,
+    pub display_name: String,
+    pub extra_identifiers: Vec<String>,
+    pub uninstall_cmd: Vec<String>,
+    pub standalone_paths: Vec<PathBuf>,
+}
+
+pub trait PackageManager: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn is_available(&self, runner: &dyn CommandRunner) -> bool;
+    fn find_package(
+        &self,
+        query: &str,
+        runner: &dyn CommandRunner,
+        paths: &SystemPaths,
+    ) -> Option<InstalledPackage>;
+    fn list_installed_names(&self, runner: &dyn CommandRunner, paths: &SystemPaths) -> Vec<String>;
+    fn list_orphans(&self, runner: &dyn CommandRunner) -> Vec<String> {
+        let _ = runner;
+        Vec::new()
+    }
+    fn uninstall(
+        &self,
+        pkg: &InstalledPackage,
+        runner: &dyn CommandRunner,
+        guard: &SafetyGuard,
+        dry_run: bool,
+    ) -> Result<String>;
+}
+
+pub fn all_managers() -> Vec<Box<dyn PackageManager>> {
+    vec![
+        Box::new(pacman::PacmanManager),
+        Box::new(apt::AptManager),
+        Box::new(dnf::DnfManager),
+        Box::new(zypper::ZypperManager),
+        Box::new(flatpak::FlatpakManager),
+        Box::new(snap::SnapManager),
+        Box::new(standalone::StandaloneManager),
+    ]
+}
+
+pub fn detect_available(runner: &dyn CommandRunner) -> Vec<Box<dyn PackageManager>> {
+    all_managers()
+        .into_iter()
+        .filter(|m| m.is_available(runner))
+        .collect()
+}
+
+pub fn find_matching_packages(
+    query: &str,
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+) -> Vec<InstalledPackage> {
+    detect_available(runner)
+        .into_iter()
+        .filter_map(|m| m.find_package(query, runner, paths))
+        .collect()
+}
+
+pub(crate) fn is_reverse_dns(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains('.')
+        && [
+            "com.", "org.", "net.", "io.", "dev.", "app.", "me.", "uk.", "de.", "fr.",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+pub fn collect_installed_identifiers(
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for mgr in detect_available(runner) {
+        for name in mgr.list_installed_names(runner, paths) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_ascii_lowercase();
+                ids.insert(lower.clone());
+                if is_reverse_dns(&lower)
+                    && let Some(last) = lower.rsplit('.').next()
+                    && last.len() >= 2
+                {
+                    ids.insert(last.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+pub fn collect_manager_orphans(runner: &dyn CommandRunner) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for mgr in detect_available(runner) {
+        for pkg in mgr.list_orphans(runner) {
+            out.push((mgr.name().to_string(), pkg));
+        }
+    }
+    out
+}
+
+pub(crate) fn is_effective_root() -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::metadata("/proc/self")
+            .map(|m| m.uid() == 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn maybe_sudo(args: &[&str], runner: &dyn CommandRunner) -> Vec<String> {
+    let mut cmd = Vec::new();
+    if !is_effective_root() && runner.is_available("sudo") {
+        cmd.push("sudo".to_string());
+    }
+    cmd.extend(args.iter().map(|s| (*s).to_string()));
+    cmd
+}
+
+pub(crate) fn lines_from_cmd(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[&str],
+) -> Vec<String> {
+    runner
+        .run(program, args)
+        .ok()
+        .filter(|o| o.status_code == 0)
+        .map(|o| {
+            o.stdout
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn rpm_find_package(
+    manager: &'static str,
+    remove_cmd: &[&str],
+    query: &str,
+    runner: &dyn CommandRunner,
+) -> Option<InstalledPackage> {
+    let info = runner.run("rpm", &["-q", query]).ok()?;
+    if info.status_code != 0 {
+        return None;
+    }
+    let extra_identifiers = runner
+        .run("rpm", &["-ql", query])
+        .ok()
+        .filter(|o| o.status_code == 0)
+        .map(|o| extract_identifiers_from_filelist(&o.stdout))
+        .unwrap_or_default();
+
+    let mut args: Vec<&str> = remove_cmd.to_vec();
+    args.push(query);
+    Some(InstalledPackage {
+        manager,
+        canonical_id: query.to_string(),
+        display_name: query.to_string(),
+        extra_identifiers,
+        uninstall_cmd: maybe_sudo(&args, runner),
+        standalone_paths: Vec::new(),
+    })
+}
+
+pub(crate) fn rpm_list_installed(runner: &dyn CommandRunner) -> Vec<String> {
+    lines_from_cmd(runner, "rpm", &["-qa", "--qf", "%{NAME}\\n"])
+}
+
+pub(crate) fn execute_uninstall_cmd(
+    manager: &'static str,
+    cmd: &[String],
+    runner: &dyn CommandRunner,
+    dry_run: bool,
+) -> Result<String> {
+    let joined = cmd.join(" ");
+    if dry_run {
+        return Ok(format!("Would execute {joined}"));
+    }
+    let Some((prog, args)) = cmd.split_first() else {
+        return Err(RetroError::PackageManager {
+            manager: manager.into(),
+            message: "empty uninstall command".into(),
+        });
+    };
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = runner.run_interactive(prog, &arg_refs)?;
+    if code != 0 {
+        return Err(RetroError::PackageManager {
+            manager: manager.into(),
+            message: format!("command `{joined}` exited with status {code}"),
+        });
+    }
+    Ok(format!("Executed {joined}"))
+}
+
+pub(crate) fn extract_identifiers_from_filelist(stdout: &str) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.ends_with('/') {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if let Some(ext) = p.extension().and_then(|e| e.to_str())
+            && ext == "desktop"
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        {
+            ids.insert(stem.to_string());
+        } else if p.parent() == Some(Path::new("/usr/bin"))
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            ids.insert(name.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("/opt/")
+            && let Some(dir) = rest.split('/').next()
+            && !dir.is_empty()
+        {
+            ids.insert(dir.to_string());
+        }
+    }
+    ids.into_iter().collect()
+}
+
+pub fn uninstall_via_manager(
+    pkg: &InstalledPackage,
+    runner: &dyn CommandRunner,
+    guard: &SafetyGuard,
+    dry_run: bool,
+) -> Result<String> {
+    for mgr in all_managers() {
+        if mgr.name() == pkg.manager {
+            return mgr.uninstall(pkg, runner, guard, dry_run);
+        }
+    }
+    Err(RetroError::PackageManager {
+        manager: pkg.manager.into(),
+        message: "unknown package manager".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    struct FakeRunner {
+        bins: Vec<&'static str>,
+        responses: HashMap<String, CommandOutput>,
+    }
+
+    impl FakeRunner {
+        fn new(bins: Vec<&'static str>) -> Self {
+            Self {
+                bins,
+                responses: HashMap::new(),
+            }
+        }
+
+        fn with_cmd(mut self, program: &str, args: &[&str], code: i32, stdout: &str) -> Self {
+            let key = format!("{program} {}", args.join(" "));
+            self.responses.insert(
+                key,
+                CommandOutput {
+                    status_code: code,
+                    stdout: stdout.to_string(),
+                    stderr: String::new(),
+                },
+            );
+            self
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn is_available(&self, program: &str) -> bool {
+            self.bins.contains(&program)
+        }
+
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            let key = format!("{program} {}", args.join(" "));
+            Ok(self.responses.get(&key).cloned().unwrap_or(CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "not mocked".into(),
+            }))
+        }
+    }
+
+    #[test]
+    fn detects_flatpak_app_by_short_name_and_extracts_app_id() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let runner = FakeRunner::new(vec!["flatpak"]).with_cmd(
+            "flatpak",
+            &["list", "--app", "--columns=application,name"],
+            0,
+            "com.example.FakeDiscord\tDiscord\ncom.discordapp.Discord\tDiscord\norg.mozilla.firefox\tFirefox\n",
+        );
+
+        let matches = find_matching_packages("discord", &runner, &paths);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].manager, "flatpak");
+        assert_eq!(matches[0].canonical_id, "com.discordapp.Discord");
+        assert!(
+            matches[0]
+                .extra_identifiers
+                .iter()
+                .any(|id| id == "com.discordapp.Discord")
+        );
+    }
+
+    #[test]
+    fn detects_pacman_package_extracts_desktop_ids_and_orphans() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let runner = FakeRunner::new(vec!["pacman"])
+            .with_cmd("pacman", &["-Qi", "lutris"], 0, "Name : lutris\n")
+            .with_cmd(
+                "pacman",
+                &["-Qlq", "lutris"],
+                0,
+                "/usr/bin/lutris\n/usr/share/applications/net.lutris.Lutris.desktop\n",
+            )
+            .with_cmd("pacman", &["-Qdtq"], 0, "old-lib\nunused-dep\n");
+
+        let matches = find_matching_packages("lutris", &runner, &paths);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].manager, "pacman");
+        assert!(
+            matches[0]
+                .extra_identifiers
+                .iter()
+                .any(|id| id == "net.lutris.Lutris")
+        );
+
+        let orphans = collect_manager_orphans(&runner);
+        assert_eq!(
+            orphans,
+            vec![
+                ("pacman".into(), "old-lib".into()),
+                ("pacman".into(), "unused-dep".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn standalone_manager_finds_and_dry_runs_local_appimage() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let apps = paths.home.join("Applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let appimage = apps.join("Obsidian-1.7.AppImage");
+        std::fs::write(&appimage, b"elf").unwrap();
+
+        let runner = FakeRunner::new(vec![]);
+        let matches = find_matching_packages("obsidian", &runner, &paths);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].manager, "standalone");
+
+        let mgr = standalone::StandaloneManager;
+        let msg = mgr.uninstall(&matches[0], &runner, &guard, true).unwrap();
+        assert!(msg.contains("Would remove"));
+        assert!(appimage.exists());
+    }
+
+    #[test]
+    fn apt_and_dnf_and_snap_resolution_work_via_runner() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let runner = FakeRunner::new(vec!["dpkg-query", "apt-get", "dnf", "rpm", "snap"])
+            .with_cmd(
+                "dpkg-query",
+                &["-W", "-f=${Status}\\n", "vlc"],
+                0,
+                "install ok installed\n",
+            )
+            .with_cmd("dpkg-query", &["-L", "vlc"], 0, "/usr/bin/vlc\n")
+            .with_cmd("rpm", &["-q", "vlc"], 0, "vlc-3.0\n")
+            .with_cmd("rpm", &["-ql", "vlc"], 0, "/usr/bin/vlc\n")
+            .with_cmd("snap", &["list"], 0, "Name Version Rev\nvlc 3.0 100\n");
+
+        let matches = find_matching_packages("vlc", &runner, &paths);
+        let mgrs: Vec<&str> = matches.iter().map(|m| m.manager).collect();
+        assert_eq!(mgrs, vec!["apt", "dnf", "snap"]);
+    }
+
+    #[test]
+    fn extract_identifiers_ignores_directory_lines_like_usr_bin() {
+        let ids = extract_identifiers_from_filelist(
+            "/usr/bin/\n/usr/share/applications/\n/usr/bin/lutris\n/opt/lutris/\n",
+        );
+        assert_eq!(ids, vec!["lutris"]);
+    }
+
+    #[test]
+    fn snap_handles_blank_lines_and_apt_dnf_list_orphans() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let runner = FakeRunner::new(vec!["snap", "apt-get", "dpkg-query", "dnf", "rpm"])
+            .with_cmd("snap", &["list"], 0, "Name Version Rev\n\nfirefox 130 1\n")
+            .with_cmd(
+                "apt-get",
+                &["--dry-run", "autoremove"],
+                0,
+                "NOTE: This is only a simulation!\nRemv libold1 [1.0]\nRemv libunused2 [2.0]\n",
+            )
+            .with_cmd("dnf", &["repoquery", "--unneeded", "-q"], 0, "orphan-pkg\n");
+
+        let snaps = find_matching_packages("firefox", &runner, &paths);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].manager, "snap");
+
+        let orphans = collect_manager_orphans(&runner);
+        assert!(orphans.contains(&("apt".into(), "libold1".into())));
+        assert!(orphans.contains(&("apt".into(), "libunused2".into())));
+        assert!(orphans.contains(&("dnf".into(), "orphan-pkg".into())));
+    }
+}

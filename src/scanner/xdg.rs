@@ -1,0 +1,231 @@
+use std::collections::BTreeSet;
+
+use crate::config::Config;
+use crate::paths::SystemPaths;
+use crate::pkgmanager::is_reverse_dns;
+use crate::pkgmanager::standalone::normalized_standalone_stems;
+use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery, scan_dir_matches};
+
+const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
+    "applications",
+    "autostart",
+    "bash",
+    "bash-completion",
+    "cargo",
+    "color",
+    "containers",
+    "dconf",
+    "desktop-directories",
+    "environment.d",
+    "fcitx",
+    "fcitx5",
+    "fish",
+    "flatpak",
+    "fontconfig",
+    "fonts",
+    "git",
+    "glib-2.0",
+    "gnupg",
+    "go",
+    "gtk-2.0",
+    "gtk-3.0",
+    "gtk-4.0",
+    "gvfs-metadata",
+    "ibus",
+    "icc",
+    "icons",
+    "keyrings",
+    "locale",
+    "menus",
+    "mesa",
+    "mesa_shader_cache",
+    "mesa_shader_cache_db",
+    "mime",
+    "npm",
+    "nvidia",
+    "pip",
+    "pipewire",
+    "pki",
+    "procps",
+    "pulse",
+    "qt5ct",
+    "qt6ct",
+    "retro-uninstaller",
+    "rustup",
+    "session",
+    "snapd",
+    "ssh",
+    "systemd",
+    "themes",
+    "thumbnails",
+    "trash",
+    "user-dirs.dirs",
+    "user-dirs.locale",
+    "vulkan",
+    "wayland",
+    "wireplumber",
+    "xdg-desktop-portal",
+    "xorg",
+    "zsh",
+];
+
+pub(crate) fn scan_residuals(
+    query: &ScanQuery,
+    paths: &SystemPaths,
+    config: &Config,
+    deep: bool,
+    collector: &mut ScanCollector<'_>,
+) {
+    scan_dir_matches(
+        &paths.config_dir,
+        ArtifactCategory::Config,
+        query,
+        collector,
+        "XDG config directory",
+    );
+    scan_dir_matches(
+        &paths.data_dir,
+        ArtifactCategory::Data,
+        query,
+        collector,
+        "XDG data directory",
+    );
+    scan_dir_matches(
+        &paths.cache_dir,
+        ArtifactCategory::Cache,
+        query,
+        collector,
+        "XDG cache directory",
+    );
+    scan_dir_matches(
+        &paths.state_dir,
+        ArtifactCategory::Data,
+        query,
+        collector,
+        "XDG state directory",
+    );
+
+    if deep {
+        if let Ok(entries) = std::fs::read_dir(&paths.home) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(stripped) = name.strip_prefix('.') {
+                    let stripped_rc = stripped.strip_suffix("rc").unwrap_or(stripped);
+                    if query.matches_name(stripped) || query.matches_name(stripped_rc) {
+                        collector.push(
+                            ArtifactCategory::Dotfile,
+                            entry.path(),
+                            "Deep scan home dotfile",
+                        );
+                    }
+                }
+            }
+        }
+
+        for raw_dir in &config.paths.custom_scan_dirs {
+            let expanded = paths.expand_tilde(raw_dir);
+            scan_dir_matches(
+                &expanded,
+                ArtifactCategory::Data,
+                query,
+                collector,
+                "Custom scan directory match",
+            );
+        }
+    }
+}
+
+pub(crate) fn scan_caches(
+    target: Option<&str>,
+    paths: &SystemPaths,
+    collector: &mut ScanCollector<'_>,
+) {
+    let query = target.map(|t| ScanQuery::from_packages(t, &[]));
+    let Ok(entries) = std::fs::read_dir(&paths.cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "retro-uninstaller" {
+            continue;
+        }
+        if let Some(ref q) = query
+            && !q.matches_name(&name)
+        {
+            continue;
+        }
+        collector.push(ArtifactCategory::Cache, entry.path(), "Application cache");
+    }
+}
+
+pub(crate) fn collect_path_executables(paths: &SystemPaths) -> BTreeSet<String> {
+    let mut bins = BTreeSet::new();
+    let mut dirs = paths.path_dirs.clone();
+    dirs.push(paths.home.join(".local/bin"));
+    dirs.push(paths.home.join("Applications"));
+    dirs.push(paths.system_opt.clone());
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                for stem in normalized_standalone_stems(&name) {
+                    if !stem.is_empty() {
+                        bins.insert(stem);
+                    }
+                }
+            }
+        }
+    }
+    bins
+}
+
+pub(crate) fn scan_orphans(
+    paths: &SystemPaths,
+    installed_ids: &BTreeSet<String>,
+    path_bins: &BTreeSet<String>,
+    collector: &mut ScanCollector<'_>,
+) {
+    let roots = [
+        (ArtifactCategory::Config, &paths.config_dir),
+        (ArtifactCategory::Data, &paths.data_dir),
+        (ArtifactCategory::Cache, &paths.cache_dir),
+        (ArtifactCategory::Data, &paths.state_dir),
+    ];
+
+    for (cat, dir) in roots {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if DESKTOP_INFRA_ALLOWLIST.contains(&lower.as_str()) {
+                continue;
+            }
+            if is_known_installed(&lower, installed_ids, path_bins) {
+                continue;
+            }
+            collector.push(cat, entry.path(), "No matching installed package");
+        }
+    }
+}
+
+fn is_known_installed(
+    name_lower: &str,
+    installed_ids: &BTreeSet<String>,
+    path_bins: &BTreeSet<String>,
+) -> bool {
+    if installed_ids.contains(name_lower) || path_bins.contains(name_lower) {
+        return true;
+    }
+    if is_reverse_dns(name_lower)
+        && let Some(last) = name_lower.rsplit('.').next()
+        && (installed_ids.contains(last) || path_bins.contains(last))
+    {
+        return true;
+    }
+    false
+}

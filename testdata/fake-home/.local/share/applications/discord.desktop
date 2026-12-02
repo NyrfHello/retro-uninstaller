@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+Exec=discord --start-minimized
+Icon=discord
+Categories=Network;InstantMessaging;
