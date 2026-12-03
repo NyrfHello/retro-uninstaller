@@ -45,29 +45,6 @@ const CRITICAL_VAR_ENTRIES: &[&str] = &[
     "lib/snapd",
 ];
 
-const CRITICAL_HOME_SUBTREES: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".pki",
-    ".password-store",
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".gitconfig",
-    "Documents",
-    "Downloads",
-    "Pictures",
-    "Videos",
-    "Music",
-    "Desktop",
-    "Public",
-    "Templates",
-];
-
 impl SafetyGuard {
     pub fn new(paths: &SystemPaths, config: &Config) -> Self {
         let mut roots = vec![
@@ -80,22 +57,6 @@ impl SafetyGuard {
             PathBuf::from("/home"),
             PathBuf::from("/root"),
             PathBuf::from("/tmp"),
-            paths.home.clone(),
-            paths.config_dir.clone(),
-            paths.data_dir.clone(),
-            paths.cache_dir.clone(),
-            paths.state_dir.clone(),
-            paths.home.join(".local"),
-            paths.home.join(".local/bin"),
-            paths.home.join(".var"),
-            paths.home.join(".var/app"),
-            paths.home.join("snap"),
-            paths.data_dir.join("applications"),
-            paths.data_dir.join("icons"),
-            paths.config_dir.join("systemd"),
-            paths.config_dir.join("systemd/user"),
-            paths.data_dir.join("systemd"),
-            paths.data_dir.join("systemd/user"),
             paths.system_etc.clone(),
             paths.system_var.clone(),
             paths.system_opt.clone(),
@@ -117,11 +78,6 @@ impl SafetyGuard {
             PathBuf::from("/usr/sbin"),
             PathBuf::from("/usr/lib"),
             PathBuf::from("/usr/lib64"),
-            paths.data_dir.join("flatpak"),
-            paths.data_dir.join("keyrings"),
-            paths.config_dir.join("autostart"),
-            paths.cache_dir.join("retro-uninstaller"),
-            paths.config_dir.join("retro-uninstaller"),
         ];
 
         for rel in CRITICAL_ETC_ENTRIES {
@@ -131,9 +87,6 @@ impl SafetyGuard {
         for rel in CRITICAL_VAR_ENTRIES {
             subtrees.push(Path::new("/var").join(rel));
             subtrees.push(paths.system_var.join(rel));
-        }
-        for rel in CRITICAL_HOME_SUBTREES {
-            subtrees.push(paths.home.join(rel));
         }
 
         for custom in &config.safelist.protected {
@@ -364,40 +317,94 @@ mod tests {
     }
 
     #[test]
-    fn blocks_critical_system_roots_and_user_data_subtrees() {
+    fn blocks_critical_system_roots_and_system_subtrees() {
         let dir = TempDir::new().unwrap();
         let (paths, guard) = make_guard(dir.path());
 
         let blocked = [
             PathBuf::from("/"),
+            PathBuf::from("/home"),
+            PathBuf::from("/root"),
+            PathBuf::from("/tmp"),
             PathBuf::from("/bin"),
             PathBuf::from("/usr/bin/bash"),
             PathBuf::from("/etc"),
             PathBuf::from("/etc/shadow"),
             PathBuf::from("/etc/fstab"),
-            paths.home.clone(),
-            paths.config_dir.clone(),
-            paths.cache_dir.clone(),
-            paths.home.join("Documents"),
-            paths.home.join("Documents/taxes.pdf"),
-            paths.home.join(".ssh"),
-            paths.home.join(".ssh/id_ed25519"),
-            paths.cache_dir.join("retro-uninstaller"),
-            paths.cache_dir.join("retro-uninstaller/backups/x.tar.gz"),
             PathBuf::from("/etc/pam.d/system-auth"),
             PathBuf::from("/etc/pacman.d/mirrorlist"),
             PathBuf::from("/var/lib/pacman/local"),
-            paths.data_dir.join("flatpak/repo"),
-            paths.config_dir.join("autostart/app.desktop"),
-            paths.home.join(".bashrc"),
-            paths.home.join(".zshrc"),
-            paths.home.join(".gitconfig"),
+            paths.system_etc.clone(),
+            paths.system_etc.join("ssh"),
+            paths.system_var.clone(),
+            paths.system_var.join("lib/pacman/local"),
         ];
 
         for path in blocked {
             assert!(
                 guard.check_deletable(&path).is_err(),
                 "expected {:?} to be blocked",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn allows_everything_under_or_in_home_by_default() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+
+        let allowed = [
+            paths.home.clone(),
+            paths.config_dir.clone(),
+            paths.data_dir.clone(),
+            paths.cache_dir.clone(),
+            paths.state_dir.clone(),
+            paths.home.join(".local"),
+            paths.home.join(".local/bin"),
+            paths.home.join(".var"),
+            paths.home.join(".var/app"),
+            paths.home.join("snap"),
+            paths.data_dir.join("applications"),
+            paths.data_dir.join("icons"),
+            paths.config_dir.join("systemd"),
+            paths.config_dir.join("systemd/user"),
+            paths.data_dir.join("systemd"),
+            paths.data_dir.join("systemd/user"),
+            paths.data_dir.join("flatpak/repo"),
+            paths.data_dir.join("keyrings"),
+            paths.config_dir.join("autostart/app.desktop"),
+            paths.cache_dir.join("retro-uninstaller"),
+            paths.cache_dir.join("retro-uninstaller/backups/x.tar.gz"),
+            paths.config_dir.join("retro-uninstaller"),
+            paths.home.join(".ssh"),
+            paths.home.join(".ssh/id_ed25519"),
+            paths.home.join(".gnupg"),
+            paths.home.join(".pki"),
+            paths.home.join(".password-store"),
+            paths.home.join(".bashrc"),
+            paths.home.join(".zshrc"),
+            paths.home.join(".gitconfig"),
+            paths.home.join("Downloads"),
+            paths.home.join("Downloads/sample.dat"),
+            paths.home.join("Music"),
+            paths.home.join("Pictures"),
+            paths.home.join("Videos"),
+            paths.home.join("Documents"),
+            paths.home.join("Desktop"),
+            paths.home.join("Public"),
+            paths.home.join("Templates"),
+        ];
+
+        for path in allowed {
+            assert!(
+                guard.check_deletable(&path).is_ok(),
+                "expected {:?} to be allowed",
+                path
+            );
+            assert!(
+                guard.check_restorable(&path).is_ok(),
+                "expected {:?} to be restorable",
                 path
             );
         }
@@ -430,18 +437,18 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (paths, guard) = make_guard(dir.path());
 
-        let docs = paths.home.join("Documents");
-        std::fs::create_dir_all(&docs).unwrap();
-        let secret = docs.join("secret.txt");
+        let protected_dir = paths.system_etc.join("ssh");
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        let secret = protected_dir.join("sshd_config");
         std::fs::write(&secret, "keep me").unwrap();
 
         let escape_link = paths.config_dir.join("evil-app");
-        symlink(&docs, &escape_link).unwrap();
+        symlink(&protected_dir, &escape_link).unwrap();
 
-        let via_symlink = escape_link.join("secret.txt");
+        let via_symlink = escape_link.join("sshd_config");
         assert!(guard.check_deletable(&via_symlink).is_err());
 
-        let traversal = paths.config_dir.join("../Documents/secret.txt");
+        let traversal = paths.config_dir.join("../../etc/ssh/sshd_config");
         assert!(guard.check_deletable(&traversal).is_err());
         assert!(secret.exists());
     }
@@ -451,13 +458,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (paths, guard) = make_guard(dir.path());
 
-        let docs = paths.home.join("Documents");
-        std::fs::create_dir_all(&docs).unwrap();
-        let keep = docs.join("keep.txt");
+        let protected_dir = paths.system_etc.join("ssh");
+        std::fs::create_dir_all(&protected_dir).unwrap();
+        let keep = protected_dir.join("keep.txt");
         std::fs::write(&keep, "important").unwrap();
 
         let link = paths.config_dir.join("app-link");
-        symlink(&docs, &link).unwrap();
+        symlink(&protected_dir, &link).unwrap();
 
         guard.safe_remove(&link).unwrap();
         assert!(!link.exists());

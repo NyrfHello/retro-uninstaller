@@ -514,7 +514,7 @@ fn draw_popup(
                 Line::from(
                     "  ↑/k, ↓/j       Move cursor       PgUp/PgDn, ^/G  Page / Top / Bottom",
                 ),
-                Line::from("  Enter, →, l    Open dir / app    ←, h, Backspace Go up / parent"),
+                Line::from("  Enter, →, l    Open dir / app    ←/h/Bksp/Esc    Go up / parent"),
                 Line::from(
                     "  ~              Jump to $HOME     /               Filter current list",
                 ),

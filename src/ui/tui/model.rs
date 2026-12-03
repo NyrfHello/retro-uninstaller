@@ -605,9 +605,11 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter_selected(&rows),
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Char('<') => {
-                self.go_up()
-            }
+            KeyCode::Left
+            | KeyCode::Char('h')
+            | KeyCode::Backspace
+            | KeyCode::Char('<')
+            | KeyCode::Esc => self.go_up(),
             KeyCode::Char('~') => {
                 self.active_tab = ViewTab::Files;
                 self.fs_trail.clear();
@@ -1362,38 +1364,64 @@ mod tests {
     fn delete_key_enforces_safety_guard_and_requires_confirmation() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
-        let guard = SafetyGuard::new(&paths, &Config::default());
+        let mut cfg = Config::default();
+        cfg.safelist.protected.push("~/.ssh".into());
+        let guard = SafetyGuard::new(&paths, &cfg);
 
         let mut st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths.clone());
         st.fs_scanning = false;
         st.fs_tree = Some(FsNode {
             name: "home".into(),
             path: paths.home.clone(),
-            apparent_size: 2000,
-            disk_usage: 2048,
-            item_count: 2,
+            apparent_size: 4000,
+            disk_usage: 4096,
+            item_count: 3,
             mtime_secs: 100,
             is_dir: true,
             is_symlink: false,
             is_hidden: false,
             is_cache: false,
             read_error: false,
-            children: vec![FsNode {
-                name: ".ssh".into(),
-                path: paths.home.join(".ssh"),
-                apparent_size: 2000,
-                disk_usage: 2048,
-                item_count: 1,
-                mtime_secs: 100,
-                is_dir: true,
-                is_symlink: false,
-                is_hidden: true,
-                is_cache: false,
-                read_error: false,
-                children: vec![],
-            }],
+            children: vec![
+                FsNode {
+                    name: ".ssh".into(),
+                    path: paths.home.join(".ssh"),
+                    apparent_size: 2000,
+                    disk_usage: 2048,
+                    item_count: 1,
+                    mtime_secs: 100,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_hidden: true,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                },
+                FsNode {
+                    name: ".config".into(),
+                    path: paths.config_dir.clone(),
+                    apparent_size: 2000,
+                    disk_usage: 2048,
+                    item_count: 1,
+                    mtime_secs: 100,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_hidden: true,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                },
+            ],
         });
 
+        // First item (.config) is unprotected by default and opens confirmation
+        let eff = st.handle_key(key(KeyCode::Char('d')), &guard);
+        assert!(matches!(eff, TuiEffect::None));
+        assert!(matches!(st.popup, Popup::ConfirmDelete { .. }));
+        st.handle_key(key(KeyCode::Esc), &guard);
+
+        // Second item (.ssh) is blocked via custom [safelist].protected
+        st.handle_key(key(KeyCode::Down), &guard);
         let eff = st.handle_key(key(KeyCode::Char('d')), &guard);
         assert!(matches!(eff, TuiEffect::None));
         assert!(matches!(st.popup, Popup::Notice { is_error: true, .. }));
@@ -1495,5 +1523,106 @@ mod tests {
 
         st.remove_deleted_paths(&[root]);
         assert!(st.fs_tree.is_none());
+    }
+
+    #[test]
+    fn tui_allows_deleting_files_inside_downloads_and_music() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+
+        for folder in ["Downloads", "Music"] {
+            let folder_path = paths.home.join(folder);
+            let file_path = folder_path.join("big.iso");
+            let mut st = TuiState::new(folder_path.clone(), ViewTab::Files, true, paths.clone());
+            st.fs_scanning = false;
+            st.fs_tree = Some(FsNode {
+                name: folder.into(),
+                path: folder_path,
+                apparent_size: 4096,
+                disk_usage: 4096,
+                item_count: 2,
+                mtime_secs: 0,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: false,
+                read_error: false,
+                children: vec![FsNode {
+                    name: "big.iso".into(),
+                    path: file_path.clone(),
+                    apparent_size: 4096,
+                    disk_usage: 4096,
+                    item_count: 1,
+                    mtime_secs: 0,
+                    is_dir: false,
+                    is_symlink: false,
+                    is_hidden: false,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                }],
+            });
+
+            st.handle_key(key(KeyCode::Char('d')), &guard);
+            assert!(
+                matches!(st.popup, Popup::ConfirmDelete { ref targets, .. } if targets == &vec![file_path]),
+                "expected ConfirmDelete for {folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn esc_in_browser_goes_up_to_parent_while_popups_still_close() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.home.join("work");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+
+        // Enter 'sub'
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.fs_trail, vec![root.join("sub")]);
+
+        // Open Help popup, Esc closes popup without leaving 'sub'
+        st.handle_key(key(KeyCode::Char('?')), &guard);
+        assert!(matches!(st.popup, Popup::Help));
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(matches!(st.popup, Popup::None));
+        assert_eq!(st.fs_trail, vec![root.join("sub")]);
+
+        // Esc in normal browser acts like Left/h -> goes up to parent
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(st.fs_trail.is_empty());
+    }
+
+    #[test]
+    fn tui_trim_cache_never_targets_retro_uninstaller_backups() {
+        use crate::ui::tui::scanner_bg::scan_fs_sync;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(paths.cache_dir.join("mesa")).unwrap();
+        std::fs::write(paths.cache_dir.join("mesa/shader.bin"), vec![1u8; 512]).unwrap();
+        std::fs::create_dir_all(paths.backup_dir()).unwrap();
+        std::fs::write(paths.backup_dir().join("keep.tar.gz"), vec![2u8; 2048]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let tree = scan_fs_sync(&paths.cache_dir, &paths, &cancel, &mut |_| {}).unwrap();
+        let mut st = TuiState::new(paths.cache_dir.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.fs_tree = Some(tree);
+
+        st.handle_key(key(KeyCode::Char('T')), &guard);
+        match st.popup {
+            Popup::ConfirmDelete { ref targets, .. } => {
+                assert_eq!(targets, &vec![paths.cache_dir.join("mesa")]);
+            }
+            ref other => panic!("expected ConfirmDelete for mesa cache only, got {other:?}"),
+        }
     }
 }

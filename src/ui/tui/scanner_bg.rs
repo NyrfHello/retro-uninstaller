@@ -122,22 +122,6 @@ fn meta_mtime_secs(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_cache_dir_name(path: &Path, is_dir: bool, paths: &SystemPaths) -> bool {
-    if !is_dir {
-        return false;
-    }
-    if path.starts_with(&paths.cache_dir) && path != paths.cache_dir {
-        return true;
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "cache" | "caches" | "gpucache" | "code cache" | "shadercache"
-    )
-}
-
 fn should_skip_virtual_dir(path: &Path) -> bool {
     if VIRTUAL_KERNEL_ROOTS.iter().any(|v| path == Path::new(v)) {
         return true;
@@ -239,7 +223,7 @@ fn make_leaf_or_push_dir(
     ctx.progress.items_scanned += 1;
     ctx.maybe_emit(false, &path);
 
-    let is_cache = is_cache_dir_name(&path, true, ctx.paths);
+    let is_cache = crate::disktree::is_cache_dir(&path, true, ctx.paths);
     if should_skip_virtual_dir(&path) {
         return Ok(Some(FsNode {
             name,

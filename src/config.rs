@@ -48,14 +48,7 @@ pub struct SafelistConfig {
 impl Default for SafelistConfig {
     fn default() -> Self {
         Self {
-            protected: vec![
-                "/etc/fstab".into(),
-                "/etc/passwd".into(),
-                "~/.ssh".into(),
-                "~/.gnupg".into(),
-                "~/Documents".into(),
-                "~/Pictures".into(),
-            ],
+            protected: vec!["/etc/fstab".into(), "/etc/passwd".into()],
         }
     }
 }
@@ -105,7 +98,7 @@ mod tests {
         assert_eq!(cfg.general.theme, ThemeName::RetroGreen);
         assert!(cfg.general.confirm_prompt);
         assert!(cfg.general.auto_backup);
-        assert!(cfg.safelist.protected.iter().any(|p| p == "~/.ssh"));
+        assert_eq!(cfg.safelist.protected, vec!["/etc/fstab", "/etc/passwd"]);
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl DiskNode {
                 path: path.to_path_buf(),
                 size_bytes,
                 is_dir: false,
-                is_cache: is_cache_dir(path, paths),
+                is_cache: false,
                 children: Vec::new(),
             });
         }
@@ -235,7 +235,25 @@ fn render_children(
     }
 }
 
-fn is_cache_dir(path: &Path, paths: &SystemPaths) -> bool {
+pub(crate) fn is_cache_dir(path: &Path, is_dir: bool, paths: &SystemPaths) -> bool {
+    if !is_dir {
+        return false;
+    }
+    let app_cache = paths.cache_dir.join("retro-uninstaller");
+    if path.starts_with(&app_cache) {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| c.as_os_str() == "retro-uninstaller")
+        && let (Ok(p_canon), Ok(app_canon)) = (
+            std::fs::canonicalize(path),
+            std::fs::canonicalize(&app_cache),
+        )
+        && p_canon.starts_with(app_canon)
+    {
+        return false;
+    }
     if path.starts_with(&paths.cache_dir) && path != paths.cache_dir {
         return true;
     }
@@ -280,7 +298,7 @@ fn build_node_with_seen(
             path: path.to_path_buf(),
             size_bytes: record_file_size(&meta, seen),
             is_dir: false,
-            is_cache: is_cache_dir(path, paths),
+            is_cache: false,
             children: Vec::new(),
         };
     }
@@ -301,7 +319,7 @@ fn build_dir_node(
             path: path.to_path_buf(),
             size_bytes: path_size_with_seen(path, seen),
             is_dir: true,
-            is_cache: is_cache_dir(path, paths),
+            is_cache: is_cache_dir(path, true, paths),
             children: Vec::new(),
         };
     }
@@ -326,7 +344,7 @@ fn build_dir_node(
         path: path.to_path_buf(),
         size_bytes: total,
         is_dir: true,
-        is_cache: is_cache_dir(path, paths),
+        is_cache: is_cache_dir(path, true, paths),
         children,
     }
 }
@@ -385,5 +403,20 @@ mod tests {
         let sub = tree.node_at(&[0]).unwrap();
         assert_eq!(sub.name, "big");
         assert!(tree.node_at(&[99]).is_none());
+    }
+
+    #[test]
+    fn collect_cache_paths_excludes_retro_uninstaller_dir_and_regular_files() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        std::fs::create_dir_all(paths.cache_dir.join("mesa")).unwrap();
+        std::fs::write(paths.cache_dir.join("mesa/a.bin"), b"123").unwrap();
+        std::fs::create_dir_all(paths.backup_dir()).unwrap();
+        std::fs::write(paths.backup_dir().join("keep.tar.gz"), b"keep").unwrap();
+        std::fs::write(paths.cache_dir.join("cache"), b"regular-file").unwrap();
+
+        let tree = DiskNode::from_path(&paths.cache_dir, None, &paths).unwrap();
+        let caches = tree.collect_cache_paths();
+        assert_eq!(caches, vec![paths.cache_dir.join("mesa")]);
     }
 }

@@ -76,6 +76,12 @@ fn tree_package_mode_and_safety_refusal_on_protected_dir() {
         .stdout(predicate::str::contains("~/.cache/lutris"))
         .stdout(predicate::str::contains("DRY RUN"));
 
+    std::fs::create_dir_all(home.join(".config/retro-uninstaller")).unwrap();
+    std::fs::write(
+        home.join(".config/retro-uninstaller/config.toml"),
+        "[safelist]\nprotected = [\"~/.ssh\"]\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::write(home.join(".ssh/id_ed25519"), vec![b'k'; 4096]).unwrap();
 

@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::error::{Result, RetroError};
 use crate::paths::SystemPaths;
-use crate::safety::SafetyGuard;
+use crate::safety::{SafetyGuard, normalize_lexical};
 
 pub const MANIFEST_NAME: &str = ".retro-manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
@@ -76,12 +76,72 @@ fn unique_archive_path(dir: &Path, target: &str, ts: u64) -> PathBuf {
     dir.join(format!("{base}-{ts}-{}.tar.gz", std::process::id()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupOutcome {
+    Created(PathBuf),
+    SkippedSelfContained,
+}
+
+/// Returns true if deleting any path in `targets` would remove `paths.backup_dir()`.
+pub fn targets_overlap_backup_dir(targets: &[PathBuf], paths: &SystemPaths) -> bool {
+    let backup_dir = paths.backup_dir();
+    let backup_lex = normalize_lexical(&backup_dir).unwrap_or_else(|| backup_dir.clone());
+    let backup_canon = std::fs::canonicalize(&backup_lex).ok();
+
+    targets.iter().any(|target| {
+        let target_lex = normalize_lexical(target).unwrap_or_else(|| target.clone());
+        if backup_lex.starts_with(&target_lex) {
+            return true;
+        }
+        let target_is_symlink =
+            std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
+        if !target_is_symlink
+            && let Some(ref b_canon) = backup_canon
+            && let Ok(t_canon) = std::fs::canonicalize(&target_lex)
+        {
+            return b_canon.starts_with(&t_canon);
+        }
+        false
+    })
+}
+
+/// Creates a rollback backup unless `source_paths` contains `paths.backup_dir()`.
+pub fn create_backup_checked(
+    target: &str,
+    source_paths: &[PathBuf],
+    paths: &SystemPaths,
+) -> Result<BackupOutcome> {
+    if targets_overlap_backup_dir(source_paths, paths) {
+        return Ok(BackupOutcome::SkippedSelfContained);
+    }
+    create_backup(target, source_paths, paths).map(BackupOutcome::Created)
+}
+
 fn append_directory_filtered<W: std::io::Write>(
     builder: &mut Builder<W>,
     archive_root: &str,
     src_dir: &Path,
+    archive_path: &Path,
+    backup_dir: &Path,
 ) -> Result<()> {
-    for entry_res in WalkDir::new(src_dir).follow_links(false) {
+    let archive_canon = std::fs::canonicalize(archive_path).ok();
+    let backup_canon = std::fs::canonicalize(backup_dir).ok();
+    let src_canon = std::fs::canonicalize(src_dir).ok();
+    let walk_root = src_canon.as_deref().unwrap_or(src_dir);
+    let skip_backup_dir =
+        src_dir != backup_dir && backup_canon.as_deref().is_none_or(|b| walk_root != b);
+
+    for entry_res in WalkDir::new(walk_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let p = e.path();
+            let is_archive = p == archive_path || archive_canon.as_deref().is_some_and(|c| p == c);
+            let is_backup_dir = skip_backup_dir
+                && (p == backup_dir || backup_canon.as_deref().is_some_and(|c| p == c));
+            !is_archive && !is_backup_dir
+        })
+    {
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => return Err(RetroError::Backup(err.to_string())),
@@ -98,14 +158,14 @@ fn append_directory_filtered<W: std::io::Write>(
             continue;
         }
         let rel = path
-            .strip_prefix(src_dir)
+            .strip_prefix(walk_root)
             .map_err(|e| RetroError::Backup(e.to_string()))?;
-        let archive_path = if rel.as_os_str().is_empty() {
+        let archive_path_in_tar = if rel.as_os_str().is_empty() {
             PathBuf::from(archive_root)
         } else {
             Path::new(archive_root).join(rel)
         };
-        builder.append_path_with_name(path, &archive_path)?;
+        builder.append_path_with_name(path, &archive_path_in_tar)?;
     }
     Ok(())
 }
@@ -155,7 +215,7 @@ pub fn create_backup(
         .as_secs();
     let archive_path = unique_archive_path(&backup_dir, target, ts);
 
-    let write_res = write_backup_archive(&archive_path, target, ts, &items);
+    let write_res = write_backup_archive(&archive_path, &backup_dir, target, ts, &items);
     if write_res.is_err() {
         let _ = std::fs::remove_file(&archive_path);
     }
@@ -165,6 +225,7 @@ pub fn create_backup(
 
 fn write_backup_archive(
     archive_path: &Path,
+    backup_dir: &Path,
     target: &str,
     ts: u64,
     items: &[(PathBuf, BackupEntry)],
@@ -192,7 +253,13 @@ fn write_backup_archive(
 
     for (src, entry) in items {
         if entry.is_dir {
-            append_directory_filtered(&mut builder, &entry.archive_root, src)?;
+            append_directory_filtered(
+                &mut builder,
+                &entry.archive_root,
+                src,
+                archive_path,
+                backup_dir,
+            )?;
         } else {
             builder.append_path_with_name(src, &entry.archive_root)?;
         }
@@ -663,7 +730,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
         let guard = SafetyGuard::new(&paths, &Config::default());
-        std::fs::create_dir_all(paths.home.join(".ssh")).unwrap();
+        let protected_ssh = paths.system_etc.join("ssh");
+        std::fs::create_dir_all(&protected_ssh).unwrap();
 
         let evil_tar = dir.path().join("sym-escape.tar.gz");
         let file = File::create(&evil_tar).unwrap();
@@ -694,7 +762,7 @@ mod tests {
         sym_hdr.set_entry_type(EntryType::Symlink);
         sym_hdr.set_size(0);
         sym_hdr.set_mode(0o777);
-        sym_hdr.set_link_name(paths.home.join(".ssh")).unwrap();
+        sym_hdr.set_link_name(&protected_ssh).unwrap();
         sym_hdr.set_cksum();
         builder
             .append_data(&mut sym_hdr, "items/0/link", std::io::empty())
@@ -713,7 +781,7 @@ mod tests {
 
         assert!(restore_backup(&evil_tar, &guard, true).is_err());
         assert!(restore_backup(&evil_tar, &guard, false).is_err());
-        assert!(!paths.home.join(".ssh/authorized_keys").exists());
+        assert!(!protected_ssh.join("authorized_keys").exists());
     }
 
     #[test]
@@ -736,12 +804,106 @@ mod tests {
         std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         guard.safe_remove(&app_dir).unwrap();
 
-        let ssh_dir = paths.home.join(".ssh");
-        std::fs::create_dir_all(&ssh_dir).unwrap();
-        std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        symlink(&ssh_dir, &app_dir).unwrap();
+        let protected_ssh = paths.system_etc.join("ssh");
+        std::fs::create_dir_all(&protected_ssh).unwrap();
+        std::fs::set_permissions(&protected_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&protected_ssh, &app_dir).unwrap();
         assert!(restore_backup(&archive, &guard, false).is_err());
-        let mode = std::fs::metadata(&ssh_dir).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&protected_ssh)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn create_backup_of_cache_dir_skips_backup_dir_and_archive_self() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(paths.cache_dir.join("demo")).unwrap();
+        std::fs::write(paths.cache_dir.join("demo/item.bin"), b"payload").unwrap();
+        std::fs::create_dir_all(paths.backup_dir()).unwrap();
+        std::fs::write(paths.backup_dir().join("older.tar.gz"), b"existing-backup").unwrap();
+
+        let archive =
+            create_backup("cache", std::slice::from_ref(&paths.cache_dir), &paths).unwrap();
+        let manifest = inspect_backup(&archive).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        let file = File::open(&archive).unwrap();
+        let mut tar = Archive::new(GzDecoder::new(file));
+        let entry_names: Vec<String> = tar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entry_names.iter().any(|n| n.contains(".tar.gz")));
+
+        guard.safe_remove(&paths.cache_dir.join("demo")).unwrap();
+        restore_backup(&archive, &guard, false).unwrap();
+        assert_eq!(
+            std::fs::read(paths.cache_dir.join("demo/item.bin")).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn create_backup_via_noncanonical_cache_path_still_skips_backup_dir() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        std::fs::create_dir_all(paths.cache_dir.join("demo")).unwrap();
+        std::fs::write(paths.cache_dir.join("demo/item.bin"), b"payload").unwrap();
+        std::fs::create_dir_all(paths.backup_dir()).unwrap();
+        std::fs::write(paths.backup_dir().join("older.tar.gz"), b"existing").unwrap();
+
+        let alias_root = dir.path().join("alias_home");
+        symlink(&paths.home, &alias_root).unwrap();
+        let noncanonical_cache = alias_root.join(".cache");
+
+        let archive = create_backup(
+            "cache-alias",
+            std::slice::from_ref(&noncanonical_cache),
+            &paths,
+        )
+        .unwrap();
+        let file = File::open(&archive).unwrap();
+        let mut tar = Archive::new(GzDecoder::new(file));
+        let entry_names: Vec<String> = tar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entry_names.iter().any(|n| n.contains(".tar.gz")));
+        assert!(entry_names.iter().any(|n| n.ends_with("demo/item.bin")));
+    }
+
+    #[test]
+    fn targets_overlap_backup_dir_detects_cache_and_allows_unrelated_or_symlink() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        std::fs::create_dir_all(paths.backup_dir()).unwrap();
+        std::fs::create_dir_all(paths.cache_dir.join("mesa")).unwrap();
+
+        assert!(targets_overlap_backup_dir(
+            std::slice::from_ref(&paths.cache_dir),
+            &paths
+        ));
+        assert!(targets_overlap_backup_dir(
+            std::slice::from_ref(&paths.home),
+            &paths
+        ));
+        assert!(targets_overlap_backup_dir(
+            std::slice::from_ref(&paths.backup_dir()),
+            &paths
+        ));
+        assert!(!targets_overlap_backup_dir(
+            std::slice::from_ref(&paths.cache_dir.join("mesa")),
+            &paths
+        ));
+
+        let cache_link = paths.home.join("cache_link");
+        symlink(&paths.cache_dir, &cache_link).unwrap();
+        assert!(!targets_overlap_backup_dir(&[cache_link], &paths));
     }
 }

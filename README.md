@@ -178,7 +178,7 @@ retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.
 | `PgUp` / `Ctrl+u`, `PgDn` / `Ctrl+d` | Page up or down (10 rows) |
 | `Home` / `^`, `End` / `G` | Jump to top or bottom |
 | `Enter` / `Right` / `l` | Open directory or inspect app residuals |
-| `Left` / `h` / `Backspace` / `<` | Go up to parent directory / app list |
+| `Left` / `h` / `Backspace` / `Esc` / `<` | Go up to parent directory / app list |
 | `~` | Jump to `$HOME` and scan |
 | `/` | Filter current list (`Esc` clears, `Enter` locks) |
 | `Tab` / `u` | Switch between **Files** and **Apps** views |
@@ -211,7 +211,7 @@ retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.
 | `i` | Show metadata and safelist status modal |
 | `b` | Spawn `$SHELL` in the current directory |
 | `?` | Open keybinding help overlay |
-| `Esc` / `q` / `Ctrl+c` | Abort active scan (`Esc`), close modal, or quit |
+| `Esc` / `q` / `Ctrl+c` | Abort scan (`Esc`), close modal, go up (`Esc`), or quit (`q`) |
 
 ---
 
@@ -270,10 +270,10 @@ custom_scan_dirs = [
 protected = [
     "/etc/fstab",
     "/etc/passwd",
-    "~/.ssh",
-    "~/.gnupg",
-    "~/Documents",
-    "~/Pictures",
+    # Paths under /home are unprotected by default; add personal or credential paths here to lock them:
+    # "~/.ssh",
+    # "~/.gnupg",
+    # "~/Documents",
 ]
 ```
 
@@ -283,8 +283,8 @@ protected = [
 
 Deletion and restoration paths are validated by `SafetyGuard` before any filesystem write or unlink:
 
-- **Critical Root Lockout:** Container roots (`/`, `/etc`, `/var`, `/opt`, `/usr`, `/home`, `$HOME`, `~/.config`, `~/.local/share`, `~/.cache`, `~/.var/app`, `~/snap`) cannot be deleted directly.
-- **Protected Subtrees:** System directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/lib*`), sensitive `/etc` and `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}` paths, user directories (`~/Documents`, `~/Downloads`, `~/Pictures`, `~/Videos`, `~/Music`, `~/Desktop`, `~/.ssh`, `~/.gnupg`, `~/.pki`), shell dotfiles (`.bashrc`, `.zshrc`, `.gitconfig`), `~/.local/share/flatpak`, `~/.config/autostart`, `~/.cache/retro-uninstaller`, and `[safelist].protected` entries are blocked from deletion and restore overwrites.
+- **Critical Root Lockout:** System roots (`/`, `/etc`, `/var`, `/opt`, `/usr`, `/usr/local`, `/home`, `/root`, `/tmp`) cannot be deleted directly.
+- **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/retro-uninstaller/backups`, deleting `~/.cache` itself also removes those stored backups.
 - **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, ancestor symlink escapes are resolved, `..` traversal and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip and intra-archive symlink traversal before writing (including in `--dry-run`).
 
 ---

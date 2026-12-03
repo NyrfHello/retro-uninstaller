@@ -399,8 +399,13 @@ fn handle_delete_effect(
 
     let mut backup_note = String::new();
     if do_backup {
-        match backup::create_backup(label, targets, paths) {
-            Ok(arc) => backup_note = format!(" (backup: {})", paths.display_path(&arc)),
+        match backup::create_backup_checked(label, targets, paths) {
+            Ok(backup::BackupOutcome::Created(arc)) => {
+                backup_note = format!(" (backup: {})", paths.display_path(&arc));
+            }
+            Ok(backup::BackupOutcome::SkippedSelfContained) => {
+                backup_note = " (backup skipped: target includes backup dir)".into();
+            }
             Err(err) => {
                 state.popup = Popup::Notice {
                     title: "Backup Failed".into(),
@@ -470,8 +475,13 @@ fn handle_purge_app_effect(
 
     let mut backup_note = String::new();
     if do_backup && !all_paths.is_empty() {
-        match backup::create_backup(&app.name, &all_paths, paths) {
-            Ok(arc) => backup_note = format!(" (backup: {})", paths.display_path(&arc)),
+        match backup::create_backup_checked(&app.name, &all_paths, paths) {
+            Ok(backup::BackupOutcome::Created(arc)) => {
+                backup_note = format!(" (backup: {})", paths.display_path(&arc));
+            }
+            Ok(backup::BackupOutcome::SkippedSelfContained) => {
+                backup_note = " (backup skipped: target includes backup dir)".into();
+            }
             Err(err) => {
                 state.popup = Popup::Notice {
                     title: "Backup Failed".into(),

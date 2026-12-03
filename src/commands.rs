@@ -157,11 +157,20 @@ pub(crate) fn perform_backup_and_delete<R: BufRead, W: Write>(
         ctx.guard.check_deletable(path)?;
     }
     if create_backup_archive {
-        let archive = backup::create_backup(target_label, selected_paths, ctx.paths)?;
-        ctx.printer.plus(&format!(
-            "Creating safety rollback point in {}",
-            ctx.paths.display_path(&archive)
-        ))?;
+        match backup::create_backup_checked(target_label, selected_paths, ctx.paths)? {
+            backup::BackupOutcome::Created(archive) => {
+                ctx.printer.plus(&format!(
+                    "Creating safety rollback point in {}",
+                    ctx.paths.display_path(&archive)
+                ))?;
+            }
+            backup::BackupOutcome::SkippedSelfContained => {
+                ctx.printer.info(&format!(
+                    "Skipped rollback backup because target includes {}",
+                    ctx.paths.display_path(&ctx.paths.backup_dir())
+                ))?;
+            }
+        }
     }
     ctx.printer.plus("Purging artifacts...")?;
     let mut reclaimed = 0u64;
