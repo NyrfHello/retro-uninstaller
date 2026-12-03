@@ -206,6 +206,7 @@ retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.
 | `d` | Delete selected or marked items (safety-checked confirmation) |
 | `T` | Trim cache directories under current view |
 | `p` | Open app purge modal (`m` toggles pkg manager, `k` stops running processes, `b` toggles backup) |
+| `z` | Open Settings menu (backups, theme, CLI prompt defaults, display toggles, auto-saves to `config.toml`) |
 | `B` | Toggle automatic `.tar.gz` rollback backup before deletion |
 | `r` | Rescan current directory or app list |
 | `i` | Show metadata and safelist status modal |

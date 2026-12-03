@@ -130,7 +130,10 @@ pub fn run_tui(
     palette: Palette,
 ) -> Result<()> {
     let mut term = TerminalGuard::enter()?;
+    let mut active_config = config.clone();
+    let mut active_palette = palette;
     let mut state = TuiState::new(scan_root.clone(), initial_tab, auto_backup, paths.clone());
+    state.apply_config(&active_config, active_palette);
     if let Some(ref f) = initial_app_filter {
         state.filter_query = f.clone();
     }
@@ -234,7 +237,7 @@ pub fn run_tui(
         }
 
         term.terminal
-            .draw(|frame| render::draw(frame, &state, &mut list_state, &palette))?;
+            .draw(|frame| render::draw(frame, &state, &mut list_state, &active_palette))?;
 
         if event::poll(Duration::from_millis(50))?
             && let Event::Key(key) = event::read()?
@@ -318,6 +321,31 @@ pub fn run_tui(
                         paths,
                         guard,
                     )?;
+                }
+                TuiEffect::SaveConfigSettings {
+                    auto_backup,
+                    theme,
+                    confirm_prompt,
+                } => {
+                    active_palette = Palette::new(theme);
+                    active_config.general.auto_backup = auto_backup;
+                    active_config.general.theme = theme;
+                    active_config.general.confirm_prompt = confirm_prompt;
+                    match active_config.save(paths) {
+                        Ok(()) => {
+                            state.status_msg = format!(
+                                "Saved settings to {}",
+                                paths.display_path(&paths.app_config_file())
+                            );
+                        }
+                        Err(err) => {
+                            state.popup = Popup::Notice {
+                                title: "Config Save Failed".into(),
+                                message: err.to_string(),
+                                is_error: true,
+                            };
+                        }
+                    }
                 }
                 TuiEffect::SpawnShell(dir) => {
                     let shell = std::env::var("SHELL")

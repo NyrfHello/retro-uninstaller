@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::error::{Result, RetroError};
 use crate::paths::SystemPaths;
+use crate::safety::{SafetyGuard, write_atomic_non_symlink};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -83,6 +84,33 @@ impl Config {
             source,
         })
     }
+
+    pub fn save(&self, paths: &SystemPaths) -> Result<()> {
+        let config_path = paths.app_config_file();
+        let system_guard = SafetyGuard::new(paths, &Self::default());
+        system_guard.check_restorable(&config_path)?;
+
+        if let Some(parent) = config_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let serialized = toml::to_string_pretty(self)
+            .map_err(|e| RetroError::Backup(format!("failed to serialize config: {e}")))?;
+
+        #[cfg(unix)]
+        let existing_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::symlink_metadata(&config_path)
+                .ok()
+                .map(|m| m.permissions().mode())
+        };
+        #[cfg(not(unix))]
+        let existing_mode = None;
+
+        write_atomic_non_symlink(&config_path, serialized.as_bytes(), existing_mode)
+    }
 }
 
 #[cfg(test)]
@@ -147,5 +175,30 @@ protected = ["~/Vault"]
         paths.custom_config_file = Some(dir.path().join("does-not-exist.toml"));
         let err = Config::load(&paths).unwrap_err();
         assert!(matches!(err, RetroError::NotFound(_)));
+    }
+
+    #[test]
+    fn save_persists_general_paths_and_safelist_roundtrip_and_refuses_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut cfg = Config::default();
+        cfg.general.theme = ThemeName::Cyber;
+        cfg.general.auto_backup = false;
+        cfg.general.confirm_prompt = false;
+        cfg.paths.custom_scan_dirs = vec!["~/Apps".into()];
+        cfg.safelist.protected.push("~/Vault".into());
+
+        cfg.save(&paths).unwrap();
+        let reloaded = Config::load(&paths).unwrap();
+        assert_eq!(reloaded, cfg);
+
+        #[cfg(unix)]
+        {
+            let sym_cfg = dir.path().join("sym-config.toml");
+            std::os::unix::fs::symlink(paths.app_config_file(), &sym_cfg).unwrap();
+            let mut sym_paths = paths;
+            sym_paths.custom_config_file = Some(sym_cfg);
+            assert!(cfg.save(&sym_paths).is_err());
+        }
     }
 }

@@ -7,7 +7,9 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use crate::config::ThemeName;
 use crate::disktree::size::format_bytes;
 use crate::ui::theme::Palette;
-use crate::ui::tui::model::{DisplayRow, GraphMode, Popup, SizeMode, TuiState, ViewTab};
+use crate::ui::tui::model::{
+    DisplayRow, GraphMode, Popup, SETTING_ITEMS, SizeMode, TuiState, ViewTab,
+};
 
 struct TuiTheme {
     fg: Color,
@@ -426,7 +428,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
             .add_modifier(Modifier::BOLD),
     )]);
     let line2 = Line::from(vec![Span::styled(
-        " [↑↓/jk] Move  [Enter/l] Open  [h/←] Up  [s/n/C/M] Sort  [d] Del  [T] Cache  [Space] Mark  [Tab] Apps  [q] Quit",
+        " [↑↓/jk] Move  [Enter/l] Open  [h/←] Up  [s/n/C/M] Sort  [d] Del  [T] Cache  [Tab] Apps  [z] Settings  [q] Quit",
         Style::default().fg(theme.dim),
     )]);
     frame.render_widget(Paragraph::new(vec![line1, line2]), area);
@@ -541,6 +543,7 @@ fn draw_popup(
                 Line::from("  Space          Mark / unmark item for batch delete"),
                 Line::from("  d              Delete selected / marked (with SafetyGuard + backup)"),
                 Line::from("  T              Trim cache dirs    p  Purge selected app (Apps tab)"),
+                Line::from("  z              Settings menu (backups, theme, display, config.toml)"),
                 Line::from(
                     "  B              Toggle auto-backup b  Spawn $SHELL   r  Rescan   i  Info",
                 ),
@@ -788,6 +791,43 @@ fn draw_popup(
                 rect,
             );
         }
+        Popup::Settings { cursor } => {
+            let rect = centered_rect(76, 17, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(" Settings (z) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent));
+            let mut lines = Vec::with_capacity(SETTING_ITEMS.len() + 4);
+            for (idx, item) in SETTING_ITEMS.iter().enumerate() {
+                let (label, value, is_saved) = state.setting_display(*item);
+                let scope = if is_saved { "[saved]" } else { "[view] " };
+                let marker = if idx == *cursor { "> " } else { "  " };
+                let row_text = format!("{marker}{label:<28} [{value:<11}]  {scope}");
+                let style = if idx == *cursor {
+                    theme.selected_style(is_plain)
+                } else {
+                    Style::default().fg(theme.fg)
+                };
+                lines.push(Line::styled(row_text, style));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "  [saved] options persist automatically to config.toml",
+                Style::default().fg(theme.dim),
+            ));
+            lines.push(Line::styled(
+                "  ↑↓/jk: Move  Enter/←→: Toggle  w: Save config  Esc/z: Close",
+                Style::default().fg(theme.dim),
+            ));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
     }
 }
 
@@ -923,5 +963,12 @@ mod tests {
         let notice_str = format!("{:?}", term.backend().buffer());
         assert!(notice_str.contains("~/.bashrc:1"));
         assert!(notice_str.contains("~/.zshrc:4"));
+
+        st.popup = Popup::Settings { cursor: 0 };
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let settings_str = format!("{:?}", term.backend().buffer());
+        assert!(settings_str.contains("Settings"));
+        assert!(settings_str.contains("Rollback backup"));
+        assert!(settings_str.contains("Color theme"));
     }
 }

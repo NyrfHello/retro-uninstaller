@@ -1,11 +1,9 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::error::{Result, RetroError};
 use crate::paths::SystemPaths;
-use crate::safety::SafetyGuard;
+use crate::safety::{SafetyGuard, write_atomic_non_symlink};
 use crate::scanner::ScanQuery;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,73 +115,17 @@ pub fn clean_mimeapps_references(
         if had_trailing_newline {
             out.push('\n');
         }
-        write_atomic_non_symlink(mimeapps_path, out.as_bytes(), &meta)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode())
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        write_atomic_non_symlink(mimeapps_path, out.as_bytes(), mode)?;
     }
 
     Ok(removed_entries)
-}
-
-fn write_atomic_non_symlink(
-    dest: &Path,
-    bytes: &[u8],
-    existing_meta: &std::fs::Metadata,
-) -> Result<()> {
-    let parent = dest.parent().ok_or_else(|| {
-        RetroError::Backup(format!("invalid destination parent: {}", dest.display()))
-    })?;
-    let base_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mimeapps.list");
-    let pid = std::process::id();
-
-    let mut tmp_file = None;
-    let mut tmp_path = PathBuf::new();
-    for attempt in 0..32u32 {
-        let candidate = parent.join(format!(".{base_name}.retro-tmp.{pid}.{attempt}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                tmp_path = candidate;
-                tmp_file = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(RetroError::Io(e)),
-        }
-    }
-    let mut file = tmp_file
-        .ok_or_else(|| RetroError::Backup("failed creating unique temp file for rewrite".into()))?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(RetroError::Io(err));
-    }
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            &tmp_path,
-            std::fs::Permissions::from_mode(existing_meta.permissions().mode() & 0o777),
-        );
-    }
-    #[cfg(not(unix))]
-    let _ = existing_meta;
-
-    // Re-check right before rename so target cannot swap to a symlink during rewrite.
-    if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(RetroError::SafetyViolation {
-            path: dest.to_path_buf(),
-            reason: "destination became a symlink during mimeapps rewrite".into(),
-        });
-    }
-    std::fs::rename(&tmp_path, dest)?;
-    Ok(())
 }
 
 fn collect_dir_ext_matches(

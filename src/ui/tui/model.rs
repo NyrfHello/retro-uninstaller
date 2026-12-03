@@ -2,13 +2,40 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::config::{Config, ThemeName};
 use crate::disktree::size::path_size;
 use crate::paths::SystemPaths;
 use crate::process::{RunningProcess, is_direct_process_match};
 use crate::safety::SafetyGuard;
 use crate::scanner::references::{ConfigReference, scan_config_references};
 use crate::scanner::{ArtifactCategory, ScanQuery};
+use crate::ui::theme::Palette;
 use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingItem {
+    AutoBackup,
+    Theme,
+    ConfirmPrompt,
+    SizeMode,
+    ShowHidden,
+    DirsFirst,
+    ShowCounts,
+    ShowMtime,
+    GraphMode,
+}
+
+pub const SETTING_ITEMS: [SettingItem; 9] = [
+    SettingItem::AutoBackup,
+    SettingItem::Theme,
+    SettingItem::ConfirmPrompt,
+    SettingItem::SizeMode,
+    SettingItem::ShowHidden,
+    SettingItem::DirsFirst,
+    SettingItem::ShowCounts,
+    SettingItem::ShowMtime,
+    SettingItem::GraphMode,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewTab {
@@ -148,6 +175,9 @@ pub enum Popup {
         message: String,
         is_error: bool,
     },
+    Settings {
+        cursor: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +201,11 @@ pub enum TuiEffect {
         purge_native: bool,
         stop_procs: Vec<RunningProcess>,
         references: Vec<ConfigReference>,
+    },
+    SaveConfigSettings {
+        auto_backup: bool,
+        theme: ThemeName,
+        confirm_prompt: bool,
     },
     SpawnShell(PathBuf),
 }
@@ -199,6 +234,8 @@ pub struct TuiState {
     pub show_mtime: bool,
     pub show_hidden: bool,
     pub auto_backup: bool,
+    pub theme: ThemeName,
+    pub confirm_prompt: bool,
     pub marked: BTreeSet<PathBuf>,
     pub filter_active: bool,
     pub filter_query: String,
@@ -239,6 +276,8 @@ impl TuiState {
             show_mtime: false,
             show_hidden: true,
             auto_backup,
+            theme: ThemeName::RetroGreen,
+            confirm_prompt: true,
             marked: BTreeSet::new(),
             filter_active: false,
             filter_query: String::new(),
@@ -246,6 +285,113 @@ impl TuiState {
             status_msg: String::new(),
             paths,
             spinner_tick: 0,
+        }
+    }
+
+    pub fn apply_config(&mut self, config: &Config, palette: Palette) {
+        self.theme = palette.theme;
+        self.confirm_prompt = config.general.confirm_prompt;
+    }
+
+    pub fn setting_display(&self, item: SettingItem) -> (&'static str, String, bool) {
+        let bool_label = |b: bool| {
+            if b {
+                "ON".to_string()
+            } else {
+                "OFF".to_string()
+            }
+        };
+        match item {
+            SettingItem::AutoBackup => (
+                "Rollback backup on delete",
+                bool_label(self.auto_backup),
+                true,
+            ),
+            SettingItem::Theme => (
+                "Color theme (live)",
+                theme_label(self.theme).to_string(),
+                true,
+            ),
+            SettingItem::ConfirmPrompt => (
+                "CLI delete confirmations",
+                bool_label(self.confirm_prompt),
+                true,
+            ),
+            SettingItem::SizeMode => (
+                "Size display unit",
+                self.size_mode.label().to_string(),
+                false,
+            ),
+            SettingItem::ShowHidden => {
+                ("Show hidden dotfiles", bool_label(self.show_hidden), false)
+            }
+            SettingItem::DirsFirst => (
+                "Directories before files",
+                bool_label(self.dirs_first),
+                false,
+            ),
+            SettingItem::ShowCounts => ("Show item counts", bool_label(self.show_counts), false),
+            SettingItem::ShowMtime => ("Show modified times", bool_label(self.show_mtime), false),
+            SettingItem::GraphMode => (
+                "Usage graph display",
+                graph_mode_label(self.graph_mode).to_string(),
+                false,
+            ),
+        }
+    }
+
+    fn apply_setting_step(&mut self, item: SettingItem, forward: bool) -> TuiEffect {
+        match item {
+            SettingItem::AutoBackup => {
+                self.auto_backup = !self.auto_backup;
+                self.save_config_effect()
+            }
+            SettingItem::Theme => {
+                self.theme = cycle_theme(self.theme, forward);
+                self.save_config_effect()
+            }
+            SettingItem::ConfirmPrompt => {
+                self.confirm_prompt = !self.confirm_prompt;
+                self.save_config_effect()
+            }
+            SettingItem::SizeMode => {
+                self.size_mode = match self.size_mode {
+                    SizeMode::DiskUsage => SizeMode::Apparent,
+                    SizeMode::Apparent => SizeMode::DiskUsage,
+                };
+                self.clamp_cursor();
+                TuiEffect::None
+            }
+            SettingItem::ShowHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.clamp_cursor();
+                TuiEffect::None
+            }
+            SettingItem::DirsFirst => {
+                self.dirs_first = !self.dirs_first;
+                self.clamp_cursor();
+                TuiEffect::None
+            }
+            SettingItem::ShowCounts => {
+                self.show_counts = !self.show_counts;
+                TuiEffect::None
+            }
+            SettingItem::ShowMtime => {
+                self.show_mtime = !self.show_mtime;
+                TuiEffect::None
+            }
+            SettingItem::GraphMode => {
+                self.graph_mode = cycle_graph_mode(self.graph_mode, forward);
+                TuiEffect::None
+            }
+        }
+    }
+
+    fn save_config_effect(&self) -> TuiEffect {
+        TuiEffect::SaveConfigSettings {
+            auto_backup: self.auto_backup,
+            theme: self.theme,
+            confirm_prompt: self.confirm_prompt,
         }
     }
 
@@ -732,13 +878,48 @@ impl TuiState {
             KeyCode::Char('p') => self.prepare_purge_app(&rows),
             KeyCode::Char('r') => self.refresh_current(),
             KeyCode::Char('b') => TuiEffect::SpawnShell(self.current_dir_path()),
+            KeyCode::Char('z') => {
+                self.popup = Popup::Settings { cursor: 0 };
+                TuiEffect::None
+            }
             _ => TuiEffect::None,
         }
     }
 
     fn handle_popup_key(&mut self, key: KeyEvent) -> TuiEffect {
+        let settings_action = match &mut self.popup {
+            Popup::Settings { cursor } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('z') => {
+                    self.popup = Popup::None;
+                    return TuiEffect::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *cursor = if *cursor == 0 {
+                        SETTING_ITEMS.len() - 1
+                    } else {
+                        *cursor - 1
+                    };
+                    return TuiEffect::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *cursor = (*cursor + 1) % SETTING_ITEMS.len();
+                    return TuiEffect::None;
+                }
+                KeyCode::Char('w') => return self.save_config_effect(),
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+                    Some((SETTING_ITEMS[*cursor], true))
+                }
+                KeyCode::Left | KeyCode::Char('h') => Some((SETTING_ITEMS[*cursor], false)),
+                _ => return TuiEffect::None,
+            },
+            _ => None,
+        };
+        if let Some((item, forward)) = settings_action {
+            return self.apply_setting_step(item, forward);
+        }
+
         match &mut self.popup {
-            Popup::None => TuiEffect::None,
+            Popup::None | Popup::Settings { .. } => TuiEffect::None,
             Popup::Help | Popup::Info(_) | Popup::Notice { .. } => {
                 if matches!(
                     key.code,
@@ -1262,6 +1443,60 @@ impl TuiState {
     }
 }
 
+fn theme_label(theme: ThemeName) -> &'static str {
+    match theme {
+        ThemeName::RetroGreen => "retro-green",
+        ThemeName::Amber => "amber",
+        ThemeName::Cyber => "cyber",
+        ThemeName::Plain => "plain",
+    }
+}
+
+fn cycle_option<T: Copy + PartialEq>(order: &[T], current: T, forward: bool) -> T {
+    let idx = order.iter().position(|item| *item == current).unwrap_or(0);
+    let next = if forward {
+        (idx + 1) % order.len()
+    } else {
+        (idx + order.len() - 1) % order.len()
+    };
+    order[next]
+}
+
+fn cycle_theme(theme: ThemeName, forward: bool) -> ThemeName {
+    cycle_option(
+        &[
+            ThemeName::RetroGreen,
+            ThemeName::Amber,
+            ThemeName::Cyber,
+            ThemeName::Plain,
+        ],
+        theme,
+        forward,
+    )
+}
+
+fn graph_mode_label(mode: GraphMode) -> &'static str {
+    match mode {
+        GraphMode::Both => "Bar+Pct",
+        GraphMode::Bar => "Bar",
+        GraphMode::Percent => "Percent",
+        GraphMode::None => "Off",
+    }
+}
+
+fn cycle_graph_mode(mode: GraphMode, forward: bool) -> GraphMode {
+    cycle_option(
+        &[
+            GraphMode::Both,
+            GraphMode::Bar,
+            GraphMode::Percent,
+            GraphMode::None,
+        ],
+        mode,
+        forward,
+    )
+}
+
 fn collect_cache_fs_nodes(
     node: &FsNode,
     size_mode: SizeMode,
@@ -1766,5 +2001,60 @@ mod tests {
             }
             ref other => panic!("expected ConfirmDelete for mesa cache only, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn settings_menu_opens_on_z_toggles_persisted_and_view_options_and_emits_save() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+
+        // 'z' opens Settings modal at item 0 (AutoBackup)
+        let eff = st.handle_key(key(KeyCode::Char('z')), &guard);
+        assert!(matches!(eff, TuiEffect::None));
+        assert!(matches!(st.popup, Popup::Settings { cursor: 0 }));
+
+        // Toggle AutoBackup (item 0) -> emits SaveConfigSettings
+        let eff = st.handle_key(key(KeyCode::Enter), &guard);
+        assert!(!st.auto_backup);
+        assert!(matches!(
+            eff,
+            TuiEffect::SaveConfigSettings {
+                auto_backup: false,
+                ..
+            }
+        ));
+
+        // Move down to Theme (item 1) and cycle theme -> Cyber/Amber
+        st.handle_key(key(KeyCode::Down), &guard);
+        assert!(matches!(st.popup, Popup::Settings { cursor: 1 }));
+        let eff = st.handle_key(key(KeyCode::Right), &guard);
+        assert_eq!(st.theme, ThemeName::Amber);
+        assert!(matches!(
+            eff,
+            TuiEffect::SaveConfigSettings {
+                theme: ThemeName::Amber,
+                ..
+            }
+        ));
+
+        // Move down to SizeMode (item 3, non-persisted view option) -> no disk write
+        st.handle_key(key(KeyCode::Char('j')), &guard);
+        st.handle_key(key(KeyCode::Char('j')), &guard);
+        assert!(matches!(st.popup, Popup::Settings { cursor: 3 }));
+        let eff = st.handle_key(key(KeyCode::Char(' ')), &guard);
+        assert_eq!(st.size_mode, SizeMode::Apparent);
+        assert!(matches!(eff, TuiEffect::None));
+
+        // Explicit 'w' triggers SaveConfigSettings even while on a view item
+        let eff = st.handle_key(key(KeyCode::Char('w')), &guard);
+        assert!(matches!(eff, TuiEffect::SaveConfigSettings { .. }));
+
+        // Esc closes Settings modal without changing fs_trail
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(matches!(st.popup, Popup::None));
     }
 }

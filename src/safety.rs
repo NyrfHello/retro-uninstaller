@@ -1,4 +1,6 @@
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
@@ -237,6 +239,75 @@ impl SafetyGuard {
 
         Ok(())
     }
+}
+
+/// Atomically writes `bytes` to `dest`, refusing symlinks and creating a unique sibling temp file.
+pub fn write_atomic_non_symlink(
+    dest: &Path,
+    bytes: &[u8],
+    existing_mode: Option<u32>,
+) -> Result<()> {
+    if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(RetroError::SafetyViolation {
+            path: dest.to_path_buf(),
+            reason: format!("refusing to overwrite symlink {}", dest.display()),
+        });
+    }
+    let parent = dest.parent().ok_or_else(|| {
+        RetroError::Backup(format!("invalid destination parent: {}", dest.display()))
+    })?;
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("retro-tmp");
+    let pid = std::process::id();
+
+    let mut tmp_file = None;
+    let mut tmp_path = PathBuf::new();
+    for attempt in 0..32u32 {
+        let candidate = parent.join(format!(".{base_name}.retro-tmp.{pid}.{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RetroError::Io(e)),
+        }
+    }
+    let mut file = tmp_file
+        .ok_or_else(|| RetroError::Backup("failed creating unique temp file for rewrite".into()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RetroError::Io(err));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode & 0o777));
+    }
+    #[cfg(not(unix))]
+    let _ = existing_mode;
+
+    if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RetroError::SafetyViolation {
+            path: dest.to_path_buf(),
+            reason: format!(
+                "destination became a symlink during write: {}",
+                dest.display()
+            ),
+        });
+    }
+    std::fs::rename(&tmp_path, dest)?;
+    Ok(())
 }
 
 pub fn normalize_lexical(path: &Path) -> Option<PathBuf> {
