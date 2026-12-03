@@ -8,12 +8,71 @@ use crate::safety::SafetyGuard;
 pub struct StandaloneManager;
 
 pub(crate) fn search_dirs(paths: &SystemPaths) -> Vec<PathBuf> {
-    vec![
+    let mut dirs = Vec::new();
+    for dir in [
         paths.home.join(".local/bin"),
+        paths.home.join("bin"),
         paths.home.join("Applications"),
         paths.system_opt.clone(),
         paths.system_local_bin.clone(),
-    ]
+    ] {
+        if dir != paths.home && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+fn is_executable_binary(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Equivalent to `which -a <query>` across `$PATH` and standard local binary folders.
+pub fn find_path_executables(query: &str, paths: &SystemPaths) -> Vec<PathBuf> {
+    let q_trimmed = query.trim();
+    if q_trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for dir in paths.path_dirs.iter().cloned().chain([
+        paths.home.join(".local/bin"),
+        paths.home.join("bin"),
+        paths.system_local_bin.clone(),
+    ]) {
+        if dir != paths.home && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    let mut hits = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case(q_trimmed) {
+                let path = entry.path();
+                if is_executable_binary(&path) && !hits.contains(&path) {
+                    hits.push(path);
+                }
+            }
+        }
+    }
+    hits
 }
 
 pub(crate) fn normalized_standalone_base(entry_name: &str) -> String {
@@ -54,8 +113,24 @@ fn matches_standalone_name(entry_name: &str, query_lower: &str) -> bool {
         || stem.starts_with(&format!("{query_lower}_"))
 }
 
-fn is_standalone_candidate(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+fn is_standalone_candidate(path: &Path, dir_allows_bundle_dir: bool) -> bool {
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() {
+        return std::fs::metadata(path).is_ok_and(|m| m.is_file());
+    }
+    if link_meta.is_dir() {
+        return dir_allows_bundle_dir;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+    {
+        return link_meta.is_file();
+    }
+    is_executable_binary(path)
 }
 
 impl PackageManager for StandaloneManager {
@@ -77,14 +152,31 @@ impl PackageManager for StandaloneManager {
         let mut matched = Vec::new();
 
         for dir in search_dirs(paths) {
+            let dir_allows_bundle_dir =
+                dir == paths.home.join("Applications") || dir == paths.system_opt;
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let path = entry.path();
-                if matches_standalone_name(&name, &q_lower) && is_standalone_candidate(&path) {
+                if matches_standalone_name(&name, &q_lower)
+                    && is_standalone_candidate(&path, dir_allows_bundle_dir)
+                {
                     matched.push(path);
+                }
+            }
+        }
+
+        let downloads = paths.home.join("Downloads");
+        if let Ok(entries) = std::fs::read_dir(&downloads) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().ends_with(".appimage")
+                    && matches_standalone_name(&name, &q_lower)
+                    && is_standalone_candidate(&entry.path(), false)
+                {
+                    matched.push(entry.path());
                 }
             }
         }
@@ -118,6 +210,14 @@ impl PackageManager for StandaloneManager {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 out.extend(normalized_standalone_stems(&name));
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(paths.home.join("Downloads")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().ends_with(".appimage") {
+                    out.extend(normalized_standalone_stems(&name));
+                }
             }
         }
         out

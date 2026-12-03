@@ -4,8 +4,10 @@ use std::path::PathBuf;
 
 use crate::disktree::size::path_size;
 use crate::paths::SystemPaths;
+use crate::process::{RunningProcess, is_direct_process_match};
 use crate::safety::SafetyGuard;
-use crate::scanner::ArtifactCategory;
+use crate::scanner::references::{ConfigReference, scan_config_references};
+use crate::scanner::{ArtifactCategory, ScanQuery};
 use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +138,10 @@ pub enum Popup {
     ConfirmPurgeApp {
         app: AppFootprint,
         confirm_yes: bool,
+        purge_native: bool,
+        running_procs: Vec<RunningProcess>,
+        stop_running: bool,
+        references: Vec<ConfigReference>,
     },
     Notice {
         title: String,
@@ -151,6 +157,9 @@ pub enum TuiEffect {
     CancelScan,
     StartFsScan(PathBuf),
     StartAppsScan,
+    PreparePurgeApp {
+        app_name: String,
+    },
     ExecuteDelete {
         targets: Vec<PathBuf>,
         label: String,
@@ -159,6 +168,9 @@ pub enum TuiEffect {
     ExecutePurgeApp {
         app: AppFootprint,
         backup: bool,
+        purge_native: bool,
+        stop_procs: Vec<RunningProcess>,
+        references: Vec<ConfigReference>,
     },
     SpawnShell(PathBuf),
 }
@@ -500,8 +512,12 @@ impl TuiState {
                 .iter()
                 .fold(0u64, |acc, a| acc.saturating_add(a.size_bytes));
         }
-        self.apps
-            .retain(|a| !a.artifacts.is_empty() || !a.packages.is_empty());
+        self.apps.retain(|a| {
+            !a.artifacts.is_empty()
+                || a.packages
+                    .iter()
+                    .any(|p| p.manager == "flatpak" || p.manager == "snap")
+        });
         if let Some(ref sel) = self.selected_app_name
             && !self.apps.iter().any(|a| &a.name == sel)
         {
@@ -708,18 +724,12 @@ impl TuiState {
                 self.open_info(&rows, guard);
                 TuiEffect::None
             }
-            KeyCode::Char('d') => {
-                self.prepare_delete(&rows, guard);
-                TuiEffect::None
-            }
+            KeyCode::Char('d') => self.prepare_delete(&rows, guard),
             KeyCode::Char('T') => {
                 self.prepare_trim_cache(guard);
                 TuiEffect::None
             }
-            KeyCode::Char('p') => {
-                self.prepare_purge_app(&rows);
-                TuiEffect::None
-            }
+            KeyCode::Char('p') => self.prepare_purge_app(&rows),
             KeyCode::Char('r') => self.refresh_current(),
             KeyCode::Char('b') => TuiEffect::SpawnShell(self.current_dir_path()),
             _ => TuiEffect::None,
@@ -789,13 +799,32 @@ impl TuiState {
                 }
                 _ => TuiEffect::None,
             },
-            Popup::ConfirmPurgeApp { app, confirm_yes } => match key.code {
+            Popup::ConfirmPurgeApp {
+                app,
+                confirm_yes,
+                purge_native,
+                running_procs,
+                stop_running,
+                references,
+            } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
                     self.popup = Popup::None;
                     TuiEffect::None
                 }
                 KeyCode::Char('b') | KeyCode::Char('B') => {
                     self.auto_backup = !self.auto_backup;
+                    TuiEffect::None
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    if app.packages.iter().any(|p| p.manager != "standalone") {
+                        *purge_native = !*purge_native;
+                    }
+                    TuiEffect::None
+                }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    if !running_procs.is_empty() {
+                        *stop_running = !*stop_running;
+                    }
                     TuiEffect::None
                 }
                 KeyCode::Left
@@ -810,6 +839,13 @@ impl TuiState {
                     let eff = TuiEffect::ExecutePurgeApp {
                         app: app.clone(),
                         backup: self.auto_backup,
+                        purge_native: *purge_native,
+                        stop_procs: if *stop_running {
+                            running_procs.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        references: references.clone(),
                     };
                     self.popup = Popup::None;
                     eff
@@ -819,6 +855,13 @@ impl TuiState {
                         let eff = TuiEffect::ExecutePurgeApp {
                             app: app.clone(),
                             backup: self.auto_backup,
+                            purge_native: *purge_native,
+                            stop_procs: if *stop_running {
+                                running_procs.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            references: references.clone(),
                         };
                         self.popup = Popup::None;
                         eff
@@ -1060,7 +1103,7 @@ impl TuiState {
         }
     }
 
-    fn prepare_delete(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) {
+    fn prepare_delete(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
         if !self.marked.is_empty() {
             let mut targets = Vec::new();
             let mut total_bytes = 0u64;
@@ -1071,7 +1114,7 @@ impl TuiState {
                         message: err.to_string(),
                         is_error: true,
                     };
-                    return;
+                    return TuiEffect::None;
                 }
                 total_bytes = total_bytes.saturating_add(self.size_for_path(p));
                 targets.push(p.clone());
@@ -1082,11 +1125,11 @@ impl TuiState {
                 total_bytes,
                 confirm_yes: false,
             };
-            return;
+            return TuiEffect::None;
         }
 
         let Some(row) = rows.get(self.cursor) else {
-            return;
+            return TuiEffect::None;
         };
         match row {
             DisplayRow::FsChild {
@@ -1101,7 +1144,7 @@ impl TuiState {
                         message: err.to_string(),
                         is_error: true,
                     };
-                    return;
+                    return TuiEffect::None;
                 }
                 self.popup = Popup::ConfirmDelete {
                     title: name.clone(),
@@ -1109,6 +1152,7 @@ impl TuiState {
                     total_bytes: *size_bytes,
                     confirm_yes: false,
                 };
+                TuiEffect::None
             }
             DisplayRow::AppArtifact {
                 path, size_bytes, ..
@@ -1119,7 +1163,7 @@ impl TuiState {
                         message: err.to_string(),
                         is_error: true,
                     };
-                    return;
+                    return TuiEffect::None;
                 }
                 self.popup = Popup::ConfirmDelete {
                     title: self.paths.display_path(path),
@@ -1127,9 +1171,10 @@ impl TuiState {
                     total_bytes: *size_bytes,
                     confirm_yes: false,
                 };
+                TuiEffect::None
             }
             DisplayRow::App { .. } => self.prepare_purge_app(rows),
-            DisplayRow::Parent => {}
+            DisplayRow::Parent => TuiEffect::None,
         }
     }
 
@@ -1176,9 +1221,9 @@ impl TuiState {
         };
     }
 
-    fn prepare_purge_app(&mut self, rows: &[DisplayRow]) {
+    fn prepare_purge_app(&mut self, rows: &[DisplayRow]) -> TuiEffect {
         if self.active_tab != ViewTab::Apps {
-            return;
+            return TuiEffect::None;
         }
         let app_name_opt = if let Some(ref selected) = self.selected_app_name {
             Some(selected.clone())
@@ -1189,12 +1234,29 @@ impl TuiState {
         };
 
         let Some(name) = app_name_opt else {
-            return;
+            return TuiEffect::None;
         };
-        if let Some(app) = self.apps.iter().find(|a| a.name == name) {
+        if self.apps.iter().any(|a| a.name == name) {
+            return TuiEffect::PreparePurgeApp { app_name: name };
+        }
+        TuiEffect::None
+    }
+
+    pub fn open_confirm_purge_app(&mut self, app_name: &str, running_procs: Vec<RunningProcess>) {
+        if let Some(app) = self.apps.iter().find(|a| a.name == app_name) {
+            let query = ScanQuery::from_packages(&app.name, &app.packages);
+            let references = scan_config_references(&query, &self.paths);
+            let direct_procs: Vec<RunningProcess> = running_procs
+                .into_iter()
+                .filter(|p| is_direct_process_match(p, &query.terms))
+                .collect();
             self.popup = Popup::ConfirmPurgeApp {
                 app: app.clone(),
                 confirm_yes: false,
+                purge_native: false,
+                running_procs: direct_procs,
+                stop_running: false,
+                references,
             };
         }
     }
@@ -1595,7 +1657,87 @@ mod tests {
 
         // Esc in normal browser acts like Left/h -> goes up to parent
         st.handle_key(key(KeyCode::Esc), &guard);
-        assert!(st.fs_trail.is_empty());
+        assert!(st.fs_tree.as_ref().is_some() && st.fs_trail.is_empty());
+    }
+
+    #[test]
+    fn confirm_purge_app_defaults_to_files_only_and_toggles_native_and_stop_running() {
+        use crate::pkgmanager::InstalledPackage;
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.home.join(".bashrc"), "alias dc='discord'\n").unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+        st.apps_scanning = false;
+        st.apps = vec![AppFootprint {
+            name: "discord".into(),
+            manager: "pacman".into(),
+            is_orphan: false,
+            packages: vec![InstalledPackage {
+                manager: "pacman",
+                canonical_id: "discord".into(),
+                display_name: "discord".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec![
+                    "sudo".into(),
+                    "pacman".into(),
+                    "-Rns".into(),
+                    "discord".into(),
+                ],
+                standalone_paths: vec![],
+            }],
+            artifacts: vec![],
+            total_bytes: 0,
+        }];
+
+        // Pressing 'p' emits PreparePurgeApp so caller can query live processes cleanly
+        let eff = st.handle_key(key(KeyCode::Char('p')), &guard);
+        assert!(
+            matches!(eff, TuiEffect::PreparePurgeApp { ref app_name } if app_name == "discord")
+        );
+
+        st.open_confirm_purge_app(
+            "discord",
+            vec![RunningProcess {
+                pid: 4242,
+                comm: "Discord".into(),
+                cmdline: "/opt/discord/Discord".into(),
+            }],
+        );
+        match st.popup {
+            Popup::ConfirmPurgeApp {
+                purge_native,
+                stop_running,
+                ref references,
+                ..
+            } => {
+                assert!(!purge_native);
+                assert!(!stop_running);
+                assert_eq!(references.len(), 1);
+            }
+            ref other => panic!("expected ConfirmPurgeApp, got {other:?}"),
+        }
+
+        // Toggle 'm' (native package removal) and 'k' (enable stop running before purge)
+        st.handle_key(key(KeyCode::Char('m')), &guard);
+        st.handle_key(key(KeyCode::Char('k')), &guard);
+        let eff = st.handle_key(key(KeyCode::Char('y')), &guard);
+        match eff {
+            TuiEffect::ExecutePurgeApp {
+                purge_native,
+                stop_procs,
+                ..
+            } => {
+                assert!(purge_native);
+                assert_eq!(stop_procs.len(), 1);
+                assert_eq!(stop_procs[0].pid, 4242);
+            }
+            other => panic!("expected ExecutePurgeApp, got {other:?}"),
+        }
     }
 
     #[test]

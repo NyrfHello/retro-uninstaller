@@ -1,4 +1,5 @@
 pub mod desktop;
+pub mod references;
 pub mod sandbox;
 pub mod system;
 pub mod systemd;
@@ -522,6 +523,58 @@ mod tests {
                 .broken_desktops
                 .iter()
                 .any(|a| a.path.ends_with("missing-flatpak.desktop"))
+        );
+    }
+
+    #[test]
+    fn scans_rc_files_aur_caches_fish_completions_and_autostart_entries() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let rc_file = paths.config_dir.join("obsidianrc");
+        let noise_rc = paths.config_dir.join("obrc");
+        std::fs::write(&rc_file, b"k=v").unwrap();
+        std::fs::write(&noise_rc, b"ignore").unwrap();
+
+        let yay_pkg = paths.cache_dir.join("yay/obsidian-bin");
+        let paru_pkg = paths.cache_dir.join("paru/clone/obsidian-git");
+        let fish_comp = paths
+            .cache_dir
+            .join("fish/generated_completions/obsidian.fish");
+        let autostart = paths.config_dir.join("autostart/obsidian-tray.desktop");
+        std::fs::create_dir_all(&yay_pkg).unwrap();
+        std::fs::create_dir_all(&paru_pkg).unwrap();
+        std::fs::create_dir_all(fish_comp.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(autostart.parent().unwrap()).unwrap();
+        std::fs::write(yay_pkg.join("PKGBUILD"), b"pkg").unwrap();
+        std::fs::write(paru_pkg.join("PKGBUILD"), b"pkg").unwrap();
+        std::fs::write(&fish_comp, b"complete -c obsidian").unwrap();
+        std::fs::write(
+            &autostart,
+            "[Desktop Entry]\nName=Obsidian Tray\nExec=obsidian --tray\n",
+        )
+        .unwrap();
+
+        let query = ScanQuery::from_packages("obsidian", &[]);
+        let res = scan_package_residuals(&query, &paths, &cfg, &guard, false).unwrap();
+        let found: Vec<&PathBuf> = res.artifacts.iter().map(|a| &a.path).collect();
+
+        assert!(found.contains(&&rc_file));
+        assert!(!found.contains(&&noise_rc));
+        assert!(found.contains(&&yay_pkg));
+        assert!(found.contains(&&paru_pkg));
+        assert!(found.contains(&&fish_comp));
+        assert!(found.contains(&&autostart));
+
+        let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, true).unwrap();
+        assert!(
+            !health
+                .orphan_residuals
+                .iter()
+                .any(|a| a.path.ends_with("yay") || a.path.ends_with("paru"))
         );
     }
 }

@@ -88,11 +88,11 @@ Target: discord (Detected via flatpak, pacman)
 ## Key Features
 
 - **Interactive `ncdu` Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and `rofl0r/ncdu`-style single-key navigation.
-- **Installed Apps & Orphan Residuals Tab:** Press `Tab` inside the TUI to view installed apps and orphaned app directories sorted by total footprint, inspect individual residual paths, or purge them directly.
-- **Multi-Backend Package Detection:** Integrates with `pacman`, `apt` (`apt-get` / `dpkg-query`), `dnf`, `zypper`, `flatpak`, `snap`, and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `/opt`, and `/usr/local/bin`.
-- **Deep Heuristic Residual Scanner:** Traverses `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and icon assets, `systemd` user units, `/etc`, `/var`, `/opt`, and optional `--deep` home dotfiles or custom scan paths.
-- **System Health Diagnostics (`scan`):** Detects orphaned app directories, broken `.desktop` launchers (including uninstalled Flatpak launchers and quoted `Exec=` paths), dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`).
-- **Safety & Rollback Engine:** Hardcoded protection for critical OS roots and personal user directories, symlink-safe removal and restoration, dry-run simulation (`--dry-run`), and `.tar.gz` rollback archives restorable via `retro-uninstaller restore <archive>`.
+- **Installed Apps & Orphan Residuals Tab:** Press `Tab` inside the TUI to view installed apps and orphaned app directories sorted by total footprint, inspect individual residual paths, or purge them directly (`p` defaults to files-only removal; press `m` in the confirmation modal to also run the package manager and `k` to stop running processes first).
+- **Multi-Backend Package Detection:** Integrates with `pacman` (`-Qi`, `-Qlq`, `-Qs`, `-Rsp` preview, `sudo pacman -Rns`), `apt`, `dnf`, `zypper`, `flatpak` (`uninstall --delete-data`), `snap`, `$PATH` executables (`which -a`), and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `~/Downloads/*.AppImage`, `/opt`, and `/usr/local/bin`.
+- **Six-Layer Deep Residual & Reference Cleanup:** Stops running processes (`pgrep` / `SIGTERM`), previews dependencies, removes `$XDG_CONFIG_HOME`, `<app>rc`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` (including AUR `~/.cache/yay` / `~/.cache/paru/clone` and Fish completions), `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and `~/.config/autostart` entries, icons, `systemd` user units, audits `~/.config/mimeapps.list` and shell/Hyprland dotfile references, and runs a post-purge verification pass.
+- **System Health Diagnostics (`scan`):** Detects orphaned app directories, broken launchers in `~/.local/share/applications` and `~/.config/autostart` (including uninstalled Flatpak launchers and quoted `Exec=` paths), dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`).
+- **Safety & Rollback Engine:** Locks critical OS roots (`/`, `/etc`, `/var`, `/usr`, `/home`, etc.), core `/etc` & `/var/lib/*` subtrees, and custom `[safelist].protected` entries while leaving `/home` containers unprotected by default, prevents accidental cache-trim or self-backup loops on `~/.cache/retro-uninstaller`, and creates `.tar.gz` rollback archives restorable via `retro-uninstaller restore <archive>`.
 
 ---
 
@@ -205,7 +205,7 @@ retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.
 | `Space` | Mark or unmark item for batch deletion |
 | `d` | Delete selected or marked items (safety-checked confirmation) |
 | `T` | Trim cache directories under current view |
-| `p` | Purge selected application and residuals (Apps tab) |
+| `p` | Open app purge modal (`m` toggles pkg manager, `k` stops running processes, `b` toggles backup) |
 | `B` | Toggle automatic `.tar.gz` rollback backup before deletion |
 | `r` | Rescan current directory or app list |
 | `i` | Show metadata and safelist status modal |

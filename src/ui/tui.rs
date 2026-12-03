@@ -26,7 +26,10 @@ use crate::disktree::size::format_bytes;
 use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{RealCommandRunner, uninstall_via_manager};
+use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
+use crate::scanner::ScanQuery;
+use crate::scanner::references::ConfigReference;
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{Popup, SizeMode, TuiEffect, TuiState, ViewTab};
 use crate::ui::tui::scanner_bg::{AppsScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan};
@@ -279,6 +282,17 @@ pub fn run_tui(
                         Arc::clone(&apps_cancel),
                     ));
                 }
+                TuiEffect::PreparePurgeApp { app_name } => {
+                    let runner = RealCommandRunner::from_paths(paths);
+                    let terms = state
+                        .apps
+                        .iter()
+                        .find(|a| a.name == app_name)
+                        .map(|a| ScanQuery::from_packages(&a.name, &a.packages).terms)
+                        .unwrap_or_else(|| vec![app_name.clone()]);
+                    let procs = find_running_processes(&terms, &runner);
+                    state.open_confirm_purge_app(&app_name, procs);
+                }
                 TuiEffect::ExecuteDelete {
                     targets,
                     label,
@@ -289,8 +303,21 @@ pub fn run_tui(
                 TuiEffect::ExecutePurgeApp {
                     app,
                     backup: do_backup,
+                    purge_native,
+                    stop_procs,
+                    references,
                 } => {
-                    handle_purge_app_effect(&mut term, &mut state, &app, do_backup, paths, guard)?;
+                    handle_purge_app_effect(
+                        &mut term,
+                        &mut state,
+                        &app,
+                        do_backup,
+                        purge_native,
+                        &stop_procs,
+                        &references,
+                        paths,
+                        guard,
+                    )?;
                 }
                 TuiEffect::SpawnShell(dir) => {
                     let shell = std::env::var("SHELL")
@@ -443,11 +470,15 @@ fn handle_delete_effect(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_purge_app_effect(
     term: &mut TerminalGuard,
     state: &mut TuiState,
     app: &crate::ui::tui::scanner_bg::AppFootprint,
     do_backup: bool,
+    purge_native: bool,
+    stop_procs: &[RunningProcess],
+    references: &[ConfigReference],
     paths: &SystemPaths,
     guard: &SafetyGuard,
 ) -> Result<()> {
@@ -468,6 +499,15 @@ fn handle_purge_app_effect(
                 is_error: true,
             };
             return Ok(());
+        }
+    }
+
+    let runner = RealCommandRunner::from_paths(paths);
+    if !stop_procs.is_empty() {
+        let terms = ScanQuery::from_packages(&app.name, &app.packages).terms;
+        let stopped = stop_processes(stop_procs, &terms, &runner)?;
+        if !stopped.is_empty() {
+            std::thread::sleep(Duration::from_millis(150));
         }
     }
 
@@ -493,26 +533,26 @@ fn handle_purge_app_effect(
         }
     }
 
-    let runner = RealCommandRunner::from_paths(paths);
     let mut native_removed = false;
-    for pkg in &app.packages {
-        if pkg.manager == "standalone" {
-            // Standalone binaries are already in `all_paths` and removed cleanly below.
-            native_removed = true;
-            continue;
-        }
-        term.suspend()?;
-        let res = uninstall_via_manager(pkg, &runner, guard, false);
-        term.resume()?;
-        match res {
-            Ok(_) => native_removed = true,
-            Err(err) => {
-                state.popup = Popup::Notice {
-                    title: "Package Removal Failed".into(),
-                    message: err.to_string(),
-                    is_error: true,
-                };
-                return Ok(());
+    if purge_native {
+        for pkg in &app.packages {
+            if pkg.manager == "standalone" {
+                native_removed = true;
+                continue;
+            }
+            term.suspend()?;
+            let res = uninstall_via_manager(pkg, &runner, guard, false);
+            term.resume()?;
+            match res {
+                Ok(_) => native_removed = true,
+                Err(err) => {
+                    state.popup = Popup::Notice {
+                        title: "Package Removal Failed".into(),
+                        message: err.to_string(),
+                        is_error: true,
+                    };
+                    return Ok(());
+                }
             }
         }
     }
@@ -536,12 +576,39 @@ fn handle_purge_app_effect(
         }
     }
 
-    state.remove_purged_app(&app.name, &removed);
+    if purge_native || !app.packages.iter().any(|p| p.manager != "standalone") {
+        state.remove_purged_app(&app.name, &removed);
+    } else {
+        state.remove_deleted_paths(&removed);
+    }
+
     state.status_msg = format!(
         "Purged '{}', reclaimed {}{}",
         app.name,
         format_bytes(reclaimed),
         backup_note
     );
+    if !references.is_empty() {
+        let mut lines: Vec<String> = references
+            .iter()
+            .take(6)
+            .map(|r| {
+                format!(
+                    "{}:{} -> {}",
+                    paths.display_path(&r.path),
+                    r.line_number,
+                    r.line_preview
+                )
+            })
+            .collect();
+        if references.len() > 6 {
+            lines.push(format!("... and {} more", references.len() - 6));
+        }
+        state.popup = Popup::Notice {
+            title: "Purge Complete — Remaining Config Refs".into(),
+            message: lines.join("\n"),
+            is_error: false,
+        };
+    }
     Ok(())
 }

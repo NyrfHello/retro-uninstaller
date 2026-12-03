@@ -101,58 +101,21 @@ pub(crate) fn scan_residuals(
     paths: &SystemPaths,
     collector: &mut ScanCollector<'_>,
 ) {
-    let apps_dir = paths.data_dir.join("applications");
     let mut icon_names = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(&apps_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            let mut matched = query.matches_name(&file_name);
-
-            let meta = parse_desktop_file(&path);
-            if let Some(ref m) = meta {
-                if !matched
-                    && let Some(ref name) = m.name
-                    && query.matches_name(name)
-                {
-                    matched = true;
-                }
-                if !matched
-                    && let Some(ref wm) = m.wm_class
-                    && query.matches_name(wm)
-                {
-                    matched = true;
-                }
-                if !matched
-                    && let Some(ref exec) = m.exec
-                    && let Some((bin, _)) = extract_exec_cmd_and_args(exec)
-                {
-                    let bin_name = Path::new(&bin)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&bin);
-                    if query.matches_name(bin_name) {
-                        matched = true;
-                    }
-                }
-                if matched && let Some(ref icon) = m.icon {
-                    icon_names.push(icon.to_ascii_lowercase());
-                }
-            }
-
-            if matched {
-                collector.push(
-                    ArtifactCategory::Desktop,
-                    path,
-                    "Application .desktop entry",
-                );
-            }
-        }
-    }
+    scan_desktop_dir(
+        &paths.data_dir.join("applications"),
+        query,
+        &mut icon_names,
+        "Application .desktop entry",
+        collector,
+    );
+    scan_desktop_dir(
+        &paths.config_dir.join("autostart"),
+        query,
+        &mut icon_names,
+        "Autostart .desktop entry",
+        collector,
+    );
 
     let icons_dir = paths.data_dir.join("icons");
     if icons_dir.is_dir() {
@@ -180,13 +143,14 @@ pub(crate) fn scan_residuals(
     }
 }
 
-pub(crate) fn scan_broken(
-    paths: &SystemPaths,
-    installed_ids: &BTreeSet<String>,
+fn scan_desktop_dir(
+    dir: &Path,
+    query: &ScanQuery,
+    icon_names: &mut Vec<String>,
+    reason: &str,
     collector: &mut ScanCollector<'_>,
 ) {
-    let apps_dir = paths.data_dir.join("applications");
-    let Ok(entries) = std::fs::read_dir(&apps_dir) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -194,43 +158,101 @@ pub(crate) fn scan_broken(
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
             continue;
         }
-        let Some(meta) = parse_desktop_file(&path) else {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let mut matched = query.matches_name(&file_name);
+
+        let meta = parse_desktop_file(&path);
+        if let Some(ref m) = meta {
+            if !matched
+                && let Some(ref name) = m.name
+                && query.matches_name(name)
+            {
+                matched = true;
+            }
+            if !matched
+                && let Some(ref wm) = m.wm_class
+                && query.matches_name(wm)
+            {
+                matched = true;
+            }
+            if !matched
+                && let Some(ref exec) = m.exec
+                && let Some((bin, _)) = extract_exec_cmd_and_args(exec)
+            {
+                let bin_name = Path::new(&bin)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&bin);
+                if query.matches_name(bin_name) {
+                    matched = true;
+                }
+            }
+            if matched && let Some(ref icon) = m.icon {
+                icon_names.push(icon.to_ascii_lowercase());
+            }
+        }
+
+        if matched {
+            collector.push(ArtifactCategory::Desktop, path, reason);
+        }
+    }
+}
+
+pub(crate) fn scan_broken(
+    paths: &SystemPaths,
+    installed_ids: &BTreeSet<String>,
+    collector: &mut ScanCollector<'_>,
+) {
+    for (dir, label) in [
+        (paths.data_dir.join("applications"), "launcher"),
+        (paths.config_dir.join("autostart"), "autostart entry"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let target = meta.try_exec.as_deref().or(meta.exec.as_deref());
-        let Some(raw) = target else { continue };
-        let Some((bin, args)) = extract_exec_cmd_and_args(raw) else {
-            continue;
-        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(meta) = parse_desktop_file(&path) else {
+                continue;
+            };
+            let target = meta.try_exec.as_deref().or(meta.exec.as_deref());
+            let Some(raw) = target else { continue };
+            let Some((bin, args)) = extract_exec_cmd_and_args(raw) else {
+                continue;
+            };
 
-        let bin_base = Path::new(&bin)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&bin);
+            let bin_base = Path::new(&bin)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&bin);
 
-        if bin_base == "flatpak"
-            && let Some(app_id) = args
-                .iter()
-                .skip_while(|t| *t != "run")
-                .nth(1)
-                .filter(|t| !t.starts_with('-'))
-        {
-            if !installed_ids.contains(&app_id.to_ascii_lowercase()) {
+            if bin_base == "flatpak"
+                && let Some(app_id) = args
+                    .iter()
+                    .skip_while(|t| *t != "run")
+                    .nth(1)
+                    .filter(|t| !t.starts_with('-'))
+            {
+                if !installed_ids.contains(&app_id.to_ascii_lowercase()) {
+                    collector.push(
+                        ArtifactCategory::Desktop,
+                        path,
+                        format!("Broken Flatpak .desktop {label} (app '{app_id}' not installed)"),
+                    );
+                }
+                continue;
+            }
+
+            if !binary_exists(&bin, paths) {
                 collector.push(
                     ArtifactCategory::Desktop,
                     path,
-                    format!("Broken Flatpak .desktop launcher (app '{app_id}' not installed)"),
+                    format!("Broken .desktop {label} (missing '{bin}')"),
                 );
             }
-            continue;
-        }
-
-        if !binary_exists(&bin, paths) {
-            collector.push(
-                ArtifactCategory::Desktop,
-                path,
-                format!("Broken .desktop launcher (missing '{bin}')"),
-            );
         }
     }
 }

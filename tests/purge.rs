@@ -164,3 +164,60 @@ fn purge_rejects_unsafe_queries() {
         .failure()
         .stderr(predicate::str::contains("Invalid target"));
 }
+
+#[test]
+fn purge_covers_six_layers_rc_aur_autostart_mimeapps_and_verify() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::create_dir_all(home.join(".config/autostart")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/yay/myapp")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/fish/generated_completions")).unwrap();
+    std::fs::create_dir_all(home.join("Downloads")).unwrap();
+
+    std::fs::write(home.join(".config/myapprc"), b"theme=dark\n").unwrap();
+    std::fs::write(
+        home.join(".config/autostart/myapp.desktop"),
+        "[Desktop Entry]\nName=MyApp\nExec=myapp\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".cache/yay/myapp/PKGBUILD"), b"pkgname=myapp\n").unwrap();
+    std::fs::write(
+        home.join(".cache/fish/generated_completions/myapp.fish"),
+        b"complete -c myapp\n",
+    )
+    .unwrap();
+    std::fs::write(home.join("Downloads/MyApp-1.2.AppImage"), b"appimage").unwrap();
+    std::fs::write(
+        home.join(".config/mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=myapp.desktop\ntext/plain=kate.desktop;myapp.desktop;\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".bashrc"), "alias ma='myapp --flag'\n").unwrap();
+
+    bin_cmd(home)
+        .args(["purge", "myapp", "--yes", "--no-backup"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("~/.config/myapprc"))
+        .stdout(predicate::str::contains("~/.cache/yay/myapp"))
+        .stdout(predicate::str::contains(
+            "~/.config/autostart/myapp.desktop",
+        ))
+        .stdout(predicate::str::contains("Downloads/MyApp-1.2.AppImage"))
+        .stdout(predicate::str::contains(".bashrc"))
+        .stdout(predicate::str::contains("Verification"));
+
+    assert!(!home.join(".config/myapprc").exists());
+    assert!(!home.join(".cache/yay/myapp").exists());
+    assert!(
+        !home
+            .join(".cache/fish/generated_completions/myapp.fish")
+            .exists()
+    );
+    assert!(!home.join(".config/autostart/myapp.desktop").exists());
+    assert!(!home.join("Downloads/MyApp-1.2.AppImage").exists());
+    let mime = std::fs::read_to_string(home.join(".config/mimeapps.list")).unwrap();
+    assert_eq!(mime, "[Default Applications]\ntext/plain=kate.desktop;\n");
+    assert!(home.join(".bashrc").exists());
+}

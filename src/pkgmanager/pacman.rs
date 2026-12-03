@@ -65,4 +65,82 @@ impl PackageManager for PacmanManager {
     ) -> Result<String> {
         execute_uninstall_cmd(self.name(), &pkg.uninstall_cmd, runner, dry_run)
     }
+
+    fn removal_preview(&self, pkg: &InstalledPackage, runner: &dyn CommandRunner) -> Vec<String> {
+        preview_remove(&pkg.canonical_id, runner)
+    }
+}
+
+/// Simulates `pacman -Rs -p <pkg>` to list target and orphan dependencies that would be removed.
+pub fn preview_remove(pkg_name: &str, runner: &dyn CommandRunner) -> Vec<String> {
+    if !runner.is_available("pacman") {
+        return Vec::new();
+    }
+    lines_from_cmd(runner, "pacman", &["-Rsp", pkg_name])
+}
+
+/// Searches installed pacman/AUR packages via `pacman -Qs <query>`.
+pub fn search_packages(query: &str, runner: &dyn CommandRunner) -> Vec<String> {
+    if !runner.is_available("pacman") {
+        return Vec::new();
+    }
+    let Ok(out) = runner.run("pacman", &["-Qs", query]) else {
+        return Vec::new();
+    };
+    if out.status_code != 0 {
+        return Vec::new();
+    }
+    let mut pkgs = Vec::new();
+    for line in out.stdout.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("local/")
+            && let Some(name) = rest.split_whitespace().next()
+            && !name.is_empty()
+        {
+            pkgs.push(name.to_string());
+        }
+    }
+    pkgs
+}
+
+/// Queries packages listed in `Required By` from `pacman -Qi <pkg>`.
+pub fn query_required_by(pkg_name: &str, runner: &dyn CommandRunner) -> Vec<String> {
+    if !runner.is_available("pacman") {
+        return Vec::new();
+    }
+    let Ok(info) = runner.run("pacman", &["-Qi", pkg_name]) else {
+        return Vec::new();
+    };
+    if info.status_code != 0 {
+        return Vec::new();
+    }
+    parse_required_by(&info.stdout)
+}
+
+fn parse_required_by(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_field = false;
+    for line in stdout.lines() {
+        if in_field {
+            if line.starts_with(char::is_whitespace) {
+                for tok in line.split_whitespace() {
+                    if tok != "None" && !out.iter().any(|x| x == tok) {
+                        out.push(tok.to_string());
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim() == "Required By"
+        {
+            in_field = true;
+            for tok in v.split_whitespace() {
+                if tok != "None" && !out.iter().any(|x| x == tok) {
+                    out.push(tok.to_string());
+                }
+            }
+        }
+    }
+    out
 }

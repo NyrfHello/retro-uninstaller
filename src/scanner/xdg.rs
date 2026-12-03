@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use crate::config::Config;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::is_reverse_dns;
-use crate::pkgmanager::standalone::normalized_standalone_stems;
+use crate::pkgmanager::standalone::{
+    normalized_standalone_stems, search_dirs as standalone_search_dirs,
+};
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery, scan_dir_matches};
 
 const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
@@ -43,6 +45,7 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "mime",
     "npm",
     "nvidia",
+    "paru",
     "pip",
     "pipewire",
     "pki",
@@ -66,6 +69,7 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "wireplumber",
     "xdg-desktop-portal",
     "xorg",
+    "yay",
     "zsh",
 ];
 
@@ -83,6 +87,7 @@ pub(crate) fn scan_residuals(
         collector,
         "XDG config directory",
     );
+    scan_config_rc_matches(query, paths, collector);
     scan_dir_matches(
         &paths.data_dir,
         ArtifactCategory::Data,
@@ -97,6 +102,21 @@ pub(crate) fn scan_residuals(
         collector,
         "XDG cache directory",
     );
+    scan_dir_matches(
+        &paths.cache_dir.join("yay"),
+        ArtifactCategory::Cache,
+        query,
+        collector,
+        "AUR yay build cache",
+    );
+    scan_dir_matches(
+        &paths.cache_dir.join("paru/clone"),
+        ArtifactCategory::Cache,
+        query,
+        collector,
+        "AUR paru clone cache",
+    );
+    scan_fish_completions(query, paths, collector);
     scan_dir_matches(
         &paths.state_dir,
         ArtifactCategory::Data,
@@ -161,9 +181,11 @@ pub(crate) fn scan_caches(
 pub(crate) fn collect_path_executables(paths: &SystemPaths) -> BTreeSet<String> {
     let mut bins = BTreeSet::new();
     let mut dirs = paths.path_dirs.clone();
-    dirs.push(paths.home.join(".local/bin"));
-    dirs.push(paths.home.join("Applications"));
-    dirs.push(paths.system_opt.clone());
+    for dir in standalone_search_dirs(paths) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
     for dir in dirs {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -177,6 +199,52 @@ pub(crate) fn collect_path_executables(paths: &SystemPaths) -> BTreeSet<String> 
         }
     }
     bins
+}
+
+fn scan_config_rc_matches(
+    query: &ScanQuery,
+    paths: &SystemPaths,
+    collector: &mut ScanCollector<'_>,
+) {
+    let Ok(entries) = std::fs::read_dir(&paths.config_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(stem) = lower.strip_suffix("rc")
+            && stem.len() >= 2
+            && query.terms.iter().any(|t| t == stem)
+        {
+            collector.push(ArtifactCategory::Config, entry.path(), "XDG config rc file");
+        }
+    }
+}
+
+fn scan_fish_completions(
+    query: &ScanQuery,
+    paths: &SystemPaths,
+    collector: &mut ScanCollector<'_>,
+) {
+    let dir = paths.cache_dir.join("fish/generated_completions");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = name.to_ascii_lowercase().strip_suffix(".fish")
+            && query.matches_name(stem)
+        {
+            collector.push(
+                ArtifactCategory::Cache,
+                entry.path(),
+                "Fish shell completion cache",
+            );
+        }
+    }
 }
 
 pub(crate) fn scan_orphans(

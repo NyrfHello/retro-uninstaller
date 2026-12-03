@@ -74,7 +74,13 @@ impl PackageManager for FlatpakManager {
                 format!("{app_id} ({app_name})")
             },
             extra_identifiers: extra,
-            uninstall_cmd: vec!["flatpak".into(), "uninstall".into(), "-y".into(), app_id],
+            uninstall_cmd: vec![
+                "flatpak".into(),
+                "uninstall".into(),
+                "-y".into(),
+                "--delete-data".into(),
+                app_id,
+            ],
             standalone_paths: Vec::new(),
         })
     }

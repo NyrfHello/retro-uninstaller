@@ -56,7 +56,10 @@ impl CommandRunner for RealCommandRunner {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let out = Command::new(program).args(args).output()?;
+        let out = Command::new(program)
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()?;
         Ok(CommandOutput {
             status_code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -118,6 +121,10 @@ pub trait PackageManager: Send + Sync {
         guard: &SafetyGuard,
         dry_run: bool,
     ) -> Result<String>;
+    fn removal_preview(&self, pkg: &InstalledPackage, runner: &dyn CommandRunner) -> Vec<String> {
+        let _ = (pkg, runner);
+        Vec::new()
+    }
 }
 
 pub fn all_managers() -> Vec<Box<dyn PackageManager>> {
@@ -339,6 +346,15 @@ pub fn uninstall_via_manager(
     })
 }
 
+pub fn preview_removal_targets(pkg: &InstalledPackage, runner: &dyn CommandRunner) -> Vec<String> {
+    for mgr in all_managers() {
+        if mgr.name() == pkg.manager {
+            return mgr.removal_preview(pkg, runner);
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +533,103 @@ mod tests {
         assert!(orphans.contains(&("apt".into(), "libold1".into())));
         assert!(orphans.contains(&("apt".into(), "libunused2".into())));
         assert!(orphans.contains(&("dnf".into(), "orphan-pkg".into())));
+    }
+
+    #[test]
+    fn flatpak_uses_delete_data_and_pacman_supports_preview_and_qs_search() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let runner = FakeRunner::new(vec!["flatpak", "pacman"])
+            .with_cmd(
+                "flatpak",
+                &["list", "--app", "--columns=application,name"],
+                0,
+                "com.discordapp.Discord\tDiscord\n",
+            )
+            .with_cmd(
+                "pacman",
+                &["-Qi", "lutris"],
+                0,
+                "Name            : lutris\nRequired By     : heroic-games-launcher None\n",
+            )
+            .with_cmd(
+                "pacman",
+                &["-Rsp", "lutris"],
+                0,
+                "lutris-0.5.17-1\npython-evdev-1.7.0-1\n",
+            )
+            .with_cmd(
+                "pacman",
+                &["-Qs", "lutris"],
+                0,
+                "local/lutris 0.5.17-1\n    Open Gaming Platform\nlocal/lutris-git 0.5-1\n",
+            );
+
+        let fp = find_matching_packages("discord", &runner, &paths);
+        assert!(fp[0].uninstall_cmd.contains(&"--delete-data".to_string()));
+
+        let pac = find_matching_packages("lutris", &runner, &paths);
+        let pac_pkg = pac.iter().find(|p| p.manager == "pacman").unwrap();
+        assert_eq!(
+            preview_removal_targets(pac_pkg, &runner),
+            vec!["lutris-0.5.17-1", "python-evdev-1.7.0-1"]
+        );
+        assert_eq!(
+            pacman::search_packages("lutris", &runner),
+            vec!["lutris", "lutris-git"]
+        );
+        assert_eq!(
+            pacman::query_required_by("lutris", &runner),
+            vec!["heroic-games-launcher"]
+        );
+    }
+
+    #[test]
+    fn standalone_detects_downloads_appimage_and_which_a_path_executables() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let mut paths = SystemPaths::from_root(dir.path());
+        let user_bin = paths.home.join("bin");
+        let sys_bin = dir.path().join("usr/bin");
+        let downloads = paths.home.join("Downloads");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::create_dir_all(&sys_bin).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let u_bin = user_bin.join("mytool");
+        let s_bin = sys_bin.join("mytool");
+        let sibling_bin = sys_bin.join("mytool-helper");
+        let non_exec = user_bin.join("mytool-nonexec");
+        let appimage = downloads.join("MyTool-2.1.AppImage");
+        let notes = downloads.join("mytool-notes.txt");
+        let home_trap = paths.home.join("mytool");
+        std::fs::write(&u_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&s_bin, b"elf").unwrap();
+        std::fs::write(&sibling_bin, b"elf").unwrap();
+        std::fs::write(&non_exec, b"readme").unwrap();
+        std::fs::write(&appimage, b"appimage").unwrap();
+        std::fs::write(&notes, b"keep me").unwrap();
+        std::fs::create_dir_all(&home_trap).unwrap();
+
+        std::fs::set_permissions(&u_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&s_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&sibling_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/bin", sys_bin.join("mytool-broken")).unwrap();
+
+        paths.path_dirs = vec![paths.home.clone(), user_bin.clone(), sys_bin.clone()];
+
+        let runner = FakeRunner::new(vec![]);
+        let matches = find_matching_packages("mytool", &runner, &paths);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].standalone_paths.contains(&u_bin));
+        assert!(matches[0].standalone_paths.contains(&appimage));
+        assert!(!matches[0].standalone_paths.contains(&notes));
+        assert!(!matches[0].standalone_paths.contains(&s_bin));
+        assert!(!matches[0].standalone_paths.contains(&home_trap));
+
+        let which_hits = standalone::find_path_executables("mytool", &paths);
+        assert_eq!(which_hits, vec![u_bin, s_bin]);
     }
 }

@@ -6,6 +6,7 @@ pub mod disktree;
 pub mod error;
 pub mod paths;
 pub mod pkgmanager;
+pub mod process;
 pub mod safety;
 pub mod scanner;
 pub mod ui;

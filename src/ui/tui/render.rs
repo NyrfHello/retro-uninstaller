@@ -645,9 +645,14 @@ fn draw_popup(
                 rect,
             );
         }
-        Popup::ConfirmPurgeApp { app, confirm_yes } => {
-            let rect = centered_rect(76, 13, area);
-            frame.render_widget(Clear, rect);
+        Popup::ConfirmPurgeApp {
+            app,
+            confirm_yes,
+            purge_native,
+            running_procs,
+            stop_running,
+            references,
+        } => {
             let block = Block::default()
                 .title(format!(" Purge Application: {} ", app.name))
                 .borders(Borders::ALL)
@@ -663,35 +668,84 @@ fn draw_popup(
             } else {
                 Style::default().fg(theme.danger)
             };
-            let pkg_note = if app.packages.is_empty() {
-                "Orphaned residual entries only".to_string()
+            let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
+            let pkg_note = if !has_non_standalone {
+                if app.packages.is_empty() {
+                    "Orphaned residual entries only".to_string()
+                } else {
+                    "Standalone binary / AppImage + residuals".to_string()
+                }
             } else {
                 let desc = app
                     .packages
                     .iter()
+                    .filter(|p| p.manager != "standalone")
                     .map(|p| format!("{}:{}", p.manager, p.canonical_id))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("Packages: {desc}")
+                let mode = if *purge_native {
+                    "WILL ALSO UNINSTALL via pkg manager (press 'm' for files-only)"
+                } else {
+                    "files-only rm (press 'm' to also run pkg manager)"
+                };
+                format!("Packages ({desc}): {mode}")
             };
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(pkg_note),
                 Line::from(format!(
-                    "Matched paths: {} ({})",
+                    "Matched user/app paths: {} ({})",
                     app.artifacts.len(),
                     format_bytes(app.total_bytes)
                 )),
                 Line::from(format!(
                     "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
                 )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled(" [ No ] ", no_style),
-                    Span::raw("   "),
-                    Span::styled(" [ Yes, Purge ] ", yes_style),
-                ]),
             ];
+            if !running_procs.is_empty() {
+                let stop_str = if *stop_running {
+                    "ON (SIGTERM before purge)"
+                } else {
+                    "OFF (leave running)"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Running processes ({}): stop = {stop_str} (press 'k' to toggle)",
+                        running_procs.len()
+                    ),
+                    Style::default().fg(theme.warn),
+                )));
+                for proc_info in running_procs.iter().take(2) {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  PID {} ({}) {}",
+                            proc_info.pid, proc_info.comm, proc_info.cmdline
+                        ),
+                        Style::default().fg(theme.dim),
+                    )));
+                }
+                if running_procs.len() > 2 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  ... +{} more process(es)", running_procs.len() - 2),
+                        Style::default().fg(theme.dim),
+                    )));
+                }
+            }
+            if !references.is_empty() {
+                lines.push(Line::from(format!(
+                    "User config / mimeapps refs: {} found (listed after purge)",
+                    references.len()
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(" [ No ] ", no_style),
+                Span::raw("   "),
+                Span::styled(" [ Yes, Purge ] ", yes_style),
+            ]));
+            let lines_rect = &lines;
+            let rect = centered_rect(78, (lines_rect.len() as u16 + 4).clamp(13, 19), area);
+            frame.render_widget(Clear, rect);
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
@@ -705,7 +759,8 @@ fn draw_popup(
             message,
             is_error,
         } => {
-            let rect = centered_rect(72, 11, area);
+            let line_count = message.lines().count().clamp(3, 10) as u16;
+            let rect = centered_rect(76, (line_count + 6).min(18), area);
             frame.render_widget(Clear, rect);
             let border = if *is_error {
                 theme.danger
@@ -716,14 +771,15 @@ fn draw_popup(
                 .title(format!(" {title} "))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border));
-            let lines = vec![
-                Line::from(message.as_str()),
-                Line::from(""),
-                Line::styled(
-                    "Press Enter or Esc to continue",
-                    Style::default().fg(theme.dim),
-                ),
-            ];
+            let mut lines: Vec<Line<'_>> = message.lines().map(Line::from).collect();
+            if lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "Press Enter or Esc to continue",
+                Style::default().fg(theme.dim),
+            ));
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
@@ -809,5 +865,63 @@ mod tests {
         let browser_str = format!("{:?}", term.backend().buffer());
         assert!(browser_str.contains("big-cache"));
         assert!(browser_str.contains("4.0 KB"));
+    }
+
+    #[test]
+    fn renders_confirm_purge_app_with_processes_and_multiline_notice() {
+        use crate::pkgmanager::InstalledPackage;
+        use crate::process::RunningProcess;
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.home.join(".bashrc"), "alias dc='discord'\n").unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths);
+        st.apps_scanning = false;
+        st.apps = vec![AppFootprint {
+            name: "discord".into(),
+            manager: "pacman".into(),
+            is_orphan: false,
+            packages: vec![InstalledPackage {
+                manager: "pacman",
+                canonical_id: "discord".into(),
+                display_name: "discord".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec!["pacman".into(), "-Rns".into(), "discord".into()],
+                standalone_paths: vec![],
+            }],
+            artifacts: vec![],
+            total_bytes: 0,
+        }];
+        st.open_confirm_purge_app(
+            "discord",
+            vec![RunningProcess {
+                pid: 4242,
+                comm: "discord".into(),
+                cmdline: "/opt/discord/discord --tray".into(),
+            }],
+        );
+
+        let backend = TestBackend::new(100, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        let pal = Palette::new(ThemeName::Plain);
+        let mut ls = ListState::default();
+
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let modal_str = format!("{:?}", term.backend().buffer());
+        assert!(modal_str.contains("PID 4242 (discord)"));
+        assert!(modal_str.contains("files-only rm"));
+
+        st.popup = Popup::Notice {
+            title: "Purge Complete".into(),
+            message: "~/.bashrc:1 -> alias dc='discord'\n~/.zshrc:4 -> eval discord".into(),
+            is_error: false,
+        };
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let notice_str = format!("{:?}", term.backend().buffer());
+        assert!(notice_str.contains("~/.bashrc:1"));
+        assert!(notice_str.contains("~/.zshrc:4"));
     }
 }
