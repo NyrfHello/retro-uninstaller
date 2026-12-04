@@ -13,7 +13,7 @@
   \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
 ```
 
-**An `ncdu`-style interactive disk explorer and deep residual-hunting uninstaller for Linux terminals, written in Rust.**
+**An interactive disk explorer and deep residual-hunting uninstaller for Linux terminals, written in Rust.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
@@ -27,7 +27,7 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
 
 `retro-uninstaller` pairs two workflows in a single lightweight native binary:
 
-1. **Interactive `ncdu`-style TUI (`ratatui`):** Scans directories in the background with live progress, sorts entries largest-to-smallest, tracks disk usage (`blocks * 512`) vs. apparent size, deduplicates hardlinks, and lets you inspect, mark, trim caches, or switch to an **Installed Apps & Orphan Residuals** view.
+1. **Interactive TUI (`ratatui`):** Scans directories in the background with live progress, sorts entries largest-to-smallest, tracks disk usage (`blocks * 512`) vs. apparent size, deduplicates hardlinks, and lets you inspect, mark, trim caches, or switch to an **Installed Apps & Orphan Residuals** view.
 2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
 
 ---
@@ -87,7 +87,7 @@ Target: discord (Detected via flatpak, pacman)
 
 ## Key Features
 
-- **Interactive `ncdu` Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and `rofl0r/ncdu`-style single-key navigation.
+- **Interactive Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and single-key navigation.
 - **Installed Apps & Orphan Residuals Default View:** Launching `retro-uninstaller` opens directly on the **Apps** tab sorted by total footprint so you can inspect or purge installed apps and orphans right away (`p` defaults to files-only removal; press `m` in the confirmation modal to also run the package manager and `k` to stop running processes first), or press `Tab` to jump into the disk explorer.
 - **Multi-Backend Package Detection:** Integrates with `pacman` (`-Qi`, `-Qlq`, `-Qs`, `-Rsp` preview, `sudo pacman -Rns`), `apt`, `dnf`, `zypper`, `flatpak` (`uninstall --delete-data`), `snap`, `$PATH` executables (`which -a`), and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `~/Downloads/*.AppImage`, `/opt`, and `/usr/local/bin`.
 - **Six-Layer Deep Residual & Reference Cleanup:** Stops running processes (`pgrep` / `SIGTERM`), previews dependencies, removes `$XDG_CONFIG_HOME`, `<app>rc`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` (including AUR `~/.cache/yay` / `~/.cache/paru/clone` and Fish completions), `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and `~/.config/autostart` entries, icons, `systemd` user units, audits `~/.config/mimeapps.list` and shell/Hyprland dotfile references, and runs a post-purge verification pass.
@@ -340,4 +340,4 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 
 Distributed under the MIT License. See [LICENSE](LICENSE) for details.
 
-Inspired by [ncdu](https://dev.yorhel.nl/ncdu), [dust](https://github.com/bootandy/dust), and [Revo Uninstaller](https://www.revouninstaller.com/).
+Inspired by [ncdu](https://dev.yorhel.nl/ncdu) and [Revo Uninstaller](https://www.revouninstaller.com/).
