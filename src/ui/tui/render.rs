@@ -85,17 +85,18 @@ pub fn draw(
     let is_plain = palette.theme == ThemeName::Plain;
     let area = frame.area();
 
+    let footer_height = if area.width < 96 { 3 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(2),
+            Constraint::Length(footer_height),
         ])
         .split(area);
 
-    draw_header(frame, chunks[0], state, &theme);
+    draw_header(frame, chunks[0], state, &theme, is_plain);
     draw_breadcrumb(frame, chunks[1], state, &theme);
 
     if state.fs_scanning && state.active_tab == ViewTab::Files {
@@ -117,7 +118,13 @@ pub fn draw(
     draw_popup(frame, area, state, &theme, is_plain);
 }
 
-fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+fn draw_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    theme: &TuiTheme,
+    is_plain: bool,
+) {
     let tab_files = if state.active_tab == ViewTab::Files {
         "[Files]"
     } else {
@@ -127,6 +134,11 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
         "[Apps]"
     } else {
         " Apps "
+    };
+    let tab_cue_style = if is_plain {
+        Style::default()
+    } else {
+        Style::default().fg(Color::White)
     };
     let backup_flag = if state.auto_backup { "ON" } else { "OFF" };
 
@@ -138,12 +150,13 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{tab_apps} {tab_files}"),
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            format!("{tab_apps} {tab_files} : "),
+            Style::default().fg(theme.dim),
         ),
+        Span::styled("[Tab]", tab_cue_style),
         Span::styled(
             format!(
-                " | Sort: {} {} | {} | Backup: {backup_flag} | ? Help",
+                " | Sort: {} {} | {} | Backup: {backup_flag}",
                 state.sort_field.label(),
                 state.sort_order.arrow(),
                 state.size_mode.label()
@@ -434,11 +447,14 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
     };
     let line2 = Line::from(vec![Span::styled(
         format!(
-            " [↑↓/jk] Move  [Enter/l] Open  [Esc/h] Up  [s/n/C/M] Sort  [d] Del  [p] Purge  {tab_hint}  [z] Settings  [q] Quit"
+            " [↑↓] Move [Enter] Open [Esc] Up [d] Delete [p] Purge {tab_hint} [z] Settings [?] Help [q] Quit"
         ),
         Style::default().fg(theme.dim),
     )]);
-    frame.render_widget(Paragraph::new(vec![line1, line2]), area);
+    frame.render_widget(
+        Paragraph::new(vec![line1, line2]).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_fs_scanning_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
@@ -507,7 +523,7 @@ fn draw_popup(
     match &state.popup {
         Popup::None => {}
         Popup::Help => {
-            let rect = centered_rect(76, 20, area);
+            let rect = centered_rect(78, 22, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
                 .title(" ncdu + retro-uninstaller Keybinds ")
@@ -523,13 +539,11 @@ fn draw_popup(
                 Line::from(
                     "  ↑/k, ↓/j       Move cursor       PgUp/PgDn, ^/G  Page / Top / Bottom",
                 ),
-                Line::from("  Enter, →, l    Open dir / app    ←/h/Bksp/Esc    Go up / parent"),
+                Line::from("  Enter, →, l    Open dir / app    ←/h/Bksp/Esc    Back / parent dir"),
                 Line::from(
                     "  ~              Jump to $HOME     /               Filter current list",
                 ),
-                Line::from(
-                    "  Tab / u        Switch Installed Apps & Residuals <-> Files (DiskTree)",
-                ),
+                Line::from("  Tab / u        Switch Installed Apps <-> Files (DiskTree)"),
                 Line::from(""),
                 Line::styled(
                     "Sorting & Display (ncdu)",
@@ -538,26 +552,24 @@ fn draw_popup(
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::from(
-                    "  s / n / C / M  Sort by Size / Name / Items / Mtime (press again to flip)",
+                    "  s / n / C / M  Sort Size / Name / Items / Mtime (repeat flips order)",
                 ),
-                Line::from("  a              Toggle Disk vs Apparent size   t  Dirs before files"),
+                Line::from("  a              Toggle Disk / Apparent size     t  Dirs before files"),
                 Line::from("  c / m / g / e  Toggle Counts / Mtime / Bar Graph / Hidden files"),
                 Line::from(""),
                 Line::styled(
-                    "Actions & Safety",
+                    "Actions, Safety & Help",
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::from("  Space          Mark / unmark item for batch delete"),
-                Line::from("  d              Delete selected / marked (with SafetyGuard + backup)"),
-                Line::from("  T              Trim cache dirs    p  Purge selected app (Apps tab)"),
-                Line::from("  z              Settings menu (backups, theme, display, config.toml)"),
-                Line::from(
-                    "  B              Toggle auto-backup b  Spawn $SHELL   r  Rescan   i  Info",
-                ),
+                Line::from("  d / p / T      Delete marked | p Purge app (Apps) | T Trim caches"),
+                Line::from("  z / ? / i      Settings (config.toml) | ? This Help | i Item Info"),
+                Line::from("  B / b / r      Toggle auto-backup | b Spawn $SHELL | r Rescan"),
+                Line::from("  In Confirm:    b Backup | m Package manager | k Stop processes"),
                 Line::styled(
-                    "Press Esc, q, or ? to close",
+                    "Press Esc, Enter, q, or ? to close",
                     Style::default().fg(theme.dim),
                 ),
             ];
@@ -982,12 +994,84 @@ mod tests {
 
         st.popup = Popup::None;
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
-        let apps_str = format!("{:?}", term.backend().buffer());
+        let buf = term.backend().buffer();
+        let apps_str = format!("{buf:?}");
         let apps_pos = apps_str.find("[Apps]").expect("expected [Apps] tab");
         let files_pos = apps_str
             .find(" Files ")
             .expect("expected inactive Files tab");
         assert!(apps_pos < files_pos);
         assert!(apps_str.contains("[Tab] Files"));
+        assert!(apps_str.contains("[d] Delete"));
+        assert!(apps_str.contains("[z] Settings"));
+        assert!(apps_str.contains("[?] Help"));
+        assert!(apps_str.contains("[q] Quit"));
+
+        let header_row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        let tab_x = header_row.find("[Apps]").expect("[Apps] in header row") as u16;
+        let header_tab_x = header_row
+            .find(": [Tab]")
+            .map(|i| i + 2)
+            .expect(": [Tab] in header row") as u16;
+        assert!(!buf[(tab_x, 0)].modifier.contains(Modifier::REVERSED));
+
+        let footer_row: String = (0..100).map(|x| buf[(x, 29)].symbol()).collect();
+        let footer_tab_x = footer_row
+            .find("[Tab] Files")
+            .expect("[Tab] Files in footer") as u16;
+        let settings_x = footer_row
+            .find("[z] Settings")
+            .expect("[z] Settings in footer") as u16;
+        let help_x = footer_row.find("[?] Help").expect("[?] Help in footer") as u16;
+        let quit_x = footer_row.find("[q] Quit").expect("[q] Quit in footer") as u16;
+        assert!(settings_x < help_x);
+        assert!(help_x < quit_x);
+
+        // RetroGreen palette: gray header tabs, white [Tab] cue in header, gray footer bar including [Tab] & [?] Help
+        let dark_pal = Palette::new(ThemeName::RetroGreen);
+        let dark_theme = TuiTheme::from_palette(&dark_pal);
+        term.draw(|f| draw(f, &st, &mut ls, &dark_pal)).unwrap();
+        let dark_buf = term.backend().buffer();
+        assert_eq!(dark_buf[(tab_x, 0)].fg, dark_theme.dim);
+        assert_eq!(dark_buf[(tab_x, 0)].bg, Color::Reset);
+        assert!(!dark_buf[(tab_x, 0)].modifier.contains(Modifier::REVERSED));
+
+        assert_eq!(dark_buf[(header_tab_x, 0)].fg, Color::White);
+        assert_eq!(dark_buf[(header_tab_x, 0)].bg, Color::Reset);
+        assert!(
+            !dark_buf[(header_tab_x, 0)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        assert_eq!(dark_buf[(footer_tab_x, 29)].fg, dark_theme.dim);
+        assert_eq!(dark_buf[(footer_tab_x, 29)].bg, Color::Reset);
+        assert!(
+            !dark_buf[(footer_tab_x, 29)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        assert_eq!(dark_buf[(help_x, 29)].fg, dark_theme.dim);
+        assert_ne!(dark_buf[(help_x, 29)].fg, Color::White);
+
+        // Help popup renders cleanly with unabbreviated confirm-modal keybinds
+        st.popup = Popup::Help;
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let help_str = format!("{:?}", term.backend().buffer());
+        assert!(help_str.contains("In Confirm:"));
+        assert!(help_str.contains("Package manager"));
+        assert!(help_str.contains("Stop processes"));
+
+        // Narrow 80-column terminal keeps [Tab], [z] Settings, [?] Help, and [q] Quit visible
+        st.popup = Popup::None;
+        let narrow_backend = TestBackend::new(80, 24);
+        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let narrow_str = format!("{:?}", narrow_term.backend().buffer());
+        assert!(narrow_str.contains("[Tab] Files"));
+        assert!(narrow_str.contains("[z] Settings"));
+        assert!(narrow_str.contains("[?] Help"));
+        assert!(narrow_str.contains("[q] Quit"));
     }
 }

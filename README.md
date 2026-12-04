@@ -37,7 +37,7 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
 ### Interactive TUI (`retro-uninstaller` / `retro-uninstaller ~`)
 
 ```text
- retro-uninstaller v0.1.0  Apps  [Files] | Sort: Size ↓ | Disk | Backup: ON | ? Help
+ retro-uninstaller v0.1.0  Apps  [Files] : [Tab] | Sort: Size ↓ | Disk | Backup: ON
  --- ~/.cache --------------------------------------------------------------------------
    4.5 GB [##########]  74.2%    1842  /lutris [cache]
    1.1 GB [##        ]  18.1%     412  /mesa_shader_cache [cache]
@@ -45,7 +45,7 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
   42.0 MB [          ]   0.7%      15  /thumbnails [cache]
  ---------------------------------------------------------------------------------------
  Disk usage: 6.06 GB  Apparent: 5.98 GB  Items: 2410  Marked: 0
- [↑↓/jk] Move  [Enter/l] Open  [Esc/h] Up  [s/n/C/M] Sort  [d] Del  [p] Purge  [Tab] Apps  [z] Settings  [q] Quit
+ [↑↓] Move [Enter] Open [Esc] Up [d] Delete [p] Purge [Tab] Apps [z] Settings [?] Help [q] Quit
 ```
 
 ### Deep Residual Purge (`retro-uninstaller purge discord`)
