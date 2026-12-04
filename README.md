@@ -96,6 +96,21 @@ Target: discord (Detected via flatpak, pacman)
 
 ---
 
+## Supported Distributions
+
+| Family / Layer | Package Backend | Example Distributions | Scope |
+| :--- | :--- | :--- | :--- |
+| **Arch Linux** | `pacman` | Arch Linux, CachyOS, EndeavourOS, Manjaro, Garuda, Artix | Full uninstall (`pacman -Rns`), `-Rsp` preview & `Required By`, `-Qs` hints, `-Qdtq` orphans, `yay`/`paru` caches |
+| **Debian / Ubuntu** | `apt-get`, `dpkg-query` | Debian, Ubuntu, Linux Mint, Pop!_OS, Kali, Zorin OS, MX Linux | Native uninstall (`apt-get remove -y`) and `--dry-run autoremove` orphan listing |
+| **Fedora / Enterprise Linux** | `dnf`, `rpm` | Fedora, Nobara, RHEL, CentOS Stream, Rocky Linux, AlmaLinux | Native uninstall (`dnf remove -y`) and `dnf repoquery --unneeded` orphan listing |
+| **SUSE** | `zypper`, `rpm` | openSUSE Tumbleweed, openSUSE Leap, SLES | Native uninstall (`zypper remove -y`) |
+| **Universal Sandboxes** | `flatpak`, `snap` | Any Linux distro with Flatpak or Snap | `flatpak uninstall -y --delete-data` and `snap remove` |
+| **Standalone & XDG** | Direct / `$PATH` | Any standard Linux distribution | `ncdu` TUI, `~/Downloads` & `~/Applications` AppImages, `$PATH` scripts, XDG/dotfile/autostart audit, `.tar.gz` backup/restore |
+
+> **Other distributions (`apk`, `xbps`, `emerge`, `nix`, immutable spins):** Interactive TUI disk exploration, XDG residual cleanup, Flatpak/Snap removal, standalone binary/AppImage removal, and `.tar.gz` backups work out of the box; native OS-package uninstallation requires one of the backends above.
+
+---
+
 ## Installation
 
 ### Prerequisites
