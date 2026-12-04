@@ -115,21 +115,25 @@ Target: discord (Detected via flatpak, pacman)
 
 ### Prerequisites
 
-- Linux (`x86_64` or `aarch64`)
-- Rust `1.85+` and `cargo` (for building from source)
+- Linux (`x86_64`)
+- Rust `1.85+` and `cargo` (building from source or if no prebuilt release matches)
 
-### Automated Install Script
+### Automated Install & Update Script
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
 ```
 
-Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
+Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release—or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
 
-##
+* **Update:** Re-run the same `curl` command above (outside a local git checkout).
+* **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
+* **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
+  ```bash
+  rm -f ~/.local/bin/retro-uninstaller   # or: sudo rm -f /usr/local/bin/retro-uninstaller
+  ```
 
-## Building From Source
-### Build and Install with Cargo
+### Build and Install from Source (Cargo)
 
 ```bash
 git clone https://github.com/NyrfHello/retro-uninstaller.git

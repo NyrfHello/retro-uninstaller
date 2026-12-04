@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl toolchain support
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build static release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package tarball and SHA-256
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/retro-uninstaller" dist/retro-uninstaller
+          chmod 755 dist/retro-uninstaller
+          tar -C dist -czf "retro-uninstaller-linux-${{ matrix.arch }}.tar.gz" retro-uninstaller
+          sha256sum "retro-uninstaller-linux-${{ matrix.arch }}.tar.gz" > "retro-uninstaller-linux-${{ matrix.arch }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            retro-uninstaller-linux-${{ matrix.arch }}.tar.gz
+            retro-uninstaller-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/retro-uninstaller-linux-x86_64.tar.gz
+            artifacts/retro-uninstaller-linux-aarch64.tar.gz
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true
