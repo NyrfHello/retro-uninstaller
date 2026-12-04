@@ -164,9 +164,6 @@ make lint           # runs rustfmt --check and clippy -D warnings
 # Launch the interactive TUI (opens on the Installed Apps & Residuals list; press Tab for Files explorer)
 retro-uninstaller
 
-# Launch the ncdu-style Files explorer directly at your home directory
-retro-uninstaller ~
-
 # Inspect a package or directory in TUI (or static ASCII with --ascii)
 retro-uninstaller tree lutris
 retro-uninstaller tree ~/.cache --ascii
@@ -186,6 +183,7 @@ retro-uninstaller clean
 
 # Restore files from a rollback archive
 retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.tar.gz
+
 ```
 
 ---
