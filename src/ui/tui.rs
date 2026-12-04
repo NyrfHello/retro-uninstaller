@@ -164,11 +164,14 @@ pub fn run_tui(
     };
 
     let mut pending_app = initial_app_filter;
+    let mut needs_redraw = true;
+    let mut running = true;
 
-    loop {
+    while running {
         if let Some(ref rx) = fs_rx {
             let mut finished = false;
             while let Ok(msg) = rx.try_recv() {
+                needs_redraw = true;
                 match msg {
                     ScanMessage::Progress(p) => state.fs_progress = p,
                     ScanMessage::Finished(tree) => {
@@ -201,6 +204,7 @@ pub fn run_tui(
         if let Some(ref rx) = apps_rx {
             let mut finished = false;
             while let Ok(msg) = rx.try_recv() {
+                needs_redraw = true;
                 match msg {
                     AppsScanMessage::Progress(p) => state.apps_progress = p,
                     AppsScanMessage::Finished(apps) => {
@@ -234,150 +238,186 @@ pub fn run_tui(
 
         if state.fs_scanning || state.apps_scanning {
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
+            needs_redraw = true;
         }
 
-        term.terminal
-            .draw(|frame| render::draw(frame, &state, &mut list_state, &active_palette))?;
+        if needs_redraw {
+            term.terminal
+                .draw(|frame| render::draw(frame, &state, &mut list_state, &active_palette))?;
+            needs_redraw = false;
+        }
 
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match state.handle_key(key, guard) {
-                TuiEffect::None => {}
-                TuiEffect::Quit => {
-                    fs_cancel.store(true, Ordering::Relaxed);
-                    apps_cancel.store(true, Ordering::Relaxed);
+        let poll_wait = if state.fs_scanning || state.apps_scanning {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(100)
+        };
+        if event::poll(poll_wait)? {
+            // Drain all already-queued key/resize events before drawing so fast repeats stop on release
+            loop {
+                match event::read()? {
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    Event::Key(key) if should_process_key(key.kind) => {
+                        let had_popup = !matches!(state.popup, Popup::None);
+                        let eff = state.handle_key(key, guard);
+                        needs_redraw = true;
+                        let stop_drain = should_break_drain(&eff, had_popup, &state);
+                        match eff {
+                            TuiEffect::None => {}
+                            TuiEffect::Quit => {
+                                fs_cancel.store(true, Ordering::Relaxed);
+                                apps_cancel.store(true, Ordering::Relaxed);
+                                running = false;
+                                break;
+                            }
+                            TuiEffect::CancelScan => {
+                                fs_cancel.store(true, Ordering::Relaxed);
+                                apps_cancel.store(true, Ordering::Relaxed);
+                                state.fs_scanning = false;
+                                state.apps_scanning = false;
+                                fs_rx = None;
+                                apps_rx = None;
+                                state.status_msg = "Scan aborted.".into();
+                            }
+                            TuiEffect::StartFsScan(new_root) => {
+                                fs_cancel.store(true, Ordering::Relaxed);
+                                fs_cancel = Arc::new(AtomicBool::new(false));
+                                state.fs_scanning = true;
+                                state.fs_progress = Default::default();
+                                fs_rx = Some(spawn_fs_scan(
+                                    new_root,
+                                    paths.clone(),
+                                    Arc::clone(&fs_cancel),
+                                ));
+                            }
+                            TuiEffect::StartAppsScan => {
+                                apps_cancel.store(true, Ordering::Relaxed);
+                                apps_cancel = Arc::new(AtomicBool::new(false));
+                                state.apps_scanning = true;
+                                state.apps_progress = Default::default();
+                                apps_rx = Some(spawn_apps_scan(
+                                    paths.clone(),
+                                    config.clone(),
+                                    guard.clone(),
+                                    deep,
+                                    Arc::clone(&apps_cancel),
+                                ));
+                            }
+                            TuiEffect::PreparePurgeApp { app_name } => {
+                                let runner = RealCommandRunner::from_paths(paths);
+                                let terms = state
+                                    .apps
+                                    .iter()
+                                    .find(|a| a.name == app_name)
+                                    .map(|a| ScanQuery::from_packages(&a.name, &a.packages).terms)
+                                    .unwrap_or_else(|| vec![app_name.clone()]);
+                                let procs = find_running_processes(&terms, &runner);
+                                state.open_confirm_purge_app(&app_name, procs);
+                            }
+                            TuiEffect::ExecuteDelete {
+                                targets,
+                                label,
+                                backup: do_backup,
+                            } => {
+                                handle_delete_effect(
+                                    &mut state, &targets, &label, do_backup, paths, guard,
+                                );
+                            }
+                            TuiEffect::ExecutePurgeApp {
+                                app,
+                                backup: do_backup,
+                                purge_native,
+                                stop_procs,
+                                references,
+                            } => {
+                                handle_purge_app_effect(
+                                    &mut term,
+                                    &mut state,
+                                    &app,
+                                    do_backup,
+                                    purge_native,
+                                    &stop_procs,
+                                    &references,
+                                    paths,
+                                    guard,
+                                )?;
+                            }
+                            TuiEffect::SaveConfigSettings {
+                                auto_backup,
+                                theme,
+                                confirm_prompt,
+                            } => {
+                                active_palette = Palette::new(theme);
+                                active_config.general.auto_backup = auto_backup;
+                                active_config.general.theme = theme;
+                                active_config.general.confirm_prompt = confirm_prompt;
+                                match active_config.save(paths) {
+                                    Ok(()) => {
+                                        state.status_msg = format!(
+                                            "Saved settings to {}",
+                                            paths.display_path(&paths.app_config_file())
+                                        );
+                                    }
+                                    Err(err) => {
+                                        state.popup = Popup::Notice {
+                                            title: "Config Save Failed".into(),
+                                            message: err.to_string(),
+                                            is_error: true,
+                                        };
+                                    }
+                                }
+                            }
+                            TuiEffect::SpawnShell(dir) => {
+                                let shell = std::env::var("SHELL")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "/bin/sh".into());
+                                term.suspend()?;
+                                let shell_res = Command::new(&shell).current_dir(&dir).status();
+                                term.resume()?;
+                                if let Err(err) = shell_res {
+                                    state.popup = Popup::Notice {
+                                        title: "Shell Spawn Failed".into(),
+                                        message: format!("Failed to start '{shell}': {err}"),
+                                        is_error: true,
+                                    };
+                                } else if state.active_tab == ViewTab::Files {
+                                    fs_cancel.store(true, Ordering::Relaxed);
+                                    fs_cancel = Arc::new(AtomicBool::new(false));
+                                    state.fs_scanning = true;
+                                    state.fs_progress = Default::default();
+                                    fs_rx = Some(spawn_fs_scan(
+                                        state.scan_root.clone(),
+                                        paths.clone(),
+                                        Arc::clone(&fs_cancel),
+                                    ));
+                                }
+                            }
+                        }
+                        if stop_drain {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
                     break;
-                }
-                TuiEffect::CancelScan => {
-                    fs_cancel.store(true, Ordering::Relaxed);
-                    apps_cancel.store(true, Ordering::Relaxed);
-                    state.fs_scanning = false;
-                    state.apps_scanning = false;
-                    fs_rx = None;
-                    apps_rx = None;
-                    state.status_msg = "Scan aborted.".into();
-                }
-                TuiEffect::StartFsScan(new_root) => {
-                    fs_cancel.store(true, Ordering::Relaxed);
-                    fs_cancel = Arc::new(AtomicBool::new(false));
-                    state.fs_scanning = true;
-                    state.fs_progress = Default::default();
-                    fs_rx = Some(spawn_fs_scan(
-                        new_root,
-                        paths.clone(),
-                        Arc::clone(&fs_cancel),
-                    ));
-                }
-                TuiEffect::StartAppsScan => {
-                    apps_cancel.store(true, Ordering::Relaxed);
-                    apps_cancel = Arc::new(AtomicBool::new(false));
-                    state.apps_scanning = true;
-                    state.apps_progress = Default::default();
-                    apps_rx = Some(spawn_apps_scan(
-                        paths.clone(),
-                        config.clone(),
-                        guard.clone(),
-                        deep,
-                        Arc::clone(&apps_cancel),
-                    ));
-                }
-                TuiEffect::PreparePurgeApp { app_name } => {
-                    let runner = RealCommandRunner::from_paths(paths);
-                    let terms = state
-                        .apps
-                        .iter()
-                        .find(|a| a.name == app_name)
-                        .map(|a| ScanQuery::from_packages(&a.name, &a.packages).terms)
-                        .unwrap_or_else(|| vec![app_name.clone()]);
-                    let procs = find_running_processes(&terms, &runner);
-                    state.open_confirm_purge_app(&app_name, procs);
-                }
-                TuiEffect::ExecuteDelete {
-                    targets,
-                    label,
-                    backup: do_backup,
-                } => {
-                    handle_delete_effect(&mut state, &targets, &label, do_backup, paths, guard);
-                }
-                TuiEffect::ExecutePurgeApp {
-                    app,
-                    backup: do_backup,
-                    purge_native,
-                    stop_procs,
-                    references,
-                } => {
-                    handle_purge_app_effect(
-                        &mut term,
-                        &mut state,
-                        &app,
-                        do_backup,
-                        purge_native,
-                        &stop_procs,
-                        &references,
-                        paths,
-                        guard,
-                    )?;
-                }
-                TuiEffect::SaveConfigSettings {
-                    auto_backup,
-                    theme,
-                    confirm_prompt,
-                } => {
-                    active_palette = Palette::new(theme);
-                    active_config.general.auto_backup = auto_backup;
-                    active_config.general.theme = theme;
-                    active_config.general.confirm_prompt = confirm_prompt;
-                    match active_config.save(paths) {
-                        Ok(()) => {
-                            state.status_msg = format!(
-                                "Saved settings to {}",
-                                paths.display_path(&paths.app_config_file())
-                            );
-                        }
-                        Err(err) => {
-                            state.popup = Popup::Notice {
-                                title: "Config Save Failed".into(),
-                                message: err.to_string(),
-                                is_error: true,
-                            };
-                        }
-                    }
-                }
-                TuiEffect::SpawnShell(dir) => {
-                    let shell = std::env::var("SHELL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "/bin/sh".into());
-                    term.suspend()?;
-                    let shell_res = Command::new(&shell).current_dir(&dir).status();
-                    term.resume()?;
-                    if let Err(err) = shell_res {
-                        state.popup = Popup::Notice {
-                            title: "Shell Spawn Failed".into(),
-                            message: format!("Failed to start '{shell}': {err}"),
-                            is_error: true,
-                        };
-                    } else if state.active_tab == ViewTab::Files {
-                        fs_cancel.store(true, Ordering::Relaxed);
-                        fs_cancel = Arc::new(AtomicBool::new(false));
-                        state.fs_scanning = true;
-                        state.fs_progress = Default::default();
-                        fs_rx = Some(spawn_fs_scan(
-                            state.scan_root.clone(),
-                            paths.clone(),
-                            Arc::clone(&fs_cancel),
-                        ));
-                    }
                 }
             }
         }
     }
 
     Ok(())
+}
+
+fn should_process_key(kind: KeyEventKind) -> bool {
+    matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
+fn should_break_drain(eff: &TuiEffect, had_popup: bool, state: &TuiState) -> bool {
+    !matches!(eff, TuiEffect::None) || had_popup != !matches!(state.popup, Popup::None)
 }
 
 fn measure_paths_unique(paths: &[PathBuf], mode: SizeMode) -> u64 {
@@ -639,4 +679,37 @@ fn handle_purge_app_effect(
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tempfile::TempDir;
+
+    #[test]
+    fn key_filter_accepts_press_and_repeat_and_skips_release_without_redraw() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths);
+        st.apps_scanning = false;
+
+        let mut release = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(!should_process_key(release.kind));
+
+        let mut repeat = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        assert!(should_process_key(repeat.kind));
+
+        let mut press = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE);
+        press.kind = KeyEventKind::Press;
+        assert!(should_process_key(press.kind));
+
+        // Opening a popup must stop draining further queued keys so stale repeats cannot confirm it
+        let had_popup = !matches!(st.popup, Popup::None);
+        let eff = st.handle_key(press, &guard);
+        assert!(should_break_drain(&eff, had_popup, &st));
+    }
 }

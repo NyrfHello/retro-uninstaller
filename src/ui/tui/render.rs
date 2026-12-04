@@ -169,10 +169,10 @@ fn draw_header(
 
 fn draw_breadcrumb(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
     let loc = match state.active_tab {
-        ViewTab::Files => state.paths.display_path(&state.current_dir_path()),
+        ViewTab::Files => state.current_dir_path().display().to_string(),
         ViewTab::Apps => match &state.selected_app_name {
             Some(name) => format!("Apps / {name}"),
-            None => "Installed Apps & Orphan Residuals".to_string(),
+            None => "Installed Apps".to_string(),
         },
     };
     let mut spans = vec![Span::styled(
@@ -227,6 +227,17 @@ fn draw_rows_list(
         .max()
         .unwrap_or(0);
     let parent_total = state.current_total_bytes();
+    let app_tag_width = rows
+        .iter()
+        .filter_map(|r| match r {
+            DisplayRow::App {
+                manager, is_orphan, ..
+            } => Some(app_manager_tag(manager, *is_orphan).len()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(14)
+        .clamp(14, 28);
 
     let items: Vec<ListItem<'_>> = if rows.is_empty() {
         vec![ListItem::new(Line::styled(
@@ -235,7 +246,7 @@ fn draw_rows_list(
         ))]
     } else {
         rows.iter()
-            .map(|row| format_row(row, max_size, parent_total, state, theme))
+            .map(|row| format_row(row, max_size, parent_total, app_tag_width, state, theme))
             .collect()
     };
 
@@ -294,10 +305,19 @@ fn format_mtime(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
 }
 
+fn app_manager_tag(manager: &str, is_orphan: bool) -> String {
+    if is_orphan {
+        "[ORPHAN]".to_string()
+    } else {
+        format!("[{manager}]")
+    }
+}
+
 fn format_row<'a>(
     row: &DisplayRow,
     max_size: u64,
     parent_total: u64,
+    app_tag_width: usize,
     state: &TuiState,
     theme: &TuiTheme,
 ) -> ListItem<'a> {
@@ -375,21 +395,24 @@ fn format_row<'a>(
             let size_col = format!("{:>9}", format_bytes(*total_bytes));
             let graph_col =
                 format_bar_and_pct(*total_bytes, max_size, parent_total, state.graph_mode);
-            let tag = if *is_orphan {
-                "[ORPHAN]".to_string()
-            } else {
-                format!("[{manager}]")
-            };
+            let tag = app_manager_tag(manager, *is_orphan);
             let tag_color = if *is_orphan { theme.warn } else { theme.fg };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("  {size_col} "), Style::default().fg(theme.fg)),
                 Span::styled(graph_col, Style::default().fg(theme.fg)),
-                Span::styled(format!("{tag:<16} "), Style::default().fg(tag_color)),
                 Span::styled(
-                    format!("{name} ({artifact_count} path(s))"),
+                    format!(" {tag:<app_tag_width$}  "),
+                    Style::default().fg(tag_color),
+                ),
+                Span::styled(
+                    name.clone(),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" ({artifact_count} path(s))"),
+                    Style::default().fg(theme.dim),
                 ),
             ]))
         }
@@ -924,6 +947,8 @@ mod tests {
 
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let browser_str = format!("{:?}", term.backend().buffer());
+        assert!(browser_str.contains(&format!("--- {}", paths.home.display())));
+        assert!(!browser_str.contains("--- ~ "));
         assert!(browser_str.contains("big-cache"));
         assert!(browser_str.contains("4.0 KB"));
     }
@@ -1001,6 +1026,8 @@ mod tests {
             .find(" Files ")
             .expect("expected inactive Files tab");
         assert!(apps_pos < files_pos);
+        assert!(apps_str.contains("--- Installed Apps "));
+        assert!(!apps_str.contains("Orphan Residuals"));
         assert!(apps_str.contains("[Tab] Files"));
         assert!(apps_str.contains("[d] Delete"));
         assert!(apps_str.contains("[z] Settings"));
@@ -1073,5 +1100,73 @@ mod tests {
         assert!(narrow_str.contains("[z] Settings"));
         assert!(narrow_str.contains("[?] Help"));
         assert!(narrow_str.contains("[q] Quit"));
+    }
+
+    #[test]
+    fn apps_list_aligns_long_install_tags_and_unbolds_path_count() {
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+        st.apps_scanning = false;
+        let steam_art = Artifact {
+            category: ArtifactCategory::Data,
+            path: paths.home.join(".steam"),
+            size_bytes: 4096,
+            reason: "data".into(),
+        };
+        let wd_data = Artifact {
+            category: ArtifactCategory::Data,
+            path: paths.home.join(".local/share/waydroid"),
+            size_bytes: 1024,
+            reason: "data".into(),
+        };
+        let wd_cfg = Artifact {
+            category: ArtifactCategory::Config,
+            path: paths.home.join(".config/waydroid"),
+            size_bytes: 1024,
+            reason: "cfg".into(),
+        };
+        st.apps = vec![
+            AppFootprint {
+                name: "Steam".into(),
+                manager: "native".into(),
+                is_orphan: false,
+                packages: vec![],
+                artifacts: vec![steam_art],
+                total_bytes: 4096,
+            },
+            AppFootprint {
+                name: "waydroid".into(),
+                manager: "pacman,standalone".into(),
+                is_orphan: false,
+                packages: vec![],
+                artifacts: vec![wd_data, wd_cfg],
+                total_bytes: 2048,
+            },
+        ];
+
+        let backend = TestBackend::new(100, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        let pal = Palette::new(ThemeName::RetroGreen);
+        let mut ls = ListState::default();
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let buf = term.backend().buffer();
+
+        // Main list starts at row 3 (rows: 0=header, 1=breadcrumb, 2=top border)
+        let row0: String = (0..100).map(|x| buf[(x, 3)].symbol()).collect();
+        let row1: String = (0..100).map(|x| buf[(x, 4)].symbol()).collect();
+
+        assert!(row0.contains("  [native]"));
+        assert!(row1.contains("  [pacman,standalone]  waydroid (2 path(s))"));
+        let steam_x = row0.find("Steam").expect("Steam column") as u16;
+        let waydroid_x = row1.find("waydroid").expect("waydroid column") as u16;
+        assert_eq!(steam_x, waydroid_x);
+
+        let count_x = row1.find("(2 path(s))").expect("path count on row1") as u16;
+        assert!(buf[(waydroid_x, 4)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(count_x, 4)].modifier.contains(Modifier::BOLD));
     }
 }

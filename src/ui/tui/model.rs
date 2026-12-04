@@ -8,7 +8,7 @@ use crate::paths::SystemPaths;
 use crate::process::{RunningProcess, is_direct_process_match};
 use crate::safety::SafetyGuard;
 use crate::scanner::references::{ConfigReference, scan_config_references};
-use crate::scanner::{ArtifactCategory, ScanQuery};
+use crate::scanner::{Artifact, ArtifactCategory, ScanQuery};
 use crate::ui::theme::Palette;
 use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
 
@@ -492,6 +492,68 @@ impl TuiState {
         }
     }
 
+    fn filtered_fs_children<'a>(
+        node: &'a FsNode,
+        show_hidden: bool,
+        filter_lower: &'a str,
+    ) -> impl Iterator<Item = &'a FsNode> {
+        node.children
+            .iter()
+            .filter(move |c| show_hidden || !c.is_hidden)
+            .filter(move |c| {
+                filter_lower.is_empty() || c.name.to_ascii_lowercase().contains(filter_lower)
+            })
+    }
+
+    fn filtered_app_artifacts<'a>(
+        app: &'a AppFootprint,
+        filter_lower: &'a str,
+    ) -> impl Iterator<Item = &'a Artifact> {
+        app.artifacts.iter().filter(move |a| {
+            filter_lower.is_empty()
+                || a.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(filter_lower)
+        })
+    }
+
+    fn filtered_apps<'a>(
+        apps: &'a [AppFootprint],
+        filter_lower: &'a str,
+    ) -> impl Iterator<Item = &'a AppFootprint> {
+        apps.iter().filter(move |a| {
+            filter_lower.is_empty() || a.name.to_ascii_lowercase().contains(filter_lower)
+        })
+    }
+
+    /// Counts currently visible rows without allocating or sorting.
+    pub fn visible_row_count(&self) -> usize {
+        let filter_lower = self.filter_query.trim().to_ascii_lowercase();
+        match self.active_tab {
+            ViewTab::Files => {
+                let parent = usize::from(!self.fs_trail.is_empty());
+                let Some(node) = self.current_fs_node() else {
+                    return parent;
+                };
+                parent + Self::filtered_fs_children(node, self.show_hidden, &filter_lower).count()
+            }
+            ViewTab::Apps => {
+                if let Some(ref app_name) = self.selected_app_name {
+                    let count = self
+                        .apps
+                        .iter()
+                        .find(|a| &a.name == app_name)
+                        .map(|app| Self::filtered_app_artifacts(app, &filter_lower).count())
+                        .unwrap_or(0);
+                    1 + count
+                } else {
+                    Self::filtered_apps(&self.apps, &filter_lower).count()
+                }
+            }
+        }
+    }
+
     pub fn visible_rows(&self) -> Vec<DisplayRow> {
         let filter_lower = self.filter_query.trim().to_ascii_lowercase();
         let mut rows = Vec::new();
@@ -504,15 +566,8 @@ impl TuiState {
                 let Some(node) = self.current_fs_node() else {
                     return rows;
                 };
-                let mut children: Vec<&FsNode> = node
-                    .children
-                    .iter()
-                    .filter(|c| self.show_hidden || !c.is_hidden)
-                    .filter(|c| {
-                        filter_lower.is_empty()
-                            || c.name.to_ascii_lowercase().contains(&filter_lower)
-                    })
-                    .collect();
+                let mut children: Vec<&FsNode> =
+                    Self::filtered_fs_children(node, self.show_hidden, &filter_lower).collect();
 
                 children.sort_by(|a, b| {
                     if self.dirs_first && a.is_dir != b.is_dir {
@@ -554,17 +609,8 @@ impl TuiState {
                 if let Some(ref app_name) = self.selected_app_name {
                     rows.push(DisplayRow::Parent);
                     if let Some(app) = self.apps.iter().find(|a| &a.name == app_name) {
-                        let mut arts: Vec<_> = app
-                            .artifacts
-                            .iter()
-                            .filter(|a| {
-                                filter_lower.is_empty()
-                                    || a.path
-                                        .to_string_lossy()
-                                        .to_ascii_lowercase()
-                                        .contains(&filter_lower)
-                            })
-                            .collect();
+                        let mut arts: Vec<_> =
+                            Self::filtered_app_artifacts(app, &filter_lower).collect();
                         arts.sort_by(|a, b| {
                             let ord = match self.sort_field {
                                 SortField::Name => a
@@ -590,14 +636,8 @@ impl TuiState {
                         }
                     }
                 } else {
-                    let mut list: Vec<&AppFootprint> = self
-                        .apps
-                        .iter()
-                        .filter(|a| {
-                            filter_lower.is_empty()
-                                || a.name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .collect();
+                    let mut list: Vec<&AppFootprint> =
+                        Self::filtered_apps(&self.apps, &filter_lower).collect();
                     list.sort_by(|a, b| {
                         let ord = match self.sort_field {
                             SortField::Name => a
@@ -630,7 +670,7 @@ impl TuiState {
     }
 
     pub fn clamp_cursor(&mut self) {
-        let len = self.visible_rows().len();
+        let len = self.visible_row_count();
         if len == 0 {
             self.cursor = 0;
         } else if self.cursor >= len {
@@ -717,9 +757,6 @@ impl TuiState {
             return self.handle_filter_key(key);
         }
 
-        let rows = self.visible_rows();
-        let row_count = rows.len();
-
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
                 KeyCode::Char('u') => {
@@ -727,6 +764,7 @@ impl TuiState {
                     TuiEffect::None
                 }
                 KeyCode::Char('d') => {
+                    let row_count = self.visible_row_count();
                     if row_count > 0 {
                         self.cursor = (self.cursor + 10).min(row_count - 1);
                     }
@@ -748,6 +786,7 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::Down | KeyCode::Char('j') => {
+                let row_count = self.visible_row_count();
                 if row_count > 0 && self.cursor + 1 < row_count {
                     self.cursor += 1;
                 }
@@ -758,6 +797,7 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::PageDown => {
+                let row_count = self.visible_row_count();
                 if row_count > 0 {
                     self.cursor = (self.cursor + 10).min(row_count - 1);
                 }
@@ -768,12 +808,16 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::End | KeyCode::Char('G') => {
+                let row_count = self.visible_row_count();
                 if row_count > 0 {
                     self.cursor = row_count - 1;
                 }
                 TuiEffect::None
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter_selected(&rows),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                let rows = self.visible_rows();
+                self.enter_selected(&rows)
+            }
             KeyCode::Left
             | KeyCode::Char('h')
             | KeyCode::Backspace
@@ -856,6 +900,8 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::Char(' ') => {
+                let rows = self.visible_rows();
+                let row_count = rows.len();
                 if let Some(row) = rows.get(self.cursor) {
                     let path_opt = match row {
                         DisplayRow::FsChild { path, .. } | DisplayRow::AppArtifact { path, .. } => {
@@ -875,15 +921,22 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::Char('i') => {
+                let rows = self.visible_rows();
                 self.open_info(&rows, guard);
                 TuiEffect::None
             }
-            KeyCode::Char('d') => self.prepare_delete(&rows, guard),
+            KeyCode::Char('d') => {
+                let rows = self.visible_rows();
+                self.prepare_delete(&rows, guard)
+            }
             KeyCode::Char('T') => {
                 self.prepare_trim_cache(guard);
                 TuiEffect::None
             }
-            KeyCode::Char('p') => self.prepare_purge_app(&rows),
+            KeyCode::Char('p') => {
+                let rows = self.visible_rows();
+                self.prepare_purge_app(&rows)
+            }
             KeyCode::Char('r') => self.refresh_current(),
             KeyCode::Char('b') => TuiEffect::SpawnShell(self.current_dir_path()),
             KeyCode::Char('z') => {
@@ -2173,5 +2226,72 @@ mod tests {
         st.handle_key(key(KeyCode::Esc), &guard);
         assert_eq!(st.active_tab, ViewTab::Apps);
         assert!(st.selected_app_name.is_none());
+    }
+
+    #[test]
+    fn visible_row_count_matches_visible_rows_across_views_and_filters() {
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let root = paths.home.join("work");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        assert_eq!(st.visible_row_count(), st.visible_rows().len());
+
+        st.fs_tree = Some(sample_tree(&root));
+        for show_hidden in [false, true] {
+            st.show_hidden = show_hidden;
+            for filter in ["", "small", "nonexistent"] {
+                st.filter_query = filter.into();
+                assert_eq!(st.visible_row_count(), st.visible_rows().len());
+            }
+        }
+        st.filter_query.clear();
+        st.fs_trail.push(root.join("sub"));
+        assert_eq!(st.visible_row_count(), st.visible_rows().len());
+
+        st.active_tab = ViewTab::Apps;
+        st.apps_scanning = false;
+        st.apps = vec![
+            AppFootprint {
+                name: "discord".into(),
+                manager: "pacman".into(),
+                is_orphan: false,
+                packages: vec![],
+                artifacts: vec![
+                    Artifact {
+                        category: ArtifactCategory::Config,
+                        path: paths.config_dir.join("discord"),
+                        size_bytes: 100,
+                        reason: "cfg".into(),
+                    },
+                    Artifact {
+                        category: ArtifactCategory::Cache,
+                        path: paths.cache_dir.join("discord"),
+                        size_bytes: 200,
+                        reason: "cache".into(),
+                    },
+                ],
+                total_bytes: 300,
+            },
+            AppFootprint {
+                name: "steam".into(),
+                manager: "native".into(),
+                is_orphan: false,
+                packages: vec![],
+                artifacts: vec![],
+                total_bytes: 0,
+            },
+        ];
+        assert_eq!(st.visible_row_count(), st.visible_rows().len());
+        st.filter_query = "disc".into();
+        assert_eq!(st.visible_row_count(), st.visible_rows().len());
+
+        st.selected_app_name = Some("discord".into());
+        assert_eq!(st.visible_row_count(), st.visible_rows().len());
+        st.filter_query = "cache".into();
+        assert_eq!(st.visible_row_count(), st.visible_rows().len());
     }
 }

@@ -38,7 +38,7 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
 
 ```text
  retro-uninstaller v0.1.0  Apps  [Files] : [Tab] | Sort: Size ↓ | Disk | Backup: ON
- --- ~/.cache --------------------------------------------------------------------------
+ --- /home/user/.cache -----------------------------------------------------------------
    4.5 GB [##########]  74.2%    1842  /lutris [cache]
    1.1 GB [##        ]  18.1%     412  /mesa_shader_cache [cache]
  298.4 MB [#         ]   4.9%      96  /discord [cache]
