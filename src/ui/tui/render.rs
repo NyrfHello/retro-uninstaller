@@ -138,7 +138,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{tab_files} {tab_apps}"),
+            format!("{tab_apps} {tab_files}"),
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -427,8 +427,15 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )]);
+    let tab_hint = if state.active_tab == ViewTab::Apps {
+        "[Tab] Files"
+    } else {
+        "[Tab] Apps"
+    };
     let line2 = Line::from(vec![Span::styled(
-        " [↑↓/jk] Move  [Enter/l] Open  [h/←] Up  [s/n/C/M] Sort  [d] Del  [T] Cache  [Tab] Apps  [z] Settings  [q] Quit",
+        format!(
+            " [↑↓/jk] Move  [Enter/l] Open  [Esc/h] Up  [s/n/C/M] Sort  [d] Del  [p] Purge  {tab_hint}  [z] Settings  [q] Quit"
+        ),
         Style::default().fg(theme.dim),
     )]);
     frame.render_widget(Paragraph::new(vec![line1, line2]), area);
@@ -520,7 +527,9 @@ fn draw_popup(
                 Line::from(
                     "  ~              Jump to $HOME     /               Filter current list",
                 ),
-                Line::from("  Tab / u        Switch Files <-> Installed Apps & Residuals"),
+                Line::from(
+                    "  Tab / u        Switch Installed Apps & Residuals <-> Files (DiskTree)",
+                ),
                 Line::from(""),
                 Line::styled(
                     "Sorting & Display (ncdu)",
@@ -970,5 +979,15 @@ mod tests {
         assert!(settings_str.contains("Settings"));
         assert!(settings_str.contains("Rollback backup"));
         assert!(settings_str.contains("Color theme"));
+
+        st.popup = Popup::None;
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let apps_str = format!("{:?}", term.backend().buffer());
+        let apps_pos = apps_str.find("[Apps]").expect("expected [Apps] tab");
+        let files_pos = apps_str
+            .find(" Files ")
+            .expect("expected inactive Files tab");
+        assert!(apps_pos < files_pos);
+        assert!(apps_str.contains("[Tab] Files"));
     }
 }

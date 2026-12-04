@@ -221,6 +221,8 @@ pub struct TuiState {
     pub apps: Vec<AppFootprint>,
     pub selected_app_name: Option<String>,
     pub apps_cursor_saved: usize,
+    pub apps_artifact_cursor_saved: usize,
+    pub apps_return_root: Option<PathBuf>,
     pub apps_scanning: bool,
     pub apps_loaded: bool,
     pub apps_progress: AppsScanProgress,
@@ -263,6 +265,8 @@ impl TuiState {
             apps: Vec::new(),
             selected_app_name: None,
             apps_cursor_saved: 0,
+            apps_artifact_cursor_saved: 0,
+            apps_return_root: None,
             apps_scanning: initial_tab == ViewTab::Apps,
             apps_loaded: false,
             apps_progress: AppsScanProgress::default(),
@@ -644,6 +648,9 @@ impl TuiState {
             self.fs_tree = None;
             self.fs_trail.clear();
             self.fs_cursor_history.clear();
+            if self.apps_return_root.take().is_some() {
+                self.active_tab = ViewTab::Apps;
+            }
         } else if let Some(ref mut tree) = self.fs_tree {
             prune_fs_node(tree, deleted);
         }
@@ -773,6 +780,7 @@ impl TuiState {
             | KeyCode::Char('<')
             | KeyCode::Esc => self.go_up(),
             KeyCode::Char('~') => {
+                self.apps_return_root = None;
                 self.active_tab = ViewTab::Files;
                 self.fs_trail.clear();
                 self.fs_cursor_history.clear();
@@ -1081,6 +1089,7 @@ impl TuiState {
     }
 
     fn toggle_tab(&mut self) -> TuiEffect {
+        self.apps_return_root = None;
         self.marked.clear();
         self.filter_query.clear();
         self.filter_active = false;
@@ -1141,6 +1150,8 @@ impl TuiState {
             }
             DisplayRow::AppArtifact { path, .. } => {
                 if path.is_dir() {
+                    self.apps_artifact_cursor_saved = self.cursor;
+                    self.apps_return_root = Some(path.clone());
                     self.active_tab = ViewTab::Files;
                     self.fs_trail.clear();
                     self.fs_cursor_history.clear();
@@ -1164,6 +1175,16 @@ impl TuiState {
             ViewTab::Files => {
                 if self.fs_trail.pop().is_some() {
                     self.cursor = self.fs_cursor_history.pop().unwrap_or(0);
+                    self.clamp_cursor();
+                } else if self
+                    .apps_return_root
+                    .as_ref()
+                    .is_some_and(|root| root == &self.scan_root)
+                {
+                    self.apps_return_root = None;
+                    self.active_tab = ViewTab::Apps;
+                    self.marked.clear();
+                    self.cursor = self.apps_artifact_cursor_saved;
                     self.clamp_cursor();
                 } else if let Some(parent) = self.scan_root.parent().map(|p| p.to_path_buf())
                     && parent != self.scan_root
@@ -2056,5 +2077,101 @@ mod tests {
         // Esc closes Settings modal without changing fs_trail
         st.handle_key(key(KeyCode::Esc), &guard);
         assert!(matches!(st.popup, Popup::None));
+    }
+
+    #[test]
+    fn esc_and_h_from_apps_and_inspected_artifact_stay_or_return_to_apps() {
+        use crate::scanner::Artifact;
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let art_dir = paths.config_dir.join("discord");
+        let sub_cache = art_dir.join("Cache");
+        std::fs::create_dir_all(&sub_cache).unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths);
+        st.apps_scanning = false;
+        st.apps_loaded = true;
+        st.apps = vec![AppFootprint {
+            name: "discord".into(),
+            manager: "orphan".into(),
+            is_orphan: true,
+            packages: vec![],
+            artifacts: vec![Artifact {
+                category: ArtifactCategory::Config,
+                path: art_dir.clone(),
+                size_bytes: 2048,
+                reason: "XDG config".into(),
+            }],
+            total_bytes: 2048,
+        }];
+
+        // Open app -> inside Apps / discord
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.active_tab, ViewTab::Apps);
+        assert_eq!(st.selected_app_name.as_deref(), Some("discord"));
+
+        // Press 'h' at Apps / discord -> returns to Apps list
+        st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert_eq!(st.active_tab, ViewTab::Apps);
+        assert!(st.selected_app_name.is_none());
+
+        // Enter app -> move to artifact dir -> press Enter to inspect in DiskTree
+        st.handle_key(key(KeyCode::Enter), &guard);
+        st.handle_key(key(KeyCode::Down), &guard);
+        let eff = st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.active_tab, ViewTab::Files);
+        assert_eq!(st.scan_root, art_dir);
+        assert!(matches!(eff, TuiEffect::StartFsScan(p) if p == art_dir));
+
+        // Simulate scan finished with subdir 'Cache' and enter it
+        st.fs_scanning = false;
+        st.fs_tree = Some(FsNode {
+            name: "discord".into(),
+            path: art_dir.clone(),
+            apparent_size: 2048,
+            disk_usage: 4096,
+            item_count: 2,
+            mtime_secs: 0,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![FsNode {
+                name: "Cache".into(),
+                path: sub_cache.clone(),
+                apparent_size: 2048,
+                disk_usage: 4096,
+                item_count: 1,
+                mtime_secs: 0,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: true,
+                read_error: false,
+                children: vec![],
+            }],
+        });
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.fs_trail, vec![sub_cache]);
+
+        // Press 'h' inside Cache subdir -> returns to art_dir inside Files
+        st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert_eq!(st.active_tab, ViewTab::Files);
+        assert!(st.fs_trail.is_empty());
+
+        // Press Esc at art_dir root -> returns back to Apps / discord (NOT ~/.config in Files!)
+        let eff = st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(matches!(eff, TuiEffect::None));
+        assert_eq!(st.active_tab, ViewTab::Apps);
+        assert_eq!(st.selected_app_name.as_deref(), Some("discord"));
+
+        // Press Esc again -> returns to Apps list and never walks Files scan_root
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert_eq!(st.active_tab, ViewTab::Apps);
+        assert!(st.selected_app_name.is_none());
     }
 }
