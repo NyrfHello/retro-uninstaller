@@ -118,6 +118,17 @@ Target: discord (Detected via flatpak, pacman)
 - Linux (`x86_64` or `aarch64`)
 - Rust `1.85+` and `cargo` (for building from source)
 
+### Automated Install Script
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
+```
+
+Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
+
+##
+
+## Building From Source
 ### Build and Install with Cargo
 
 ```bash
@@ -131,14 +142,6 @@ This installs the binary to `~/.cargo/bin/retro-uninstaller`. To uninstall later
 ```bash
 cargo uninstall retro-uninstaller
 ```
-
-### Automated Install Script
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
-```
-
-Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
 
 ### Using Make
 
