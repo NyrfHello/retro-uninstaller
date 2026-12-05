@@ -242,7 +242,10 @@ pub(crate) fn scan_broken(
                     collector.push(
                         ArtifactCategory::Desktop,
                         path,
-                        format!("Broken Flatpak .desktop {label} (app '{app_id}' not installed)"),
+                        format!(
+                            "Broken Flatpak .desktop {label} (app '{}' not installed)",
+                            crate::scanner::reverse::sanitize_terminal_text(app_id)
+                        ),
                     );
                 }
                 continue;
@@ -252,7 +255,10 @@ pub(crate) fn scan_broken(
                 collector.push(
                     ArtifactCategory::Desktop,
                     path,
-                    format!("Broken .desktop {label} (missing '{bin}')"),
+                    format!(
+                        "Broken .desktop {label} (missing '{}')",
+                        crate::scanner::reverse::sanitize_terminal_text(&bin)
+                    ),
                 );
             }
         }

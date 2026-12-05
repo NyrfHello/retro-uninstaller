@@ -355,6 +355,33 @@ pub fn preview_removal_targets(pkg: &InstalledPackage, runner: &dyn CommandRunne
     Vec::new()
 }
 
+/// Validates `pkg_name` and removes a single package via the specified `manager` backend.
+pub fn uninstall_orphan_package(
+    manager: &str,
+    pkg_name: &str,
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    dry_run: bool,
+) -> Result<String> {
+    let clean_name = SafetyGuard::validate_package_query(pkg_name)?;
+    let Some(mgr) = all_managers()
+        .into_iter()
+        .find(|m| m.name() == manager && m.is_available(runner))
+    else {
+        return Err(RetroError::PackageManager {
+            manager: manager.into(),
+            message: format!("package manager '{manager}' is not available"),
+        });
+    };
+    let Some(pkg) = mgr.find_package(clean_name, runner, paths) else {
+        return Err(RetroError::NotFound(format!(
+            "package '{clean_name}' not found in '{manager}'"
+        )));
+    };
+    mgr.uninstall(&pkg, runner, guard, dry_run)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathOwner {
     pub manager: &'static str,
@@ -884,5 +911,23 @@ mod tests {
                 via_path: None,
             }]
         );
+    }
+
+    #[test]
+    fn uninstall_orphan_package_validates_and_runs_selected_manager() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let runner = FakeRunner::new(vec!["pacman"])
+            .with_cmd("pacman", &["-Qi", "libunused"], 0, "Name : libunused\n")
+            .with_cmd("pacman", &["-Qlq", "libunused"], 0, "");
+
+        let err = uninstall_orphan_package("pacman", "../bad", &runner, &paths, &guard, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid"));
+
+        let dry =
+            uninstall_orphan_package("pacman", "libunused", &runner, &paths, &guard, true).unwrap();
+        assert!(dry.contains("pacman -Rns --noconfirm libunused"));
     }
 }

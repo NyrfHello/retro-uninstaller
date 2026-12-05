@@ -90,11 +90,15 @@ pub enum Command {
         #[arg(long = "ascii")]
         ascii: bool,
     },
-    /// Scan system for orphaned packages, broken configs, and dead links
+    /// Scan system for junk files, orphaned packages, broken configs, and dead links
     Scan {
         /// Focus specifically on orphaned residuals and packages
         #[arg(long = "orphans")]
         orphans: bool,
+
+        /// Interactively clean or sweep discovered health and junk items
+        #[arg(short = 'f', long = "fix")]
+        fix: bool,
     },
     /// Quick-clean known application cache and temp folders
     Clean {
@@ -156,12 +160,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_scan_orphans_and_cyan_alias() {
+    fn parses_scan_orphans_fix_and_cyan_alias() {
         let cli =
             Cli::try_parse_from(["retro-uninstaller", "-c", "cyan", "scan", "--orphans"]).unwrap();
 
         assert_eq!(cli.opts.color, Some(ColorChoice::Cyber));
-        assert!(matches!(cli.command, Some(Command::Scan { orphans: true })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Scan {
+                orphans: true,
+                fix: false
+            })
+        ));
+
+        let fix_cli = Cli::try_parse_from(["retro-uninstaller", "--yes", "scan", "--fix"]).unwrap();
+        assert!(fix_cli.opts.yes);
+        assert!(matches!(
+            fix_cli.command,
+            Some(Command::Scan {
+                orphans: false,
+                fix: true
+            })
+        ));
     }
 
     #[test]

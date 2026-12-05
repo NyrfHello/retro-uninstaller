@@ -111,7 +111,7 @@ pub fn run_with_io<R: BufRead, W: Write>(
             commands::purge::execute(&pkg, skip_native, &mut ctx)
         }
         Some(Command::Tree { target, ascii }) => commands::tree::execute(&target, ascii, &mut ctx),
-        Some(Command::Scan { orphans }) => commands::scan::execute(orphans, &mut ctx),
+        Some(Command::Scan { orphans, fix }) => commands::scan::execute(orphans, fix, &mut ctx),
         Some(Command::Clean { target }) => commands::clean::execute(target.as_deref(), &mut ctx),
         Some(Command::Restore { file }) => commands::restore::execute(&file, &mut ctx),
         Some(Command::Version) => commands::version::execute(&mut ctx),

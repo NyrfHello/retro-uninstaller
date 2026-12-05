@@ -8,11 +8,14 @@ use crate::paths::SystemPaths;
 use crate::pkgmanager::should_query_system_owner;
 use crate::process::{RunningProcess, is_direct_process_match};
 use crate::safety::SafetyGuard;
+use crate::scanner::health::{HealthItem, HealthKind, HealthTarget};
 use crate::scanner::references::{ConfigReference, scan_config_references};
 use crate::scanner::reverse::{PathRelations, scan_path_references};
 use crate::scanner::{Artifact, ArtifactCategory, ScanQuery};
 use crate::ui::theme::Palette;
-use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
+use crate::ui::tui::scanner_bg::{
+    AppFootprint, AppsScanProgress, FsNode, HealthScanProgress, ScanProgress,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingItem {
@@ -43,6 +46,7 @@ pub const SETTING_ITEMS: [SettingItem; 9] = [
 pub enum ViewTab {
     Files,
     Apps,
+    Health,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,10 @@ pub enum DisplayRow {
         size_bytes: u64,
         marked: bool,
     },
+    Health {
+        item: HealthItem,
+        marked: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +181,12 @@ pub enum Popup {
         stop_running: bool,
         references: Vec<ConfigReference>,
     },
+    ConfirmHealthSweep {
+        items: Vec<HealthItem>,
+        fs_total_bytes: u64,
+        pkg_count: usize,
+        confirm_yes: bool,
+    },
     Notice {
         title: String,
         message: String,
@@ -190,6 +204,7 @@ pub enum TuiEffect {
     CancelScan,
     StartFsScan(PathBuf),
     StartAppsScan,
+    StartHealthScan,
     InspectPathOwner(PathBuf),
     PreparePurgeApp {
         app_name: String,
@@ -197,6 +212,10 @@ pub enum TuiEffect {
     ExecuteDelete {
         targets: Vec<PathBuf>,
         label: String,
+        backup: bool,
+    },
+    ExecuteHealthSweep {
+        items: Vec<HealthItem>,
         backup: bool,
     },
     ExecutePurgeApp {
@@ -230,6 +249,14 @@ pub struct TuiState {
     pub apps_scanning: bool,
     pub apps_loaded: bool,
     pub apps_progress: AppsScanProgress,
+    pub health_items: Vec<HealthItem>,
+    pub health_prev_tab: ViewTab,
+    pub health_prev_cursor: usize,
+    pub health_return_active: bool,
+    pub health_cursor_saved: usize,
+    pub health_scanning: bool,
+    pub health_loaded: bool,
+    pub health_progress: Option<HealthScanProgress>,
     pub cursor: usize,
     pub sort_field: SortField,
     pub sort_order: SortOrder,
@@ -243,6 +270,7 @@ pub struct TuiState {
     pub theme: ThemeName,
     pub confirm_prompt: bool,
     pub marked: BTreeSet<PathBuf>,
+    pub marked_health: BTreeSet<String>,
     pub filter_active: bool,
     pub filter_query: String,
     pub popup: Popup,
@@ -274,6 +302,18 @@ impl TuiState {
             apps_scanning: initial_tab == ViewTab::Apps,
             apps_loaded: false,
             apps_progress: AppsScanProgress::default(),
+            health_items: Vec::new(),
+            health_prev_tab: if initial_tab == ViewTab::Files {
+                ViewTab::Files
+            } else {
+                ViewTab::Apps
+            },
+            health_prev_cursor: 0,
+            health_return_active: false,
+            health_cursor_saved: 0,
+            health_scanning: initial_tab == ViewTab::Health,
+            health_loaded: false,
+            health_progress: None,
             cursor: 0,
             sort_field: SortField::Size,
             sort_order: SortOrder::Desc,
@@ -287,6 +327,7 @@ impl TuiState {
             theme: ThemeName::RetroGreen,
             confirm_prompt: true,
             marked: BTreeSet::new(),
+            marked_health: BTreeSet::new(),
             filter_active: false,
             filter_query: String::new(),
             popup: Popup::None,
@@ -469,13 +510,17 @@ impl TuiState {
                     self.apps.iter().map(|a| a.total_bytes).sum()
                 }
             }
+            ViewTab::Health => self
+                .health_items
+                .iter()
+                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes)),
         }
     }
 
     pub fn current_apparent_bytes(&self) -> u64 {
         match self.active_tab {
             ViewTab::Files => self.current_fs_node().map(|n| n.apparent_size).unwrap_or(0),
-            ViewTab::Apps => self.current_total_bytes(),
+            ViewTab::Apps | ViewTab::Health => self.current_total_bytes(),
         }
     }
 
@@ -493,6 +538,7 @@ impl TuiState {
                     self.apps.len() as u64
                 }
             }
+            ViewTab::Health => self.health_items.len() as u64,
         }
     }
 
@@ -531,6 +577,35 @@ impl TuiState {
         })
     }
 
+    fn filtered_health<'a>(
+        &'a self,
+        filter_lower: &'a str,
+    ) -> impl Iterator<Item = &'a HealthItem> {
+        self.health_items.iter().filter(move |item| {
+            filter_lower.is_empty()
+                || item
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains(filter_lower)
+                || item.reason.to_ascii_lowercase().contains(filter_lower)
+                || item
+                    .kind
+                    .label()
+                    .to_ascii_lowercase()
+                    .contains(filter_lower)
+                || match &item.target {
+                    HealthTarget::Path(p) => p
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(filter_lower),
+                    HealthTarget::Package { manager, name } => {
+                        manager.to_ascii_lowercase().contains(filter_lower)
+                            || name.to_ascii_lowercase().contains(filter_lower)
+                    }
+                }
+        })
+    }
+
     /// Counts currently visible rows without allocating or sorting.
     pub fn visible_row_count(&self) -> usize {
         let filter_lower = self.filter_query.trim().to_ascii_lowercase();
@@ -555,6 +630,7 @@ impl TuiState {
                     Self::filtered_apps(&self.apps, &filter_lower).count()
                 }
             }
+            ViewTab::Health => self.filtered_health(&filter_lower).count(),
         }
     }
 
@@ -669,6 +745,32 @@ impl TuiState {
                     }
                 }
             }
+            ViewTab::Health => {
+                let mut list: Vec<&HealthItem> = self.filtered_health(&filter_lower).collect();
+                list.sort_by(|a, b| {
+                    let ord = match self.sort_field {
+                        SortField::Name => a
+                            .display_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.display_name.to_ascii_lowercase()),
+                        SortField::Items | SortField::Mtime => a.kind.cmp(&b.kind),
+                        SortField::Size => a.size_bytes.cmp(&b.size_bytes),
+                    };
+                    let directed = match self.sort_order {
+                        SortOrder::Asc => ord,
+                        SortOrder::Desc => ord.reverse(),
+                    };
+                    directed
+                        .then_with(|| a.kind.cmp(&b.kind))
+                        .then_with(|| a.display_name.cmp(&b.display_name))
+                });
+                for item in list {
+                    rows.push(DisplayRow::Health {
+                        item: item.clone(),
+                        marked: self.marked_health.contains(&item.id),
+                    });
+                }
+            }
         }
         rows
     }
@@ -694,6 +796,9 @@ impl TuiState {
             self.fs_cursor_history.clear();
             if self.apps_return_root.take().is_some() {
                 self.active_tab = ViewTab::Apps;
+            } else if self.health_return_active {
+                self.health_return_active = false;
+                self.active_tab = ViewTab::Health;
             }
         } else if let Some(ref mut tree) = self.fs_tree {
             prune_fs_node(tree, deleted);
@@ -720,7 +825,66 @@ impl TuiState {
         {
             self.selected_app_name = None;
         }
+        self.health_items.retain(|item| match &item.target {
+            HealthTarget::Path(p) => !deleted.iter().any(|d| p.starts_with(d)),
+            HealthTarget::Package { .. } => true,
+        });
+        self.marked_health
+            .retain(|id| self.health_items.iter().any(|i| &i.id == id));
         self.clamp_cursor();
+    }
+
+    pub fn apply_health_scan(&mut self, items: Vec<HealthItem>) {
+        self.health_scanning = false;
+        self.health_loaded = true;
+        self.health_progress = None;
+        self.health_items = items;
+        self.marked_health
+            .retain(|id| self.health_items.iter().any(|i| &i.id == id));
+        self.clamp_cursor();
+    }
+
+    pub fn apply_health_scan_error(&mut self, msg: String) {
+        self.health_scanning = false;
+        self.health_loaded = false;
+        self.health_progress = None;
+        self.status_msg = format!("Health scan error: {msg}");
+        self.popup = Popup::Notice {
+            title: "Health Scan Failed".into(),
+            message: msg,
+            is_error: true,
+        };
+    }
+
+    pub fn remove_swept_health_items(&mut self, swept: &[HealthItem]) {
+        let swept_ids: BTreeSet<&str> = swept.iter().map(|i| i.id.as_str()).collect();
+        let fs_paths: Vec<PathBuf> = swept
+            .iter()
+            .filter_map(|item| match &item.target {
+                HealthTarget::Path(p) => Some(p.clone()),
+                HealthTarget::Package { .. } => None,
+            })
+            .collect();
+        for item in swept {
+            if let HealthTarget::Package { manager, name } = &item.target {
+                for app in &mut self.apps {
+                    let prev_len = app.packages.len();
+                    app.packages
+                        .retain(|p| !(p.manager == manager && p.canonical_id == *name));
+                    if app.packages.len() != prev_len && app.packages.is_empty() {
+                        app.manager = "orphan".into();
+                        app.is_orphan = true;
+                    }
+                }
+                self.apps
+                    .retain(|app| !app.artifacts.is_empty() || !app.packages.is_empty());
+            }
+        }
+        self.health_items
+            .retain(|i| !swept_ids.contains(i.id.as_str()));
+        self.marked_health
+            .retain(|id| !swept_ids.contains(id.as_str()));
+        self.remove_deleted_paths(&fs_paths);
     }
 
     pub fn mark_app_packages_uninstalled(&mut self, app_name: &str) {
@@ -745,7 +909,7 @@ impl TuiState {
             return TuiEffect::Quit;
         }
 
-        if self.fs_scanning || self.apps_scanning {
+        if self.fs_scanning || self.apps_scanning || self.health_scanning {
             return match key.code {
                 KeyCode::Esc => TuiEffect::CancelScan,
                 KeyCode::Char('q') => TuiEffect::Quit,
@@ -820,15 +984,13 @@ impl TuiState {
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 let rows = self.visible_rows();
-                self.enter_selected(&rows)
+                self.enter_selected(&rows, guard)
             }
-            KeyCode::Left
-            | KeyCode::Char('h')
-            | KeyCode::Backspace
-            | KeyCode::Char('<')
-            | KeyCode::Esc => self.go_up(),
+            KeyCode::Char('h') => self.toggle_health(),
+            KeyCode::Left | KeyCode::Backspace | KeyCode::Char('<') | KeyCode::Esc => self.go_up(),
             KeyCode::Char('~') => {
                 self.apps_return_root = None;
+                self.health_return_active = false;
                 self.active_tab = ViewTab::Files;
                 self.fs_trail.clear();
                 self.fs_cursor_history.clear();
@@ -907,21 +1069,33 @@ impl TuiState {
                 let rows = self.visible_rows();
                 let row_count = rows.len();
                 if let Some(row) = rows.get(self.cursor) {
-                    let path_opt = match row {
+                    let toggled = match row {
                         DisplayRow::FsChild { path, .. } | DisplayRow::AppArtifact { path, .. } => {
-                            Some(path.clone())
+                            if !self.marked.remove(path) {
+                                self.marked.insert(path.clone());
+                            }
+                            true
                         }
-                        _ => None,
+                        DisplayRow::Health { item, .. } => {
+                            if !self.marked_health.remove(&item.id) {
+                                self.marked_health.insert(item.id.clone());
+                            }
+                            true
+                        }
+                        _ => false,
                     };
-                    if let Some(p) = path_opt {
-                        if !self.marked.remove(&p) {
-                            self.marked.insert(p);
-                        }
-                        if self.cursor + 1 < row_count {
-                            self.cursor += 1;
-                        }
+                    if toggled && self.cursor + 1 < row_count {
+                        self.cursor += 1;
                     }
                 }
+                TuiEffect::None
+            }
+            KeyCode::Char('S') if self.active_tab == ViewTab::Health => {
+                self.toggle_health_marks(true, "safe junk");
+                TuiEffect::None
+            }
+            KeyCode::Char('A') if self.active_tab == ViewTab::Health => {
+                self.toggle_health_marks(false, "health");
                 TuiEffect::None
             }
             KeyCode::Char('i') => {
@@ -1117,6 +1291,48 @@ impl TuiState {
                 }
                 _ => TuiEffect::None,
             },
+            Popup::ConfirmHealthSweep {
+                items, confirm_yes, ..
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                    self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    self.auto_backup = !self.auto_backup;
+                    TuiEffect::None
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *confirm_yes = !*confirm_yes;
+                    TuiEffect::None
+                }
+                KeyCode::Char('y') => {
+                    let eff = TuiEffect::ExecuteHealthSweep {
+                        items: items.clone(),
+                        backup: self.auto_backup,
+                    };
+                    self.popup = Popup::None;
+                    eff
+                }
+                KeyCode::Enter => {
+                    if *confirm_yes {
+                        let eff = TuiEffect::ExecuteHealthSweep {
+                            items: items.clone(),
+                            backup: self.auto_backup,
+                        };
+                        self.popup = Popup::None;
+                        eff
+                    } else {
+                        self.popup = Popup::None;
+                        TuiEffect::None
+                    }
+                }
+                _ => TuiEffect::None,
+            },
         }
     }
 
@@ -1144,27 +1360,106 @@ impl TuiState {
         TuiEffect::None
     }
 
+    fn toggle_health_marks(&mut self, only_safe: bool, label: &str) {
+        let filter_lower = self.filter_query.trim().to_ascii_lowercase();
+        let target_ids: Vec<String> = self
+            .filtered_health(&filter_lower)
+            .filter(|item| !only_safe || item.kind.is_safe_default())
+            .map(|item| item.id.clone())
+            .collect();
+        if target_ids.is_empty() {
+            self.status_msg = format!("No matching {label} items in current Health view");
+            return;
+        }
+        let all_marked = target_ids.iter().all(|id| self.marked_health.contains(id));
+        if all_marked {
+            for id in &target_ids {
+                self.marked_health.remove(id);
+            }
+            self.status_msg = format!("Unmarked {} {label} item(s)", target_ids.len());
+        } else {
+            for id in &target_ids {
+                self.marked_health.insert(id.clone());
+            }
+            self.status_msg = format!("Marked {} {label} item(s)", target_ids.len());
+        }
+    }
+
+    fn toggle_health(&mut self) -> TuiEffect {
+        if self.active_tab == ViewTab::Health {
+            return self.close_health();
+        }
+        self.health_prev_tab = self.active_tab;
+        self.health_prev_cursor = self.cursor;
+        self.health_return_active = false;
+        self.filter_query.clear();
+        self.filter_active = false;
+        self.cursor = 0;
+        self.active_tab = ViewTab::Health;
+        if !self.health_loaded && !self.health_scanning {
+            self.health_scanning = true;
+            self.health_progress = None;
+            return TuiEffect::StartHealthScan;
+        }
+        self.clamp_cursor();
+        TuiEffect::None
+    }
+
+    fn close_health(&mut self) -> TuiEffect {
+        let target_tab = if self.health_prev_tab == ViewTab::Health {
+            ViewTab::Apps
+        } else {
+            self.health_prev_tab
+        };
+        self.health_return_active = false;
+        self.filter_query.clear();
+        self.filter_active = false;
+        self.active_tab = target_tab;
+        self.cursor = self.health_prev_cursor;
+        self.clamp_cursor();
+        match target_tab {
+            ViewTab::Files if self.fs_tree.is_none() && !self.fs_scanning => {
+                self.fs_scanning = true;
+                TuiEffect::StartFsScan(self.scan_root.clone())
+            }
+            ViewTab::Apps if !self.apps_loaded && !self.apps_scanning => {
+                self.apps_scanning = true;
+                TuiEffect::StartAppsScan
+            }
+            _ => TuiEffect::None,
+        }
+    }
+
     fn toggle_tab(&mut self) -> TuiEffect {
         self.apps_return_root = None;
+        self.health_return_active = false;
         self.marked.clear();
         self.filter_query.clear();
         self.filter_active = false;
         self.cursor = 0;
-        match self.active_tab {
+        let next_tab = match self.active_tab {
+            ViewTab::Apps => ViewTab::Files,
+            ViewTab::Files => ViewTab::Apps,
+            ViewTab::Health => match self.health_prev_tab {
+                ViewTab::Apps => ViewTab::Files,
+                _ => ViewTab::Apps,
+            },
+        };
+        self.active_tab = next_tab;
+        match next_tab {
             ViewTab::Files => {
-                self.active_tab = ViewTab::Apps;
-                if !self.apps_loaded && !self.apps_scanning {
-                    self.apps_scanning = true;
-                    return TuiEffect::StartAppsScan;
-                }
-            }
-            ViewTab::Apps => {
-                self.active_tab = ViewTab::Files;
                 if self.fs_tree.is_none() && !self.fs_scanning {
                     self.fs_scanning = true;
                     return TuiEffect::StartFsScan(self.scan_root.clone());
                 }
             }
+            ViewTab::Apps => {
+                if !self.apps_loaded && !self.apps_scanning {
+                    self.apps_scanning = true;
+                    return TuiEffect::StartAppsScan;
+                }
+            }
+            ViewTab::Health => {}
         }
         TuiEffect::None
     }
@@ -1179,7 +1474,7 @@ impl TuiState {
         self.clamp_cursor();
     }
 
-    fn enter_selected(&mut self, rows: &[DisplayRow]) -> TuiEffect {
+    fn enter_selected(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
         let Some(row) = rows.get(self.cursor) else {
             return TuiEffect::None;
         };
@@ -1208,6 +1503,7 @@ impl TuiState {
                 if path.is_dir() {
                     self.apps_artifact_cursor_saved = self.cursor;
                     self.apps_return_root = Some(path.clone());
+                    self.health_return_active = false;
                     self.active_tab = ViewTab::Files;
                     self.fs_trail.clear();
                     self.fs_cursor_history.clear();
@@ -1220,6 +1516,26 @@ impl TuiState {
                     return TuiEffect::StartFsScan(path.clone());
                 }
                 TuiEffect::None
+            }
+            DisplayRow::Health { item, .. } => {
+                if let HealthTarget::Path(path) = &item.target
+                    && path.is_dir()
+                {
+                    self.apps_return_root = None;
+                    self.health_return_active = true;
+                    self.health_cursor_saved = self.cursor;
+                    self.active_tab = ViewTab::Files;
+                    self.fs_trail.clear();
+                    self.fs_cursor_history.clear();
+                    self.marked.clear();
+                    self.filter_query.clear();
+                    self.filter_active = false;
+                    self.cursor = 0;
+                    self.scan_root = path.clone();
+                    self.fs_scanning = true;
+                    return TuiEffect::StartFsScan(path.clone());
+                }
+                self.open_info(rows, guard)
             }
         }
     }
@@ -1242,6 +1558,12 @@ impl TuiState {
                     self.marked.clear();
                     self.cursor = self.apps_artifact_cursor_saved;
                     self.clamp_cursor();
+                } else if self.health_return_active {
+                    self.health_return_active = false;
+                    self.active_tab = ViewTab::Health;
+                    self.marked.clear();
+                    self.cursor = self.health_cursor_saved;
+                    self.clamp_cursor();
                 } else if let Some(parent) = self.scan_root.parent().map(|p| p.to_path_buf())
                     && parent != self.scan_root
                 {
@@ -1261,6 +1583,7 @@ impl TuiState {
                     self.clamp_cursor();
                 }
             }
+            ViewTab::Health => return self.close_health(),
         }
         TuiEffect::None
     }
@@ -1274,6 +1597,12 @@ impl TuiState {
             ViewTab::Apps => {
                 self.apps_scanning = true;
                 TuiEffect::StartAppsScan
+            }
+            ViewTab::Health => {
+                self.marked_health.clear();
+                self.health_scanning = true;
+                self.health_progress = None;
+                TuiEffect::StartHealthScan
             }
         }
     }
@@ -1381,12 +1710,105 @@ impl TuiState {
                 };
                 return self.open_path_info(info, &target_path, guard);
             }
+            DisplayRow::Health { item, .. } => match &item.target {
+                HealthTarget::Path(path) => {
+                    let info = ItemInfo {
+                        title: item.display_name.clone(),
+                        path: String::new(),
+                        apparent_size: item.size_bytes,
+                        disk_usage: item.size_bytes,
+                        item_count: 1,
+                        mtime_secs: 0,
+                        kind: format!("{} — {}", item.kind.label(), item.reason),
+                        safelist_status: String::new(),
+                        relations: None,
+                    };
+                    return self.open_path_info(info, path, guard);
+                }
+                HealthTarget::Package { manager, name } => {
+                    self.popup = Popup::Info(ItemInfo {
+                        title: name.clone(),
+                        path: format!("Package manager: {manager}"),
+                        apparent_size: item.size_bytes,
+                        disk_usage: item.size_bytes,
+                        item_count: 1,
+                        mtime_secs: 0,
+                        kind: format!("{} — {}", item.kind.label(), item.reason),
+                        safelist_status: "Uninstall via native package manager when swept".into(),
+                        relations: None,
+                    });
+                }
+            },
             DisplayRow::Parent => {}
         }
         TuiEffect::None
     }
 
+    fn open_health_sweep_confirm(
+        &mut self,
+        items: Vec<HealthItem>,
+        guard: &SafetyGuard,
+    ) -> TuiEffect {
+        let mut fs_total_bytes = 0u64;
+        let mut pkg_count = 0usize;
+        for item in &items {
+            match &item.target {
+                HealthTarget::Path(path) => {
+                    if let Err(err) = guard.check_deletable(path) {
+                        self.popup = Popup::Notice {
+                            title: "Safety Guardrail Blocked".into(),
+                            message: err.to_string(),
+                            is_error: true,
+                        };
+                        return TuiEffect::None;
+                    }
+                    fs_total_bytes = fs_total_bytes.saturating_add(item.size_bytes);
+                }
+                HealthTarget::Package { .. } => {
+                    pkg_count += 1;
+                }
+            }
+        }
+        self.popup = Popup::ConfirmHealthSweep {
+            items,
+            fs_total_bytes,
+            pkg_count,
+            confirm_yes: false,
+        };
+        TuiEffect::None
+    }
+
     fn prepare_delete(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
+        if self.active_tab == ViewTab::Health {
+            let items: Vec<HealthItem> = if !self.marked_health.is_empty() {
+                rows.iter()
+                    .filter_map(|r| match r {
+                        DisplayRow::Health { item, marked: true } => Some(item.clone()),
+                        _ => None,
+                    })
+                    .chain(
+                        self.health_items
+                            .iter()
+                            .filter(|i| {
+                                self.marked_health.contains(&i.id)
+                                    && !rows.iter().any(|r| {
+                                        matches!(r, DisplayRow::Health { item, .. } if item.id == i.id)
+                                    })
+                            })
+                            .cloned(),
+                    )
+                    .collect()
+            } else if let Some(DisplayRow::Health { item, .. }) = rows.get(self.cursor) {
+                vec![item.clone()]
+            } else {
+                Vec::new()
+            };
+            if items.is_empty() {
+                return TuiEffect::None;
+            }
+            return self.open_health_sweep_confirm(items, guard);
+        }
+
         if !self.marked.is_empty() {
             let mut targets = Vec::new();
             let mut total_bytes = 0u64;
@@ -1457,11 +1879,40 @@ impl TuiState {
                 TuiEffect::None
             }
             DisplayRow::App { .. } => self.prepare_purge_app(rows),
+            DisplayRow::Health { item, .. } => {
+                self.open_health_sweep_confirm(vec![item.clone()], guard)
+            }
             DisplayRow::Parent => TuiEffect::None,
         }
     }
 
     fn prepare_trim_cache(&mut self, guard: &SafetyGuard) {
+        if self.active_tab == ViewTab::Health {
+            let filter_lower = self.filter_query.trim().to_ascii_lowercase();
+            let caches: Vec<HealthItem> = self
+                .filtered_health(&filter_lower)
+                .filter(|item| match &item.target {
+                    HealthTarget::Path(p) => {
+                        guard.check_deletable(p).is_ok()
+                            && (item.kind == HealthKind::JunkCache
+                                || (item.kind == HealthKind::OrphanResidual
+                                    && p.starts_with(&self.paths.cache_dir)))
+                    }
+                    HealthTarget::Package { .. } => false,
+                })
+                .cloned()
+                .collect();
+            if caches.is_empty() {
+                self.popup = Popup::Notice {
+                    title: "Trim Cache".into(),
+                    message: "No safe cache directories found in Health scan.".into(),
+                    is_error: false,
+                };
+            } else {
+                self.open_health_sweep_confirm(caches, guard);
+            }
+            return;
+        }
         let mut caches = Vec::new();
         let mut total = 0u64;
 
@@ -1486,6 +1937,7 @@ impl TuiState {
                     }
                 }
             }
+            ViewTab::Health => {}
         }
 
         if caches.is_empty() {
@@ -1747,7 +2199,7 @@ mod tests {
         assert!(matches!(sub_rows[0], DisplayRow::Parent));
         assert!(matches!(&sub_rows[1], DisplayRow::FsChild { name, .. } if name == "inner.bin"));
 
-        st.handle_key(key(KeyCode::Char('h')), &guard);
+        st.handle_key(key(KeyCode::Left), &guard);
         assert!(st.fs_trail.is_empty());
 
         st.handle_key(key(KeyCode::Char('n')), &guard);
@@ -1876,6 +2328,17 @@ mod tests {
         let eff = st.handle_key(key(KeyCode::Tab), &guard);
         assert_eq!(st.active_tab, ViewTab::Apps);
         assert!(matches!(eff, TuiEffect::StartAppsScan));
+
+        st.apps_scanning = false;
+        st.apps_loaded = true;
+        let health_eff = st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert_eq!(st.active_tab, ViewTab::Health);
+        assert!(matches!(health_eff, TuiEffect::StartHealthScan));
+
+        st.health_scanning = false;
+        let back_eff = st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert_eq!(st.active_tab, ViewTab::Apps);
+        assert!(matches!(back_eff, TuiEffect::None));
     }
 
     #[test]
@@ -2194,8 +2657,8 @@ mod tests {
         assert_eq!(st.active_tab, ViewTab::Apps);
         assert_eq!(st.selected_app_name.as_deref(), Some("discord"));
 
-        // Press 'h' at Apps / discord -> returns to Apps list
-        st.handle_key(key(KeyCode::Char('h')), &guard);
+        // Press Left at Apps / discord -> returns to Apps list
+        st.handle_key(key(KeyCode::Left), &guard);
         assert_eq!(st.active_tab, ViewTab::Apps);
         assert!(st.selected_app_name.is_none());
 
@@ -2239,8 +2702,8 @@ mod tests {
         st.handle_key(key(KeyCode::Enter), &guard);
         assert_eq!(st.fs_trail, vec![sub_cache]);
 
-        // Press 'h' inside Cache subdir -> returns to art_dir inside Files
-        st.handle_key(key(KeyCode::Char('h')), &guard);
+        // Press Backspace inside Cache subdir -> returns to art_dir inside Files
+        st.handle_key(key(KeyCode::Backspace), &guard);
         assert_eq!(st.active_tab, ViewTab::Files);
         assert!(st.fs_trail.is_empty());
 
@@ -2419,5 +2882,235 @@ mod tests {
             .unwrap();
         let link_eff = st.handle_key(key(KeyCode::Char('i')), &guard);
         assert!(matches!(link_eff, TuiEffect::InspectPathOwner(p) if p == link_bin));
+    }
+
+    #[test]
+    fn health_tab_supports_checkboxes_safe_toggle_all_toggle_and_sweep_confirmation() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let cache_dir = paths.cache_dir.join("stale-cache");
+        let desktop_file = paths.data_dir.join("applications/broken.desktop");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(desktop_file.parent().unwrap()).unwrap();
+        std::fs::write(&desktop_file, "[Desktop Entry]\nExec=/missing\n").unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Health, true, paths.clone());
+        st.apply_health_scan(vec![
+            HealthItem {
+                id: "cache:stale-cache".into(),
+                kind: HealthKind::JunkCache,
+                target: HealthTarget::Path(cache_dir.clone()),
+                display_name: "stale-cache".into(),
+                reason: "Cleanable user cache".into(),
+                size_bytes: 4096,
+            },
+            HealthItem {
+                id: format!("desktop:{}", desktop_file.display()),
+                kind: HealthKind::BrokenDesktop,
+                target: HealthTarget::Path(desktop_file.clone()),
+                display_name: "broken.desktop".into(),
+                reason: "Exec target '/missing' not found".into(),
+                size_bytes: 64,
+            },
+            HealthItem {
+                id: "pkg:pacman:unused-lib".into(),
+                kind: HealthKind::PackageOrphan,
+                target: HealthTarget::Package {
+                    manager: "pacman".into(),
+                    name: "unused-lib".into(),
+                },
+                display_name: "unused-lib".into(),
+                reason: "Orphaned dependency package (pacman)".into(),
+                size_bytes: 0,
+            },
+        ]);
+        assert!(!st.health_scanning);
+        assert_eq!(st.visible_row_count(), 3);
+
+        // Space toggles single item and moves cursor down
+        st.handle_key(key(KeyCode::Char(' ')), &guard);
+        assert_eq!(st.marked_health.len(), 1);
+        assert_eq!(st.cursor, 1);
+
+        // 'S' marks safe junk defaults (JunkCache + BrokenDesktop) and excludes PackageOrphan
+        st.handle_key(key(KeyCode::Char('S')), &guard);
+        assert_eq!(st.marked_health.len(), 2);
+        assert!(!st.marked_health.contains("pkg:pacman:unused-lib"));
+
+        // Pressing 'S' again unmarks all safe junk defaults
+        st.handle_key(key(KeyCode::Char('S')), &guard);
+        assert!(st.marked_health.is_empty());
+
+        // 'A' toggles all 3 items (including PackageOrphan)
+        st.handle_key(key(KeyCode::Char('A')), &guard);
+        assert_eq!(st.marked_health.len(), 3);
+
+        // 'd' opens ConfirmHealthSweep and 'b'/'y' confirms ExecuteHealthSweep
+        st.handle_key(key(KeyCode::Char('d')), &guard);
+        assert!(matches!(
+            st.popup,
+            Popup::ConfirmHealthSweep {
+                fs_total_bytes: 4160,
+                pkg_count: 1,
+                ..
+            }
+        ));
+        st.handle_key(key(KeyCode::Char('b')), &guard);
+        assert!(!st.auto_backup);
+        let eff = st.handle_key(key(KeyCode::Char('y')), &guard);
+        match eff {
+            TuiEffect::ExecuteHealthSweep { items, backup } => {
+                assert_eq!(items.len(), 3);
+                assert!(!backup);
+                st.remove_swept_health_items(&items);
+            }
+            other => panic!("expected ExecuteHealthSweep, got {other:?}"),
+        }
+        assert!(st.health_items.is_empty());
+        assert!(st.marked_health.is_empty());
+    }
+
+    #[test]
+    fn health_tab_enter_opens_dir_in_files_and_esc_returns_to_health() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let first_dir = paths.cache_dir.join("aaa-cache");
+        let orphan_dir = paths.data_dir.join("orphan-app");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Health, true, paths.clone());
+        st.apply_health_scan(vec![
+            HealthItem {
+                id: format!("cache:{}", first_dir.display()),
+                kind: HealthKind::JunkCache,
+                target: HealthTarget::Path(first_dir),
+                display_name: "aaa-cache".into(),
+                reason: "Cleanable user cache".into(),
+                size_bytes: 512,
+            },
+            HealthItem {
+                id: format!("orphan:{}", orphan_dir.display()),
+                kind: HealthKind::OrphanResidual,
+                target: HealthTarget::Path(orphan_dir.clone()),
+                display_name: "orphan-app".into(),
+                reason: "No matching installed package".into(),
+                size_bytes: 128,
+            },
+        ]);
+        st.cursor = 1;
+
+        let eff = st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.active_tab, ViewTab::Files);
+        assert_eq!(st.cursor, 0);
+        assert!(matches!(eff, TuiEffect::StartFsScan(p) if p == orphan_dir));
+
+        st.fs_scanning = false;
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert_eq!(st.active_tab, ViewTab::Health);
+        assert_eq!(st.cursor, 1);
+
+        // Esc in Health returns to prior tab and cursor; 'h' in Files restores Files + cursor
+        st.health_prev_tab = ViewTab::Files;
+        st.health_prev_cursor = 2;
+        st.fs_tree = Some(sample_tree(&paths.home));
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert_eq!(st.active_tab, ViewTab::Files);
+        assert_eq!(st.cursor, 2); // sample_tree has 3 children including .cache
+
+        st.cursor = 1;
+        st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert_eq!(st.active_tab, ViewTab::Health);
+        st.handle_key(key(KeyCode::Char('h')), &guard);
+        assert_eq!(st.active_tab, ViewTab::Files);
+        assert_eq!(st.cursor, 1);
+    }
+
+    #[test]
+    fn remove_swept_health_items_updates_apps_and_trim_cache_includes_orphan_cache_with_filter() {
+        use crate::pkgmanager::InstalledPackage;
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let keep_data = paths.data_dir.join("unused-dep");
+        let orphan_cache = paths.cache_dir.join("ghost-cache");
+        let other_cache = paths.cache_dir.join("other-cache");
+        std::fs::create_dir_all(&keep_data).unwrap();
+        std::fs::create_dir_all(&orphan_cache).unwrap();
+        std::fs::create_dir_all(&other_cache).unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Health, true, paths);
+        st.apps = vec![AppFootprint {
+            name: "unused-dep".into(),
+            manager: "pacman".into(),
+            is_orphan: false,
+            packages: vec![InstalledPackage {
+                manager: "pacman",
+                canonical_id: "unused-dep".into(),
+                display_name: "unused-dep".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec![],
+                standalone_paths: vec![],
+            }],
+            artifacts: vec![Artifact {
+                path: keep_data,
+                category: ArtifactCategory::Data,
+                size_bytes: 256,
+                reason: "leftover".into(),
+            }],
+            total_bytes: 256,
+        }];
+        let pkg_item = HealthItem {
+            id: "pkg:pacman:unused-dep".into(),
+            kind: HealthKind::PackageOrphan,
+            target: HealthTarget::Package {
+                manager: "pacman".into(),
+                name: "unused-dep".into(),
+            },
+            display_name: "unused-dep".into(),
+            reason: "orphan".into(),
+            size_bytes: 0,
+        };
+        st.apply_health_scan(vec![
+            pkg_item.clone(),
+            HealthItem {
+                id: format!("orphan:{}", orphan_cache.display()),
+                kind: HealthKind::OrphanResidual,
+                target: HealthTarget::Path(orphan_cache.clone()),
+                display_name: "ghost-cache".into(),
+                reason: "orphan cache".into(),
+                size_bytes: 128,
+            },
+            HealthItem {
+                id: format!("cache:{}", other_cache.display()),
+                kind: HealthKind::JunkCache,
+                target: HealthTarget::Path(other_cache),
+                display_name: "other-cache".into(),
+                reason: "cache".into(),
+                size_bytes: 64,
+            },
+        ]);
+
+        // Uninstalling PackageOrphan must mark existing AppFootprint as orphan when artifacts remain
+        st.remove_swept_health_items(std::slice::from_ref(&pkg_item));
+        assert_eq!(st.apps.len(), 1);
+        assert!(st.apps[0].packages.is_empty());
+        assert!(st.apps[0].is_orphan);
+
+        // Trim Cache in Health respects filter and includes OrphanResidual inside cache_dir
+        st.filter_query = "ghost".into();
+        st.handle_key(key(KeyCode::Char('T')), &guard);
+        match &st.popup {
+            Popup::ConfirmHealthSweep { items, .. } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].target, HealthTarget::Path(orphan_cache));
+            }
+            other => panic!("expected ConfirmHealthSweep, got {other:?}"),
+        }
     }
 }

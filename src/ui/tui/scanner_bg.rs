@@ -635,6 +635,73 @@ pub fn spawn_apps_scan(
     rx
 }
 
+#[derive(Debug, Clone)]
+pub struct HealthScanProgress {
+    pub stage_label: String,
+    pub step: usize,
+    pub total: usize,
+}
+
+pub enum HealthScanMessage {
+    Progress(HealthScanProgress),
+    Finished(Vec<crate::scanner::health::HealthItem>),
+    Failed(String),
+    Cancelled,
+}
+
+pub fn scan_health_sync(
+    paths: &SystemPaths,
+    config: &Config,
+    guard: &SafetyGuard,
+    runner: &dyn CommandRunner,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(HealthScanProgress),
+) -> std::result::Result<Option<Vec<crate::scanner::health::HealthItem>>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    on_progress(HealthScanProgress {
+        stage_label: "Scanning orphans, broken launchers & caches...".into(),
+        step: 1,
+        total: 1,
+    });
+    let items = crate::scanner::health::collect_health_items_with_cancel(
+        paths, config, guard, runner, true, false, cancel,
+    )
+    .map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(items))
+}
+
+pub fn spawn_health_scan(
+    paths: SystemPaths,
+    config: Config,
+    guard: SafetyGuard,
+    cancel: Arc<AtomicBool>,
+) -> Receiver<HealthScanMessage> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runner = RealCommandRunner::from_paths(&paths);
+        let mut emit = |progress| {
+            let _ = tx.send(HealthScanMessage::Progress(progress));
+        };
+        match scan_health_sync(&paths, &config, &guard, &runner, &cancel, &mut emit) {
+            Ok(Some(items)) => {
+                let _ = tx.send(HealthScanMessage::Finished(items));
+            }
+            Ok(None) => {
+                let _ = tx.send(HealthScanMessage::Cancelled);
+            }
+            Err(err) => {
+                let _ = tx.send(HealthScanMessage::Failed(err));
+            }
+        }
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +854,48 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].total_bytes, 4096);
         assert!(!apps[0].artifacts.is_empty());
+    }
+
+    #[test]
+    fn scan_health_sync_collects_health_items_and_respects_cancel() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/broken.desktop"),
+            "[Desktop Entry]\nName=Broken\nExec=/missing/bin/foo\n",
+        )
+        .unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            scan_health_sync(
+                &paths,
+                &cfg,
+                &guard,
+                &FakeAppsRunner,
+                &cancelled,
+                &mut |_| {}
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let active = AtomicBool::new(false);
+        let mut updates = 0usize;
+        let items = scan_health_sync(&paths, &cfg, &guard, &FakeAppsRunner, &active, &mut |_| {
+            updates += 1
+        })
+        .unwrap()
+        .expect("health items");
+        assert_eq!(updates, 1);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.display_name.ends_with("broken.desktop"))
+        );
     }
 }

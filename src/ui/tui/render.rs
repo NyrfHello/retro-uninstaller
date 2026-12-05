@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use crate::config::ThemeName;
 use crate::disktree::size::format_bytes;
+use crate::scanner::health::HealthTarget;
 use crate::scanner::reverse::format_owners_summary;
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{
@@ -88,7 +89,7 @@ pub fn draw(
 
     let footer_height = if area.width < 58 {
         4
-    } else if area.width < 106 {
+    } else if area.width < 116 {
         3
     } else {
         2
@@ -117,6 +118,14 @@ pub fn draw(
             &theme,
         );
         draw_apps_scanning_modal(frame, area, state, &theme);
+    } else if state.health_scanning && state.active_tab == ViewTab::Health {
+        draw_main_placeholder(
+            frame,
+            chunks[2],
+            "Scanning system health, launchers & caches...",
+            &theme,
+        );
+        draw_health_scanning_modal(frame, area, state, &theme);
     } else {
         draw_rows_list(frame, chunks[2], state, list_state, &theme, is_plain);
     }
@@ -181,6 +190,19 @@ fn draw_breadcrumb(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &
             Some(name) => format!("Apps / {name}"),
             None => "Installed Apps".to_string(),
         },
+        ViewTab::Health => {
+            let pkg_count = state
+                .health_items
+                .iter()
+                .filter(|i| matches!(i.target, HealthTarget::Package { .. }))
+                .count();
+            format!(
+                "System Health & Junk ({} findings, {} pkg orphans, {} checked)",
+                state.health_items.len(),
+                pkg_count,
+                state.marked_health.len()
+            )
+        }
     };
     let mut spans = vec![Span::styled(
         format!(" --- {loc} "),
@@ -230,6 +252,7 @@ fn draw_rows_list(
                 ..
             }
             | DisplayRow::AppArtifact { size_bytes, .. } => *size_bytes,
+            DisplayRow::Health { item, .. } => item.size_bytes,
         })
         .max()
         .unwrap_or(0);
@@ -240,6 +263,7 @@ fn draw_rows_list(
             DisplayRow::App {
                 manager, is_orphan, ..
             } => Some(app_manager_tag(manager, *is_orphan).len()),
+            DisplayRow::Health { item, .. } => Some(item.kind.label().len() + 2),
             _ => None,
         })
         .max()
@@ -247,8 +271,16 @@ fn draw_rows_list(
         .clamp(14, 28);
 
     let items: Vec<ListItem<'_>> = if rows.is_empty() {
+        let empty_msg = if state.active_tab == ViewTab::Health
+            && state.health_loaded
+            && state.filter_query.trim().is_empty()
+        {
+            "  System is clean! No junk caches, broken launchers, or orphans found."
+        } else {
+            "  (empty)"
+        };
         vec![ListItem::new(Line::styled(
-            "  (empty)",
+            empty_msg,
             Style::default().fg(theme.dim),
         ))]
     } else {
@@ -450,45 +482,118 @@ fn format_row<'a>(
                 ),
             ]))
         }
+        DisplayRow::Health { item, marked } => {
+            let checkbox = if *marked { "[x]" } else { "[ ]" };
+            let checkbox_style = if *marked {
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.dim)
+            };
+            let size_col = match &item.target {
+                HealthTarget::Package { .. } if item.size_bytes == 0 => format!("{:>9}", "-"),
+                _ => format!("{:>9}", format_bytes(item.size_bytes)),
+            };
+            let tag = format!("[{}]", item.kind.label());
+            let tag_color = if item.kind.is_safe_default() {
+                theme.accent
+            } else {
+                theme.warn
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {checkbox} "), checkbox_style),
+                Span::styled(format!("{size_col} "), Style::default().fg(theme.fg)),
+                Span::styled(
+                    format!("{tag:<app_tag_width$}  "),
+                    Style::default().fg(tag_color),
+                ),
+                Span::styled(
+                    item.display_name.clone(),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" — {}", item.reason),
+                    Style::default().fg(theme.dim),
+                ),
+            ]))
+        }
     }
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
-    let total_label = match state.size_mode {
-        SizeMode::DiskUsage => "Disk usage",
-        SizeMode::Apparent => "Apparent",
-    };
-    let line1 = Line::from(vec![Span::styled(
-        format!(
-            " {total_label}: {}  Apparent: {}  Items: {}  Marked: {}",
-            format_bytes(state.current_total_bytes()),
-            format_bytes(state.current_apparent_bytes()),
-            state.current_item_count(),
-            state.marked.len()
-        ),
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    )]);
-    let tab_hint = if state.active_tab == ViewTab::Apps {
-        "[Tab] Files"
+    let line1 = if state.active_tab == ViewTab::Health {
+        let checked_bytes: u64 = state
+            .health_items
+            .iter()
+            .filter(|i| state.marked_health.contains(&i.id))
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+        Line::from(vec![Span::styled(
+            format!(
+                " Reclaimable: {}  Findings: {}  Checked: {} ({})",
+                format_bytes(state.current_total_bytes()),
+                state.health_items.len(),
+                state.marked_health.len(),
+                format_bytes(checked_bytes)
+            ),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )])
     } else {
-        "[Tab] Apps"
+        let total_label = match state.size_mode {
+            SizeMode::DiskUsage => "Disk usage",
+            SizeMode::Apparent => "Apparent",
+        };
+        Line::from(vec![Span::styled(
+            format!(
+                " {total_label}: {}  Apparent: {}  Items: {}  Marked: {}",
+                format_bytes(state.current_total_bytes()),
+                format_bytes(state.current_apparent_bytes()),
+                state.current_item_count(),
+                state.marked.len()
+            ),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )])
+    };
+    let tab_hint = match state.active_tab {
+        ViewTab::Apps => "[Tab] Files",
+        ViewTab::Files => "[Tab] Apps",
+        ViewTab::Health => match state.health_prev_tab {
+            ViewTab::Apps => "[Tab] Files",
+            _ => "[Tab] Apps",
+        },
     };
     let mut lines = vec![line1];
-    if area.width < 106 {
+    if state.active_tab == ViewTab::Health {
+        if area.width < 116 {
+            lines.push(Line::styled(
+                " [↑↓] Move [Space] Check [S] Safe [A] All [i] Info [d] Clean",
+                Style::default().fg(theme.dim),
+            ));
+            lines.push(Line::styled(
+                format!(" [Enter] Open [h/Esc] Back {tab_hint} [z] Settings [?] Help [q] Quit"),
+                Style::default().fg(theme.dim),
+            ));
+        } else {
+            lines.push(Line::styled(
+                " [↑↓] Move [Space] Check [S] Safe [A] All [Enter] Open [i] Info [d] Clean [h/Esc] Back [?] Help [q] Quit",
+                Style::default().fg(theme.dim),
+            ));
+        }
+    } else if area.width < 116 {
         lines.push(Line::styled(
             " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge",
             Style::default().fg(theme.dim),
         ));
         lines.push(Line::styled(
-            format!(" {tab_hint} [z] Settings [?] Help [q] Quit"),
+            format!(" [h] Health {tab_hint} [z] Settings [?] Help [q] Quit"),
             Style::default().fg(theme.dim),
         ));
     } else {
         lines.push(Line::styled(
             format!(
-                " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge {tab_hint} [z] Settings [?] Help [q] Quit"
+                " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge [h] Health {tab_hint} [z] Settings [?] Help [q] Quit"
             ),
             Style::default().fg(theme.dim),
         ));
@@ -552,6 +657,36 @@ fn draw_apps_scanning_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState,
     frame.render_widget(para, rect);
 }
 
+fn draw_health_scanning_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    theme: &TuiTheme,
+) {
+    let spinner = ["|", "/", "-", "\\"][state.spinner_tick % 4];
+    let rect = centered_rect(68, 7, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(format!(" Scanning System Health & Junk [{spinner}] "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent));
+    let stage = state
+        .health_progress
+        .as_ref()
+        .map(|p| p.stage_label.as_str())
+        .unwrap_or("Scanning orphans, broken launchers, dead links & caches...");
+    let text = vec![
+        Line::from(stage),
+        Line::from(""),
+        Line::styled("Esc: abort scan   q: quit", Style::default().fg(theme.dim)),
+    ];
+    let para = Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .block(block)
+        .style(Style::default().fg(theme.fg));
+    frame.render_widget(para, rect);
+}
+
 fn draw_popup(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -562,7 +697,7 @@ fn draw_popup(
     match &state.popup {
         Popup::None => {}
         Popup::Help => {
-            let rect = centered_rect(78, 22, area);
+            let rect = centered_rect(78, 23, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
                 .title(" retro-uninstaller keybinds ")
@@ -584,7 +719,7 @@ fn draw_popup(
                 help_pair(
                     "Enter, →, l",
                     "Open app or dir",
-                    "Esc, ←, h, Bksp",
+                    "Esc, ←, Bksp",
                     "Back / parent dir",
                     theme,
                 ),
@@ -614,16 +749,28 @@ fn draw_popup(
                 ),
                 Line::from(""),
                 help_section("Actions & Safety", theme),
-                help_pair("p", "Purge selected app", "Space", "Mark for delete", theme),
-                help_pair("d", "Delete selected", "T", "Trim cache dirs", theme),
                 help_pair(
+                    "p / h",
+                    "Purge app / Health",
+                    "Space",
+                    "Mark / check item",
+                    theme,
+                ),
+                help_pair("d", "Delete / clean marked", "T", "Trim cache dirs", theme),
+                help_pair(
+                    "S / A",
+                    "Safe / all (Health)",
                     "i",
                     "Info / owner & refs",
+                    theme,
+                ),
+                help_pair(
+                    "B / b",
+                    "Auto-backup / Shell",
                     "z / ?",
                     "Settings / Help",
                     theme,
                 ),
-                help_pair("B", "Toggle auto-backup", "b", "Open shell here", theme),
                 help_pair("r", "Rescan current view", "q", "Quit", theme),
                 Line::from(""),
                 Line::from(vec![
@@ -944,6 +1091,82 @@ fn draw_popup(
                 rect,
             );
         }
+        Popup::ConfirmHealthSweep {
+            items,
+            fs_total_bytes,
+            pkg_count,
+            confirm_yes,
+        } => {
+            let fs_count = items.len().saturating_sub(*pkg_count);
+            let shown = items.len().min(4);
+            let has_more = usize::from(items.len() > 4);
+            let pkg_note_rows = usize::from(*pkg_count > 0);
+            let rect_h = (9 + shown + has_more + pkg_note_rows).clamp(11, 20) as u16;
+            let rect = centered_rect(80, rect_h, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(" Confirm System Health & Junk Sweep ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.warn));
+            let backup_str = if state.auto_backup { "ON" } else { "OFF" };
+            let no_style = if !*confirm_yes {
+                theme.selected_style(is_plain)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let yes_style = if *confirm_yes {
+                theme.selected_style(is_plain)
+            } else {
+                Style::default().fg(theme.danger)
+            };
+
+            let mut lines = vec![Line::from(format!(
+                "Sweep {} selected item(s): {fs_count} disk path(s) ({}) + {pkg_count} orphan pkg(s)",
+                items.len(),
+                format_bytes(*fs_total_bytes),
+            ))];
+            for item in items.iter().take(4) {
+                lines.push(Line::styled(
+                    format!(
+                        "  [{}] {} — {}",
+                        item.kind.label(),
+                        item.display_name,
+                        item.reason
+                    ),
+                    Style::default().fg(theme.dim),
+                ));
+            }
+            if items.len() > 4 {
+                lines.push(Line::styled(
+                    format!("  ... (+{} more item(s))", items.len() - 4),
+                    Style::default().fg(theme.dim),
+                ));
+            }
+            lines.push(Line::from(format!(
+                "Rollback .tar.gz backup (disk paths): {backup_str} (press 'b' to toggle)"
+            )));
+            if *pkg_count > 0 {
+                lines.push(Line::styled(
+                    "Orphan packages will uninstall via their native package manager.",
+                    Style::default().fg(theme.warn),
+                ));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(" [ No (cancel) ] ", no_style),
+                Span::raw("   "),
+                Span::styled(" [ Yes (clean) ] ", yes_style),
+            ]));
+
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: true })
+                    .block(block)
+                    .style(Style::default().fg(theme.fg)),
+                rect,
+            );
+        }
         Popup::Settings { cursor } => {
             let rect = centered_rect(76, 17, area);
             frame.render_widget(Clear, rect);
@@ -1205,8 +1428,12 @@ mod tests {
             .expect(": [Tab] in header row") as u16;
         assert!(!buf[(tab_x, 0)].modifier.contains(Modifier::REVERSED));
 
+        let footer_top: String = (0..110).map(|x| buf[(x, 28)].symbol()).collect();
         let footer_row: String = (0..110).map(|x| buf[(x, 29)].symbol()).collect();
-        let info_x = footer_row.find("[i] Info").expect("[i] Info in footer") as u16;
+        assert!(footer_top.contains("[i] Info"));
+        let health_x = footer_row
+            .find("[h] Health")
+            .expect("[h] Health in footer") as u16;
         let footer_tab_x = footer_row
             .find("[Tab] Files")
             .expect("[Tab] Files in footer") as u16;
@@ -1215,7 +1442,8 @@ mod tests {
             .expect("[z] Settings in footer") as u16;
         let help_x = footer_row.find("[?] Help").expect("[?] Help in footer") as u16;
         let quit_x = footer_row.find("[q] Quit").expect("[q] Quit in footer") as u16;
-        assert!(info_x < footer_tab_x);
+        assert!(health_x < footer_tab_x);
+        assert!(footer_tab_x < settings_x);
         assert!(settings_x < help_x);
         assert!(help_x < quit_x);
 
@@ -1410,5 +1638,101 @@ mod tests {
         let tiny_backend = TestBackend::new(40, 12);
         let mut tiny_term = Terminal::new(tiny_backend).unwrap();
         tiny_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    }
+
+    #[test]
+    fn renders_health_tab_checkboxes_reasons_and_confirm_modal() {
+        use crate::scanner::health::{HealthItem, HealthKind, HealthTarget};
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Health, true, paths.clone());
+        let cache_dir = paths.cache_dir.join("stale-cache");
+        let desktop = paths.data_dir.join("applications/ghost.desktop");
+        let symlink_path = paths.home.join(".local/bin/dead-tool");
+
+        st.apply_health_scan(vec![
+            HealthItem {
+                id: "cache:stale-cache".into(),
+                kind: HealthKind::JunkCache,
+                target: HealthTarget::Path(cache_dir),
+                display_name: "stale-cache".into(),
+                reason: "Cleanable user cache".into(),
+                size_bytes: 8192,
+            },
+            HealthItem {
+                id: format!("desktop:{}", desktop.display()),
+                kind: HealthKind::BrokenDesktop,
+                target: HealthTarget::Path(desktop),
+                display_name: "ghost.desktop".into(),
+                reason: "Exec target 'ghost-bin' not found".into(),
+                size_bytes: 120,
+            },
+            HealthItem {
+                id: format!("link:{}", symlink_path.display()),
+                kind: HealthKind::DeadSymlink,
+                target: HealthTarget::Path(symlink_path),
+                display_name: "dead-tool".into(),
+                reason: "Dead symlink -> /opt/missing/tool".into(),
+                size_bytes: 0,
+            },
+            HealthItem {
+                id: "pkg:pacman:unused-dep".into(),
+                kind: HealthKind::PackageOrphan,
+                target: HealthTarget::Package {
+                    manager: "pacman".into(),
+                    name: "unused-dep".into(),
+                },
+                display_name: "unused-dep".into(),
+                reason: "Orphaned dependency package (pacman)".into(),
+                size_bytes: 0,
+            },
+        ]);
+        st.marked_health.insert("cache:stale-cache".into());
+
+        let backend = TestBackend::new(112, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let pal = Palette::new(ThemeName::RetroGreen);
+        let mut ls = ListState::default();
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let header_line: String = (0..112)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(!header_line.contains("Health"));
+        let out = format!("{:?}", term.backend().buffer());
+
+        assert!(out.contains("[x]"));
+        assert!(out.contains("[ ]"));
+        assert!(out.contains("[BROKEN .desktop]"));
+        assert!(out.contains("Exec target 'ghost-bin' not found"));
+        assert!(out.contains("Dead symlink -> /opt/missing/tool"));
+        assert!(out.contains("[PKG ORPHAN]"));
+        assert!(out.contains("[Space] Check"));
+        assert!(out.contains("[S] Safe"));
+        assert!(out.contains("[A] All"));
+        assert!(out.contains("[d] Clean"));
+        assert!(out.contains("[h/Esc] Back"));
+
+        // Switching back to Files shows '[h] Health' in the footer and no Health tab in the header
+        st.active_tab = ViewTab::Files;
+        st.fs_scanning = false;
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let files_out = format!("{:?}", term.backend().buffer());
+        assert!(files_out.contains("[h] Health"));
+        assert!(files_out.contains("[Tab] Apps"));
+        st.active_tab = ViewTab::Health;
+
+        st.popup = Popup::ConfirmHealthSweep {
+            items: st.health_items.clone(),
+            fs_total_bytes: 8312,
+            pkg_count: 1,
+            confirm_yes: true,
+        };
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let modal_out = format!("{:?}", term.backend().buffer());
+        assert!(modal_out.contains("Confirm System Health & Junk Sweep"));
+        assert!(modal_out.contains("3 disk path(s)"));
+        assert!(modal_out.contains("1 orphan pkg(s)"));
+        assert!(modal_out.contains("[ Yes (clean) ]"));
     }
 }

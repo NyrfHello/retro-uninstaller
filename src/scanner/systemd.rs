@@ -96,10 +96,19 @@ pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollec
                 continue;
             }
             if entry.file_type().is_symlink() && !entry.path().exists() {
+                let reason = match std::fs::read_link(entry.path()) {
+                    Ok(target) => format!(
+                        "Dead symlink -> {}",
+                        crate::scanner::reverse::sanitize_terminal_text(
+                            &paths.display_path(&target)
+                        )
+                    ),
+                    Err(_) => "Dead symbolic link".into(),
+                };
                 collector.push(
                     ArtifactCategory::Symlink,
                     entry.path().to_path_buf(),
-                    "Dead symbolic link",
+                    reason,
                 );
             }
         }

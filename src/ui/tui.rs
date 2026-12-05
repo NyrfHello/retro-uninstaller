@@ -25,14 +25,22 @@ use crate::config::Config;
 use crate::disktree::size::format_bytes;
 use crate::error::Result;
 use crate::paths::SystemPaths;
-use crate::pkgmanager::{RealCommandRunner, find_path_owners, uninstall_via_manager};
+use crate::pkgmanager::{
+    RealCommandRunner, find_path_owners, uninstall_orphan_package, uninstall_via_manager,
+};
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
 use crate::scanner::ScanQuery;
+use crate::scanner::health::{
+    HealthItem, HealthTarget, sweep_filesystem_items, sweep_orphan_packages,
+};
 use crate::scanner::references::ConfigReference;
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{Popup, SizeMode, TuiEffect, TuiState, ViewTab};
-use crate::ui::tui::scanner_bg::{AppsScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan};
+use crate::ui::tui::scanner_bg::{
+    AppsScanMessage, HealthScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan,
+    spawn_health_scan,
+};
 
 static PANIC_HOOK_INIT: Once = Once::new();
 static RAW_PANIC_GUARD: AtomicBool = AtomicBool::new(false);
@@ -163,6 +171,19 @@ pub fn run_tui(
         None
     };
 
+    let mut health_cancel = Arc::new(AtomicBool::new(false));
+    let mut health_rx: Option<Receiver<HealthScanMessage>> = None;
+    if initial_tab == ViewTab::Health {
+        restart_health_scan(
+            &mut state,
+            &mut health_cancel,
+            &mut health_rx,
+            paths,
+            &active_config,
+            guard,
+        );
+    }
+
     let mut pending_app = initial_app_filter;
     let mut needs_redraw = true;
     let mut running = true;
@@ -236,7 +257,45 @@ pub fn run_tui(
             }
         }
 
-        if state.fs_scanning || state.apps_scanning {
+        if let Some(ref rx) = health_rx {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                needs_redraw = true;
+                match msg {
+                    HealthScanMessage::Progress(prog) => {
+                        state.health_progress = Some(prog);
+                    }
+                    HealthScanMessage::Finished(items) => {
+                        state.apply_health_scan(items);
+                        state.status_msg = format!(
+                            "Health scan ready ({} finding{})",
+                            state.health_items.len(),
+                            if state.health_items.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        );
+                        finished = true;
+                    }
+                    HealthScanMessage::Failed(err) => {
+                        state.apply_health_scan_error(err);
+                        finished = true;
+                    }
+                    HealthScanMessage::Cancelled => {
+                        state.health_scanning = false;
+                        state.health_progress = None;
+                        state.status_msg = "Health scan cancelled.".into();
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                health_rx = None;
+            }
+        }
+
+        if state.fs_scanning || state.apps_scanning || state.health_scanning {
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
             needs_redraw = true;
         }
@@ -247,7 +306,7 @@ pub fn run_tui(
             needs_redraw = false;
         }
 
-        let poll_wait = if state.fs_scanning || state.apps_scanning {
+        let poll_wait = if state.fs_scanning || state.apps_scanning || state.health_scanning {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(100)
@@ -269,16 +328,21 @@ pub fn run_tui(
                             TuiEffect::Quit => {
                                 fs_cancel.store(true, Ordering::Relaxed);
                                 apps_cancel.store(true, Ordering::Relaxed);
+                                health_cancel.store(true, Ordering::Relaxed);
                                 running = false;
                                 break;
                             }
                             TuiEffect::CancelScan => {
                                 fs_cancel.store(true, Ordering::Relaxed);
                                 apps_cancel.store(true, Ordering::Relaxed);
+                                health_cancel.store(true, Ordering::Relaxed);
                                 state.fs_scanning = false;
                                 state.apps_scanning = false;
+                                state.health_scanning = false;
+                                state.health_progress = None;
                                 fs_rx = None;
                                 apps_rx = None;
+                                health_rx = None;
                                 state.status_msg = "Scan aborted.".into();
                             }
                             TuiEffect::StartFsScan(new_root) => {
@@ -299,11 +363,21 @@ pub fn run_tui(
                                 state.apps_progress = Default::default();
                                 apps_rx = Some(spawn_apps_scan(
                                     paths.clone(),
-                                    config.clone(),
+                                    active_config.clone(),
                                     guard.clone(),
                                     deep,
                                     Arc::clone(&apps_cancel),
                                 ));
+                            }
+                            TuiEffect::StartHealthScan => {
+                                restart_health_scan(
+                                    &mut state,
+                                    &mut health_cancel,
+                                    &mut health_rx,
+                                    paths,
+                                    &active_config,
+                                    guard,
+                                );
                             }
                             TuiEffect::InspectPathOwner(target_path) => {
                                 let runner = RealCommandRunner::from_paths(paths);
@@ -333,6 +407,14 @@ pub fn run_tui(
                                 handle_delete_effect(
                                     &mut state, &targets, &label, do_backup, paths, guard,
                                 );
+                            }
+                            TuiEffect::ExecuteHealthSweep {
+                                items,
+                                backup: do_backup,
+                            } => {
+                                handle_health_sweep_effect(
+                                    &mut term, &mut state, &items, do_backup, paths, guard,
+                                )?;
                             }
                             TuiEffect::ExecutePurgeApp {
                                 app,
@@ -402,6 +484,15 @@ pub fn run_tui(
                                         paths.clone(),
                                         Arc::clone(&fs_cancel),
                                     ));
+                                } else if state.active_tab == ViewTab::Health {
+                                    restart_health_scan(
+                                        &mut state,
+                                        &mut health_cancel,
+                                        &mut health_rx,
+                                        paths,
+                                        &active_config,
+                                        guard,
+                                    );
                                 }
                             }
                         }
@@ -685,6 +776,126 @@ fn handle_purge_app_effect(
             title: "Purge Complete — Remaining Config Refs".into(),
             message: lines.join("\n"),
             is_error: false,
+        };
+    }
+    Ok(())
+}
+
+fn restart_health_scan(
+    state: &mut TuiState,
+    health_cancel: &mut Arc<AtomicBool>,
+    health_rx: &mut Option<Receiver<HealthScanMessage>>,
+    paths: &SystemPaths,
+    config: &Config,
+    guard: &SafetyGuard,
+) {
+    health_cancel.store(true, Ordering::Relaxed);
+    *health_cancel = Arc::new(AtomicBool::new(false));
+    state.health_scanning = true;
+    state.health_progress = None;
+    *health_rx = Some(spawn_health_scan(
+        paths.clone(),
+        config.clone(),
+        guard.clone(),
+        Arc::clone(health_cancel),
+    ));
+}
+
+fn handle_health_sweep_effect(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    items: &[HealthItem],
+    do_backup: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> Result<()> {
+    let fs_targets: Vec<PathBuf> = items
+        .iter()
+        .filter_map(|item| match &item.target {
+            HealthTarget::Path(p) => Some(p.clone()),
+            HealthTarget::Package { .. } => None,
+        })
+        .collect();
+
+    let mut swept_items: Vec<HealthItem> = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+    let mut backup_note = String::new();
+    let mut sweep_errors = Vec::new();
+
+    if !fs_targets.is_empty() {
+        match sweep_filesystem_items(&fs_targets, "health-sweep", do_backup, false, paths, guard) {
+            Ok(outcome) => {
+                reclaimed_bytes = outcome.reclaimed_bytes;
+                if let Some(arc) = outcome.backup_archive {
+                    backup_note = format!(" (backup: {})", paths.display_path(&arc));
+                } else if outcome.backup_skipped_self {
+                    backup_note = " (backup skipped: target includes backup dir)".into();
+                }
+                if !outcome.skipped_protected_symlinks.is_empty() {
+                    backup_note.push_str(&format!(
+                        " (skipped backup of {} protected symlink(s))",
+                        outcome.skipped_protected_symlinks.len()
+                    ));
+                }
+                for item in items {
+                    if let HealthTarget::Path(p) = &item.target
+                        && outcome.removed_paths.iter().any(|r| p.starts_with(r))
+                    {
+                        swept_items.push(item.clone());
+                    }
+                }
+                for (path, err) in outcome.failed_paths {
+                    sweep_errors.push(format!("{}: {err}", paths.display_path(&path)));
+                }
+            }
+            Err(err) => {
+                state.popup = Popup::Notice {
+                    title: "Health Sweep Error".into(),
+                    message: err.to_string(),
+                    is_error: true,
+                };
+                return Ok(());
+            }
+        }
+    }
+
+    let has_pkg_targets = items
+        .iter()
+        .any(|i| matches!(i.target, HealthTarget::Package { .. }));
+    let mut removed_pkgs = 0usize;
+    if has_pkg_targets {
+        let runner = RealCommandRunner::from_paths(paths);
+        term.suspend()?;
+        let pkg_out = sweep_orphan_packages(items, |manager, name| {
+            uninstall_orphan_package(manager, name, &runner, paths, guard, false)
+        });
+        term.resume()?;
+
+        for item in items {
+            if pkg_out.removed_ids.contains(&item.id) {
+                swept_items.push(item.clone());
+            }
+        }
+        removed_pkgs = pkg_out.removed_ids.len();
+        for (mgr, name, err) in pkg_out.errors {
+            sweep_errors.push(format!("{name} ({mgr}): {err}"));
+        }
+    }
+
+    state.remove_swept_health_items(&swept_items);
+    state.status_msg = format!(
+        "Swept {} item(s) ({} pkg), reclaimed {}{}",
+        swept_items.len(),
+        removed_pkgs,
+        format_bytes(reclaimed_bytes),
+        backup_note
+    );
+
+    if !sweep_errors.is_empty() {
+        state.popup = Popup::Notice {
+            title: "Health Sweep — Partial Errors".into(),
+            message: sweep_errors.join("\n"),
+            is_error: true,
         };
     }
     Ok(())

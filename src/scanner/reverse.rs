@@ -88,7 +88,7 @@ pub fn format_owners_summary(owners: &[PathOwner], paths: &SystemPaths) -> Strin
         .join(", ")
 }
 
-fn sanitize_terminal_text(text: &str) -> String {
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {

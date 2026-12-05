@@ -250,3 +250,66 @@ fn tree_reports_reverse_desktop_systemd_and_dotfile_references() {
         .stdout(predicate::str::contains("widget.desktop"))
         .stdout(predicate::str::contains("widget.service"));
 }
+
+#[test]
+fn scan_fix_dry_run_and_interactive_sweep_with_backup() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+
+    let apps_dir = home.join(".local/share/applications");
+    let bin_dir = home.join(".local/bin");
+    let broken_cache = home.join(".cache/stale-junk");
+    std::fs::create_dir_all(&apps_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&broken_cache).unwrap();
+
+    let broken_desktop = apps_dir.join("missing-app.desktop");
+    std::fs::write(
+        &broken_desktop,
+        "[Desktop Entry]\nName=Missing\nExec=nonexistent-retro-binary-xyz\n",
+    )
+    .unwrap();
+    let dead_link = bin_dir.join("dead-tool");
+    std::os::unix::fs::symlink(home.join("does-not-exist"), &dead_link).unwrap();
+    std::fs::write(broken_cache.join("tmp.dat"), vec![9u8; 256]).unwrap();
+
+    // Dry-run sweep lists findings and touches nothing
+    let dry_out = bin_cmd(home)
+        .args(["--dry-run", "scan", "--fix"])
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_stdout.contains("missing-app.desktop"), "{dry_stdout}");
+    assert!(dry_stdout.contains("dead-tool"), "{dry_stdout}");
+    assert!(dry_stdout.contains("DRY RUN"), "{dry_stdout}");
+    assert!(broken_desktop.exists());
+    assert!(dead_link.symlink_metadata().is_ok());
+
+    let idx_for = |needle: &str| -> usize {
+        dry_stdout
+            .lines()
+            .find(|line| line.contains(needle))
+            .and_then(|line| {
+                let open = line.find('[')?;
+                let close = line[open + 1..].find(']')?;
+                line[open + 1..open + 1 + close].parse::<usize>().ok()
+            })
+            .unwrap_or_else(|| panic!("expected numbered item for {needle} in:\n{dry_stdout}"))
+    };
+    let desktop_idx = idx_for("missing-app.desktop");
+    let link_idx = idx_for("dead-tool");
+
+    // Interactive fix choosing those two indices removes broken desktop + dead link with backup, leaving cache untouched
+    bin_cmd(home)
+        .args(["scan", "--fix"])
+        .write_stdin(format!("s\n{desktop_idx},{link_idx}\n"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Health sweep complete"))
+        .stdout(predicate::str::contains("rollback point"));
+
+    assert!(!broken_desktop.exists());
+    assert!(dead_link.symlink_metadata().is_err());
+    assert!(broken_cache.exists());
+}

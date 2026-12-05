@@ -1,4 +1,5 @@
 pub mod desktop;
+pub mod health;
 pub mod references;
 pub mod reverse;
 pub mod sandbox;
@@ -245,21 +246,53 @@ pub fn scan_package_residuals(
 
 pub fn scan_system_health(
     paths: &SystemPaths,
-    _config: &Config,
+    config: &Config,
     guard: &SafetyGuard,
     runner: &dyn CommandRunner,
     orphans_only: bool,
 ) -> Result<SystemHealthScan> {
+    scan_system_health_with_cancel(
+        paths,
+        config,
+        guard,
+        runner,
+        orphans_only,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub fn scan_system_health_with_cancel(
+    paths: &SystemPaths,
+    _config: &Config,
+    guard: &SafetyGuard,
+    runner: &dyn CommandRunner,
+    orphans_only: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<SystemHealthScan> {
+    use std::sync::atomic::Ordering;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(SystemHealthScan::default());
+    }
     let installed_ids = collect_installed_identifiers(runner, paths);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(SystemHealthScan::default());
+    }
     let path_bins = xdg::collect_path_executables(paths);
 
     let mut orphan_collector = ScanCollector::new(guard);
     xdg::scan_orphans(paths, &installed_ids, &path_bins, &mut orphan_collector);
     sandbox::scan_orphans(paths, &installed_ids, &mut orphan_collector);
     let orphan_residuals = orphan_collector.finish().artifacts;
-    let manager_orphans = collect_manager_orphans(runner);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(SystemHealthScan {
+            orphan_residuals,
+            ..SystemHealthScan::default()
+        });
+    }
 
-    if orphans_only {
+    let manager_orphans = collect_manager_orphans(runner);
+    if orphans_only || cancel.load(Ordering::Relaxed) {
         return Ok(SystemHealthScan {
             orphan_residuals,
             broken_desktops: Vec::new(),
@@ -270,6 +303,14 @@ pub fn scan_system_health(
 
     let mut desktop_collector = ScanCollector::new(guard);
     desktop::scan_broken(paths, &installed_ids, &mut desktop_collector);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(SystemHealthScan {
+            orphan_residuals,
+            broken_desktops: desktop_collector.finish().artifacts,
+            dead_symlinks: Vec::new(),
+            manager_orphans,
+        });
+    }
 
     let mut link_collector = ScanCollector::new(guard);
     systemd::scan_dead_symlinks(paths, &mut link_collector);
