@@ -195,3 +195,58 @@ fn tui_requires_tty_and_tree_ascii_renders_in_pipe() {
         .success()
         .stdout(predicate::str::contains("file.bin"));
 }
+
+#[test]
+fn tree_reports_reverse_desktop_systemd_and_dotfile_references() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let share_app = home.join(".local/share/widget");
+    let apps_dir = home.join(".local/share/applications");
+    let sysd_dir = home.join(".config/systemd/user");
+    let fish_dir = home.join(".config/fish");
+    for d in [&share_app, &apps_dir, &sysd_dir, &fish_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(share_app.join("sub")).unwrap();
+    std::fs::write(share_app.join("sub/data.bin"), vec![1u8; 4096]).unwrap();
+    std::fs::write(
+        apps_dir.join("widget.desktop"),
+        format!(
+            "[Desktop Entry]\nName=Widget\nExec={}/run.sh\n",
+            share_app.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sysd_dir.join("widget.service"),
+        format!("[Service]\nExecStart={}/daemon\n", share_app.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        fish_dir.join("config.fish"),
+        format!("fish_add_path {}\n", share_app.display()),
+    )
+    .unwrap();
+
+    // Non-interactive `--dry-run` on directory shows reverse references
+    bin_cmd(home)
+        .args(["tree", share_app.to_str().unwrap(), "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Package owner"))
+        .stdout(predicate::str::contains("[.desktop]"))
+        .stdout(predicate::str::contains("widget.desktop"))
+        .stdout(predicate::str::contains("[systemd]"))
+        .stdout(predicate::str::contains("widget.service"))
+        .stdout(predicate::str::contains("[dotfile]"));
+
+    // Interactive `tree` inspecting child entry via `i 1` shows reverse references for parent share_app
+    let share_root = home.join(".local/share");
+    bin_cmd(home)
+        .args(["tree", share_root.to_str().unwrap(), "--ascii"])
+        .write_stdin("i 1\ne\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("widget.desktop"))
+        .stdout(predicate::str::contains("widget.service"));
+}

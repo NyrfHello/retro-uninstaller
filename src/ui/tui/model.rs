@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use crate::config::{Config, ThemeName};
 use crate::disktree::size::path_size;
 use crate::paths::SystemPaths;
+use crate::pkgmanager::should_query_system_owner;
 use crate::process::{RunningProcess, is_direct_process_match};
 use crate::safety::SafetyGuard;
 use crate::scanner::references::{ConfigReference, scan_config_references};
+use crate::scanner::reverse::{PathRelations, scan_path_references};
 use crate::scanner::{Artifact, ArtifactCategory, ScanQuery};
 use crate::ui::theme::Palette;
 use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
@@ -149,6 +151,7 @@ pub struct ItemInfo {
     pub mtime_secs: u64,
     pub kind: String,
     pub safelist_status: String,
+    pub relations: Option<PathRelations>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +190,7 @@ pub enum TuiEffect {
     CancelScan,
     StartFsScan(PathBuf),
     StartAppsScan,
+    InspectPathOwner(PathBuf),
     PreparePurgeApp {
         app_name: String,
     },
@@ -922,8 +926,7 @@ impl TuiState {
             }
             KeyCode::Char('i') => {
                 let rows = self.visible_rows();
-                self.open_info(&rows, guard);
-                TuiEffect::None
+                self.open_info(&rows, guard)
             }
             KeyCode::Char('d') => {
                 let rows = self.visible_rows();
@@ -1275,9 +1278,33 @@ impl TuiState {
         }
     }
 
-    fn open_info(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) {
+    fn open_path_info(
+        &mut self,
+        mut info: ItemInfo,
+        target_path: &std::path::Path,
+        guard: &SafetyGuard,
+    ) -> TuiEffect {
+        info.path = self.paths.display_path(target_path);
+        info.safelist_status = match guard.check_deletable(target_path) {
+            Ok(()) => "Deletable (with confirmation)".into(),
+            Err(err) => format!("Protected: {err}"),
+        };
+        info.relations = Some(PathRelations {
+            owners: Vec::new(),
+            references: scan_path_references(target_path, &self.paths),
+        });
+        let query_owner = should_query_system_owner(target_path, &self.paths);
+        self.popup = Popup::Info(info);
+        if query_owner {
+            TuiEffect::InspectPathOwner(target_path.to_path_buf())
+        } else {
+            TuiEffect::None
+        }
+    }
+
+    fn open_info(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
         let Some(row) = rows.get(self.cursor) else {
-            return;
+            return TuiEffect::None;
         };
         match row {
             DisplayRow::FsChild { path, .. } => {
@@ -1285,26 +1312,26 @@ impl TuiState {
                     .current_fs_node()
                     .and_then(|cur| cur.children.iter().find(|c| &c.path == path))
                 {
-                    let safelist_status = match guard.check_deletable(&node.path) {
-                        Ok(()) => "Deletable (with confirmation)".into(),
-                        Err(err) => format!("Protected: {err}"),
-                    };
-                    self.popup = Popup::Info(ItemInfo {
+                    let target_path = node.path.clone();
+                    let info = ItemInfo {
                         title: node.name.clone(),
-                        path: self.paths.display_path(&node.path),
+                        path: String::new(),
                         apparent_size: node.apparent_size,
                         disk_usage: node.disk_usage,
                         item_count: node.item_count,
                         mtime_secs: node.mtime_secs,
                         kind: if node.is_symlink {
-                            "Symbolic Link".into()
+                            "Symbolic Link"
                         } else if node.is_dir {
-                            "Directory".into()
+                            "Directory"
                         } else {
-                            "Regular File".into()
-                        },
-                        safelist_status,
-                    });
+                            "Regular File"
+                        }
+                        .into(),
+                        safelist_status: String::new(),
+                        relations: None,
+                    };
+                    return self.open_path_info(info, &target_path, guard);
                 }
             }
             DisplayRow::App {
@@ -1328,6 +1355,7 @@ impl TuiState {
                         "Installed Application".into()
                     },
                     safelist_status: "Press Enter to inspect paths, or 'p' to purge".into(),
+                    relations: None,
                 });
             }
             DisplayRow::AppArtifact {
@@ -1336,26 +1364,26 @@ impl TuiState {
                 size_bytes,
                 ..
             } => {
-                let safelist_status = match guard.check_deletable(path) {
-                    Ok(()) => "Deletable (with confirmation)".into(),
-                    Err(err) => format!("Protected: {err}"),
-                };
-                self.popup = Popup::Info(ItemInfo {
-                    title: path
+                let target_path = path.clone();
+                let info = ItemInfo {
+                    title: target_path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    path: self.paths.display_path(path),
+                    path: String::new(),
                     apparent_size: *size_bytes,
                     disk_usage: *size_bytes,
                     item_count: 1,
                     mtime_secs: 0,
                     kind: category.label().to_string(),
-                    safelist_status,
-                });
+                    safelist_status: String::new(),
+                    relations: None,
+                };
+                return self.open_path_info(info, &target_path, guard);
             }
             DisplayRow::Parent => {}
         }
+        TuiEffect::None
     }
 
     fn prepare_delete(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
@@ -2293,5 +2321,103 @@ mod tests {
         assert_eq!(st.visible_row_count(), st.visible_rows().len());
         st.filter_query = "cache".into();
         assert_eq!(st.visible_row_count(), st.visible_rows().len());
+    }
+
+    #[test]
+    fn info_popup_collects_reverse_references_and_requests_owner_for_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+
+        let demo_dir = paths.data_dir.join("demo");
+        let apps_dir = paths.data_dir.join("applications");
+        std::fs::create_dir_all(&demo_dir).unwrap();
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            apps_dir.join("demo.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Demo\nExec={}/run.sh\n",
+                demo_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let sys_bin = dir.path().join("usr/bin/demo");
+        std::fs::create_dir_all(sys_bin.parent().unwrap()).unwrap();
+        std::fs::write(&sys_bin, b"bin").unwrap();
+        let link_bin = paths.data_dir.join("demo-link");
+        std::os::unix::fs::symlink(&sys_bin, &link_bin).unwrap();
+
+        let mut st = TuiState::new(paths.data_dir.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.fs_tree = Some(FsNode {
+            name: "share".into(),
+            path: paths.data_dir.clone(),
+            apparent_size: 20,
+            disk_usage: 20,
+            item_count: 2,
+            mtime_secs: 0,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![
+                FsNode {
+                    name: "demo".into(),
+                    path: demo_dir.clone(),
+                    apparent_size: 10,
+                    disk_usage: 10,
+                    item_count: 1,
+                    mtime_secs: 0,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_hidden: false,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                },
+                FsNode {
+                    name: "demo-link".into(),
+                    path: link_bin.clone(),
+                    apparent_size: 10,
+                    disk_usage: 10,
+                    item_count: 1,
+                    mtime_secs: 0,
+                    is_dir: false,
+                    is_symlink: true,
+                    is_hidden: false,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                },
+            ],
+        });
+
+        // Row 0 is demo (sorted by size tie -> name asc 'demo' before 'demo-link'? Let's find exact row!)
+        let rows = st.visible_rows();
+        st.cursor = rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::FsChild { path, .. } if path == &demo_dir))
+            .unwrap();
+        let eff = st.handle_key(key(KeyCode::Char('i')), &guard);
+        assert!(matches!(eff, TuiEffect::None));
+        match &st.popup {
+            Popup::Info(info) => {
+                let relations = info.relations.as_ref().expect("path relations");
+                assert_eq!(relations.references.len(), 1);
+                assert!(relations.references[0].origin.ends_with("demo.desktop"));
+            }
+            other => panic!("expected Popup::Info, got {other:?}"),
+        }
+
+        st.handle_key(key(KeyCode::Esc), &guard);
+        st.cursor = rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::FsChild { path, .. } if path == &link_bin))
+            .unwrap();
+        let link_eff = st.handle_key(key(KeyCode::Char('i')), &guard);
+        assert!(matches!(link_eff, TuiEffect::InspectPathOwner(p) if p == link_bin));
     }
 }

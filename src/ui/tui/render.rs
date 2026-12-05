@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 
 use crate::config::ThemeName;
 use crate::disktree::size::format_bytes;
+use crate::scanner::reverse::format_owners_summary;
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{
     DisplayRow, GraphMode, Popup, SETTING_ITEMS, SizeMode, TuiState, ViewTab,
@@ -85,7 +86,13 @@ pub fn draw(
     let is_plain = palette.theme == ThemeName::Plain;
     let area = frame.area();
 
-    let footer_height = if area.width < 96 { 3 } else { 2 };
+    let footer_height = if area.width < 58 {
+        4
+    } else if area.width < 106 {
+        3
+    } else {
+        2
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -468,16 +475,25 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
     } else {
         "[Tab] Apps"
     };
-    let line2 = Line::from(vec![Span::styled(
-        format!(
-            " [↑↓] Move [Enter] Open [Esc] Up [d] Delete [p] Purge {tab_hint} [z] Settings [?] Help [q] Quit"
-        ),
-        Style::default().fg(theme.dim),
-    )]);
-    frame.render_widget(
-        Paragraph::new(vec![line1, line2]).wrap(Wrap { trim: false }),
-        area,
-    );
+    let mut lines = vec![line1];
+    if area.width < 106 {
+        lines.push(Line::styled(
+            " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge",
+            Style::default().fg(theme.dim),
+        ));
+        lines.push(Line::styled(
+            format!(" {tab_hint} [z] Settings [?] Help [q] Quit"),
+            Style::default().fg(theme.dim),
+        ));
+    } else {
+        lines.push(Line::styled(
+            format!(
+                " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge {tab_hint} [z] Settings [?] Help [q] Quit"
+            ),
+            Style::default().fg(theme.dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_fs_scanning_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
@@ -600,7 +616,13 @@ fn draw_popup(
                 help_section("Actions & Safety", theme),
                 help_pair("p", "Purge selected app", "Space", "Mark for delete", theme),
                 help_pair("d", "Delete selected", "T", "Trim cache dirs", theme),
-                help_pair("z / ?", "Settings / Help", "i", "Item details", theme),
+                help_pair(
+                    "i",
+                    "Info / owner & refs",
+                    "z / ?",
+                    "Settings / Help",
+                    theme,
+                ),
                 help_pair("B", "Toggle auto-backup", "b", "Open shell here", theme),
                 help_pair("r", "Rescan current view", "q", "Quit", theme),
                 Line::from(""),
@@ -628,13 +650,8 @@ fn draw_popup(
             );
         }
         Popup::Info(info) => {
-            let rect = centered_rect(74, 13, area);
-            frame.render_widget(Clear, rect);
-            let block = Block::default()
-                .title(format!(" Info: {} ", info.title))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.accent));
-            let lines = vec![
+            const MAX_REFS_SHOWN: usize = 5;
+            let mut lines = vec![
                 Line::from(format!("Path:          {}", info.path)),
                 Line::from(format!("Type:          {}", info.kind)),
                 Line::from(format!("Disk usage:    {}", format_bytes(info.disk_usage))),
@@ -645,9 +662,78 @@ fn draw_popup(
                 Line::from(format!("Items:         {}", info.item_count)),
                 Line::from(format!("Modified:      {}", format_mtime(info.mtime_secs))),
                 Line::from(format!("Safety:        {}", info.safelist_status)),
-                Line::from(""),
-                Line::styled("Press Esc or i to close", Style::default().fg(theme.dim)),
             ];
+            if let Some(ref relations) = info.relations {
+                if relations.owners.is_empty() {
+                    lines.push(Line::styled(
+                        "Package owner: none (outside system package manager)",
+                        Style::default().fg(theme.dim),
+                    ));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "Package owner: ",
+                            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format_owners_summary(&relations.owners, &state.paths),
+                            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                }
+                if relations.references.is_empty() {
+                    lines.push(Line::styled(
+                        "Referenced by: none (.desktop / systemd / dotfiles)",
+                        Style::default().fg(theme.dim),
+                    ));
+                } else {
+                    lines.push(Line::styled(
+                        "Referenced by:",
+                        Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+                    ));
+                    for r in relations.references.iter().take(MAX_REFS_SHOWN) {
+                        lines.push(Line::styled(
+                            format!("  {}", r.format_concise(&state.paths)),
+                            Style::default().fg(theme.accent),
+                        ));
+                    }
+                    if relations.references.len() > MAX_REFS_SHOWN {
+                        lines.push(Line::styled(
+                            format!(
+                                "  ... and {} more",
+                                relations.references.len() - MAX_REFS_SHOWN
+                            ),
+                            Style::default().fg(theme.dim),
+                        ));
+                    }
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "Press Esc or i to close",
+                Style::default().fg(theme.dim),
+            ));
+
+            let popup_w = 78u16;
+            let inner_w = usize::from(
+                popup_w
+                    .min(area.width.saturating_sub(2).max(1))
+                    .saturating_sub(2)
+                    .max(1),
+            );
+            let wrapped_rows: usize = lines
+                .iter()
+                .map(|l| estimate_word_wrapped_rows(l, inner_w))
+                .sum();
+            let max_h = area.height.saturating_sub(2).max(1);
+            let popup_h = (wrapped_rows as u16 + 2).clamp(13.min(max_h), max_h);
+
+            let rect = centered_rect(popup_w, popup_h, area);
+            frame.render_widget(Clear, rect);
+            let block = Block::default()
+                .title(format!(" Info: {} ", info.title))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent));
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
@@ -926,6 +1012,31 @@ fn help_pair<'a>(
     ])
 }
 
+fn estimate_word_wrapped_rows(line: &Line<'_>, inner_w: usize) -> usize {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    if text.trim().is_empty() || inner_w == 0 {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if col == 0 {
+            let extra = wlen.saturating_sub(1) / inner_w;
+            rows += extra;
+            col = ((wlen - 1) % inner_w) + 1;
+        } else if col + 1 + wlen <= inner_w {
+            col += 1 + wlen;
+        } else {
+            rows += 1;
+            let extra = wlen.saturating_sub(1) / inner_w;
+            rows += extra;
+            col = ((wlen - 1) % inner_w) + 1;
+        }
+    }
+    rows
+}
+
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let w = width
         .min(area.width.saturating_sub(2).max(1))
@@ -1041,7 +1152,7 @@ mod tests {
             }],
         );
 
-        let backend = TestBackend::new(100, 30);
+        let backend = TestBackend::new(110, 30);
         let mut term = Terminal::new(backend).unwrap();
         let pal = Palette::new(ThemeName::Plain);
         let mut ls = ListState::default();
@@ -1079,13 +1190,14 @@ mod tests {
         assert!(apps_pos < files_pos);
         assert!(apps_str.contains("--- Installed Apps "));
         assert!(!apps_str.contains("Orphan Residuals"));
+        assert!(apps_str.contains("[i] Info"));
         assert!(apps_str.contains("[Tab] Files"));
         assert!(apps_str.contains("[d] Delete"));
         assert!(apps_str.contains("[z] Settings"));
         assert!(apps_str.contains("[?] Help"));
         assert!(apps_str.contains("[q] Quit"));
 
-        let header_row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        let header_row: String = (0..110).map(|x| buf[(x, 0)].symbol()).collect();
         let tab_x = header_row.find("[Apps]").expect("[Apps] in header row") as u16;
         let header_tab_x = header_row
             .find(": [Tab]")
@@ -1093,7 +1205,8 @@ mod tests {
             .expect(": [Tab] in header row") as u16;
         assert!(!buf[(tab_x, 0)].modifier.contains(Modifier::REVERSED));
 
-        let footer_row: String = (0..100).map(|x| buf[(x, 29)].symbol()).collect();
+        let footer_row: String = (0..110).map(|x| buf[(x, 29)].symbol()).collect();
+        let info_x = footer_row.find("[i] Info").expect("[i] Info in footer") as u16;
         let footer_tab_x = footer_row
             .find("[Tab] Files")
             .expect("[Tab] Files in footer") as u16;
@@ -1102,10 +1215,11 @@ mod tests {
             .expect("[z] Settings in footer") as u16;
         let help_x = footer_row.find("[?] Help").expect("[?] Help in footer") as u16;
         let quit_x = footer_row.find("[q] Quit").expect("[q] Quit in footer") as u16;
+        assert!(info_x < footer_tab_x);
         assert!(settings_x < help_x);
         assert!(help_x < quit_x);
 
-        // RetroGreen palette: gray header tabs, white [Tab] cue in header, gray footer bar including [Tab] & [?] Help
+        // RetroGreen palette: gray header tabs, white [Tab] cue in header, gray footer bar including [i], [Tab] & [?] Help
         let dark_pal = Palette::new(ThemeName::RetroGreen);
         let dark_theme = TuiTheme::from_palette(&dark_pal);
         term.draw(|f| draw(f, &st, &mut ls, &dark_pal)).unwrap();
@@ -1138,6 +1252,7 @@ mod tests {
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let help_str = format!("{:?}", term.backend().buffer());
         assert!(help_str.contains("retro-uninstaller keybinds"));
+        assert!(help_str.contains("Info / owner & refs"));
         assert!(!help_str.contains("ncdu"));
         assert!(help_str.contains("In Confirm:"));
         assert!(help_str.contains("Package manager"));
@@ -1151,10 +1266,11 @@ mod tests {
         assert!(narrow_help.contains("retro-uninstaller keybinds"));
         assert!(narrow_help.contains("Press Esc, Enter, q, or ? to close"));
 
-        // Narrow 80-column terminal keeps [Tab], [z] Settings, [?] Help, and [q] Quit visible
+        // Narrow 80-column terminal keeps [i] Info, [Tab], [z] Settings, [?] Help, and [q] Quit visible
         st.popup = Popup::None;
         narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let narrow_str = format!("{:?}", narrow_term.backend().buffer());
+        assert!(narrow_str.contains("[i] Info"));
         assert!(narrow_str.contains("[Tab] Files"));
         assert!(narrow_str.contains("[z] Settings"));
         assert!(narrow_str.contains("[?] Help"));
@@ -1227,5 +1343,72 @@ mod tests {
         let count_x = row1.find("(2 path(s))").expect("path count on row1") as u16;
         assert!(buf[(waydroid_x, 4)].modifier.contains(Modifier::BOLD));
         assert!(!buf[(count_x, 4)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn renders_info_popup_with_owners_and_references() {
+        use crate::pkgmanager::PathOwner;
+        use crate::scanner::reverse::{PathReference, PathRelations, ReferenceSource};
+        use crate::ui::tui::model::ItemInfo;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.popup = Popup::Info(ItemInfo {
+            title: "mytool".into(),
+            path: "~/.local/bin/mytool".into(),
+            apparent_size: 4096,
+            disk_usage: 4096,
+            item_count: 1,
+            mtime_secs: 0,
+            kind: "Regular File".into(),
+            safelist_status: "Deletable (with confirmation)".into(),
+            relations: Some(PathRelations {
+                owners: vec![PathOwner {
+                    manager: "pacman",
+                    package: "mytool-bin".into(),
+                    via_path: Some("/usr/bin/mytool".into()),
+                }],
+                references: vec![
+                    PathReference {
+                        source: ReferenceSource::Desktop,
+                        origin: paths.data_dir.join("applications/mytool.desktop"),
+                        detail: "Exec=".into(),
+                    },
+                    PathReference {
+                        source: ReferenceSource::SystemdUser,
+                        origin: paths.config_dir.join("systemd/user/mytool.service"),
+                        detail: "ExecStart=".into(),
+                    },
+                    PathReference {
+                        source: ReferenceSource::Dotfile,
+                        origin: paths.config_dir.join("fish/config.fish"),
+                        detail: "line 12: fish_add_path ~/.local/bin".into(),
+                    },
+                ],
+            }),
+        });
+
+        let backend = TestBackend::new(100, 26);
+        let mut term = Terminal::new(backend).unwrap();
+        let pal = Palette::new(ThemeName::RetroGreen);
+        let mut ls = ListState::default();
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let out = format!("{:?}", term.backend().buffer());
+        assert!(out.contains("Package owner:"));
+        assert!(out.contains("pacman: mytool-bin"));
+        assert!(out.contains("Referenced by:"));
+        assert!(out.contains("[.desktop]"));
+        assert!(out.contains("mytool.desktop"));
+        assert!(out.contains("[systemd]"));
+        assert!(out.contains("mytool.service"));
+        assert!(out.contains("[dotfile]"));
+        assert!(out.contains("Press Esc or i to close"));
+
+        // Verify small terminal (height <= 14) never panics in clamp
+        let tiny_backend = TestBackend::new(40, 12);
+        let mut tiny_term = Terminal::new(tiny_backend).unwrap();
+        tiny_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
     }
 }

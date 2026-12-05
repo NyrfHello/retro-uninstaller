@@ -45,7 +45,7 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
   42.0 MB [          ]   0.7%      15  /thumbnails [cache]
  ---------------------------------------------------------------------------------------
  Disk usage: 6.06 GB  Apparent: 5.98 GB  Items: 2410  Marked: 0
- [↑↓] Move [Enter] Open [Esc] Up [d] Delete [p] Purge [Tab] Apps [z] Settings [?] Help [q] Quit
+ [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge [Tab] Apps [z] Settings [?] Help [q] Quit
 ```
 
 ### Deep Residual Purge (`retro-uninstaller purge discord`)

@@ -6,15 +6,16 @@ use crate::paths::SystemPaths;
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
 #[derive(Debug, Default)]
-struct DesktopMeta {
-    name: Option<String>,
-    exec: Option<String>,
-    try_exec: Option<String>,
-    wm_class: Option<String>,
-    icon: Option<String>,
+pub(crate) struct DesktopMeta {
+    pub(crate) name: Option<String>,
+    pub(crate) exec: Option<String>,
+    pub(crate) try_exec: Option<String>,
+    pub(crate) work_dir: Option<String>,
+    pub(crate) wm_class: Option<String>,
+    pub(crate) icon: Option<String>,
 }
 
-fn parse_desktop_file(path: &Path) -> Option<DesktopMeta> {
+pub(crate) fn parse_desktop_file(path: &Path) -> Option<DesktopMeta> {
     let raw = std::fs::read_to_string(path).ok()?;
     let mut meta = DesktopMeta::default();
     let mut in_main_section = false;
@@ -37,6 +38,7 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopMeta> {
                 "Name" => meta.name = Some(val),
                 "Exec" => meta.exec = Some(val),
                 "TryExec" => meta.try_exec = Some(val),
+                "Path" => meta.work_dir = Some(val),
                 "StartupWMClass" => meta.wm_class = Some(val),
                 "Icon" => meta.icon = Some(val),
                 _ => {}
@@ -46,7 +48,7 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopMeta> {
     Some(meta)
 }
 
-fn parse_exec_args(raw_exec: &str) -> Vec<String> {
+pub(crate) fn parse_exec_args(raw_exec: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -80,7 +82,7 @@ fn parse_exec_args(raw_exec: &str) -> Vec<String> {
     args
 }
 
-fn extract_exec_cmd_and_args(raw_exec: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn extract_exec_cmd_and_args(raw_exec: &str) -> Option<(String, Vec<String>)> {
     let tokens = parse_exec_args(raw_exec);
     let mut idx = 0usize;
     if tokens.first().map(String::as_str) == Some("env") {

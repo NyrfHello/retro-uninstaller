@@ -14,6 +14,35 @@ pub struct ConfigReference {
     pub is_mimeapps: bool,
 }
 
+/// Collects user shell and WM config file paths checked for references (excluding `mimeapps.list`).
+pub(crate) fn user_dotfile_paths(paths: &SystemPaths) -> Vec<PathBuf> {
+    let mut files = vec![
+        paths.home.join(".bashrc"),
+        paths.home.join(".zshrc"),
+        paths.config_dir.join("fish/config.fish"),
+    ];
+    for (dir, ext) in [
+        (paths.config_dir.join("fish/conf.d"), "fish"),
+        (paths.config_dir.join("hypr"), "conf"),
+    ] {
+        if dir.is_dir() {
+            for entry in WalkDir::new(&dir)
+                .max_depth(2)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if entry.file_type().is_file()
+                    && entry.path().extension().and_then(|e| e.to_str()) == Some(ext)
+                {
+                    files.push(entry.path().to_path_buf());
+                }
+            }
+        }
+    }
+    files
+}
+
 /// Scans `mimeapps.list`, shell startup dotfiles, fish config, and Hyprland configs
 /// for non-comment references matching `query`. Never mutates user files.
 pub fn scan_config_references(query: &ScanQuery, paths: &SystemPaths) -> Vec<ConfigReference> {
@@ -21,21 +50,9 @@ pub fn scan_config_references(query: &ScanQuery, paths: &SystemPaths) -> Vec<Con
     let mimeapps = paths.config_dir.join("mimeapps.list");
     scan_file_lines(&mimeapps, query, true, &mut out);
 
-    for dotfile in [
-        paths.home.join(".bashrc"),
-        paths.home.join(".zshrc"),
-        paths.config_dir.join("fish/config.fish"),
-    ] {
+    for dotfile in user_dotfile_paths(paths) {
         scan_file_lines(&dotfile, query, false, &mut out);
     }
-
-    collect_dir_ext_matches(
-        &paths.config_dir.join("fish/conf.d"),
-        "fish",
-        query,
-        &mut out,
-    );
-    collect_dir_ext_matches(&paths.config_dir.join("hypr"), "conf", query, &mut out);
     out
 }
 
@@ -126,29 +143,6 @@ pub fn clean_mimeapps_references(
     }
 
     Ok(removed_entries)
-}
-
-fn collect_dir_ext_matches(
-    dir: &Path,
-    ext: &str,
-    query: &ScanQuery,
-    out: &mut Vec<ConfigReference>,
-) {
-    if !dir.is_dir() {
-        return;
-    }
-    for entry in WalkDir::new(dir)
-        .max_depth(2)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        if entry.file_type().is_file()
-            && entry.path().extension().and_then(|e| e.to_str()) == Some(ext)
-        {
-            scan_file_lines(entry.path(), query, false, out);
-        }
-    }
 }
 
 fn scan_file_lines(

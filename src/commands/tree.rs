@@ -8,6 +8,7 @@ use crate::disktree::{DiskNode, RenderOptions};
 use crate::error::{Result, RetroError};
 use crate::pkgmanager::find_matching_packages;
 use crate::safety::{SafetyGuard, normalize_lexical};
+use crate::scanner::reverse::{format_owners_summary, inspect_path_relations};
 use crate::scanner::{ArtifactCategory, ScanQuery, scan_package_residuals};
 use crate::ui::prompt::{TreeAction, ask_tree_action, ask_yes_no};
 
@@ -113,6 +114,9 @@ pub fn execute<R: BufRead, W: Write>(
             },
         );
         ctx.printer.line(rendered.trim_end())?;
+        if let TreeTarget::Filesystem(ref fs_path) = tree_target {
+            print_path_relations(fs_path, ctx)?;
+        }
         if ctx.opts.dry_run {
             let caches = root_tree.collect_cache_paths();
             ctx.printer.info(&format!(
@@ -185,7 +189,32 @@ pub fn execute<R: BufRead, W: Write>(
                             ctx.paths.display_path(&child.path),
                             format_bytes(child.size_bytes)
                         ))?;
+                        print_path_relations(&child.path, ctx)?;
                     }
+                }
+            }
+            TreeAction::Info(maybe_idx) => {
+                let target = match maybe_idx {
+                    Some(i) => current
+                        .children
+                        .get(i)
+                        .map(|c| (c.path.clone(), c.size_bytes, c.is_dir)),
+                    None if !current.path.as_os_str().is_empty() => {
+                        Some((current.path.clone(), current.size_bytes, current.is_dir))
+                    }
+                    None => None,
+                };
+                if let Some((inspect_path, cached_size, is_dir)) = target {
+                    ctx.printer.info(&format!(
+                        "{}: {} ({})",
+                        if is_dir { "Dir" } else { "File" },
+                        ctx.paths.display_path(&inspect_path),
+                        format_bytes(cached_size)
+                    ))?;
+                    print_path_relations(&inspect_path, ctx)?;
+                } else {
+                    ctx.printer
+                        .info("Enter an item number like `i 1` to inspect a path.")?;
                 }
             }
             TreeAction::Delete(i) => {
@@ -306,6 +335,34 @@ pub fn execute<R: BufRead, W: Write>(
         }
     }
 
+    Ok(())
+}
+
+fn print_path_relations<R: BufRead, W: Write>(
+    path: &Path,
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<()> {
+    let relations = inspect_path_relations(path, ctx.runner, ctx.paths);
+    let display = ctx.paths.display_path(path);
+    if relations.owners.is_empty() {
+        ctx.printer.substep(&format!(
+            "Package owner ({display}): none (outside system package manager)"
+        ))?;
+    } else {
+        ctx.printer.warn(&format!(
+            "Package owner ({display}): {}",
+            format_owners_summary(&relations.owners, ctx.paths)
+        ))?;
+    }
+    if relations.references.is_empty() {
+        ctx.printer
+            .substep("Referenced by: none (.desktop / systemd / dotfiles)")?;
+    } else {
+        ctx.printer.warn("Referenced by:")?;
+        for r in &relations.references {
+            ctx.printer.substep(&r.format_concise(ctx.paths))?;
+        }
+    }
     Ok(())
 }
 

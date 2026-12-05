@@ -14,6 +14,7 @@ pub enum ConfirmSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeAction {
     Navigate(Option<usize>),
+    Info(Option<usize>),
     Up,
     PurgeAll,
     TrimCache,
@@ -165,9 +166,14 @@ pub fn ask_tree_action<R: BufRead, W: Write>(
         } else {
             ""
         };
+        let info_part = if child_count > 0 {
+            "[i [N]] Info | "
+        } else {
+            "[i] Info | "
+        };
         write!(
             writer,
-            "\n{} {nav_part}{up_part}{del_part}[P]urge all | [T]rim Cache only | [B]ackup | [E]xit: ",
+            "\n{} {nav_part}{up_part}{del_part}{info_part}[P]urge all | [T]rim Cache only | [B]ackup | [E]xit: ",
             palette.primary("Select action:")
         )?;
         writer.flush()?;
@@ -190,6 +196,22 @@ pub fn ask_tree_action<R: BufRead, W: Write>(
         }
         if matches!(lower.as_str(), "b" | "backup") {
             return Ok(TreeAction::Backup);
+        }
+        if matches!(lower.as_str(), "i" | "info") {
+            return Ok(TreeAction::Info(None));
+        }
+        if let Some(arg) = lower
+            .strip_prefix("i ")
+            .or_else(|| lower.strip_prefix("info "))
+        {
+            if let Ok(idx) = arg.trim().parse::<usize>()
+                && idx >= 1
+                && idx <= child_count
+            {
+                return Ok(TreeAction::Info(Some(idx - 1)));
+            }
+            writeln!(writer, "{} Invalid info index.", palette.warn("[!]"))?;
+            continue;
         }
         if matches!(lower.as_str(), ".." | "u" | "up") {
             if can_go_up {
@@ -312,6 +334,20 @@ mod tests {
         assert_eq!(
             ask_tree_action(&mut r, &mut w, true, 3, &p).unwrap(),
             TreeAction::Up
+        );
+
+        let mut r = Cursor::new(b"i\n".to_vec());
+        let mut w = Vec::new();
+        assert_eq!(
+            ask_tree_action(&mut r, &mut w, false, 3, &p).unwrap(),
+            TreeAction::Info(None)
+        );
+
+        let mut r = Cursor::new(b"i 2\n".to_vec());
+        let mut w = Vec::new();
+        assert_eq!(
+            ask_tree_action(&mut r, &mut w, false, 3, &p).unwrap(),
+            TreeAction::Info(Some(1))
         );
     }
 }

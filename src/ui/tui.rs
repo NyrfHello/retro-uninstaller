@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::disktree::size::format_bytes;
 use crate::error::Result;
 use crate::paths::SystemPaths;
-use crate::pkgmanager::{RealCommandRunner, uninstall_via_manager};
+use crate::pkgmanager::{RealCommandRunner, find_path_owners, uninstall_via_manager};
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
 use crate::scanner::ScanQuery;
@@ -304,6 +304,15 @@ pub fn run_tui(
                                     deep,
                                     Arc::clone(&apps_cancel),
                                 ));
+                            }
+                            TuiEffect::InspectPathOwner(target_path) => {
+                                let runner = RealCommandRunner::from_paths(paths);
+                                let owners = find_path_owners(&target_path, &runner, paths);
+                                if let Popup::Info(ref mut info) = state.popup
+                                    && let Some(ref mut relations) = info.relations
+                                {
+                                    relations.owners = owners;
+                                }
                             }
                             TuiEffect::PreparePurgeApp { app_name } => {
                                 let runner = RealCommandRunner::from_paths(paths);
