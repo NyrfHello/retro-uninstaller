@@ -116,7 +116,7 @@ Target: discord (Detected via flatpak, pacman)
 curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
 ```
 
-Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release—or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
+Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
 
 * **Update:** Re-run the same `curl` command above (outside a local git checkout).
 * **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
