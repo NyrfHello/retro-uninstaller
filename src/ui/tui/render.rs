@@ -549,50 +549,73 @@ fn draw_popup(
             let rect = centered_rect(78, 22, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
-                .title(" ncdu + retro-uninstaller Keybinds ")
+                .title(" retro-uninstaller keybinds ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.accent));
+            let key_style = Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD);
+            let desc_style = Style::default().fg(theme.fg);
             let lines = vec![
-                Line::styled(
-                    "Navigation",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
+                help_section("Navigation", theme),
+                help_pair(
+                    "↑/k, ↓/j",
+                    "Move cursor",
+                    "PgUp/PgDn, ^/G",
+                    "Page / Top / End",
+                    theme,
                 ),
-                Line::from(
-                    "  ↑/k, ↓/j       Move cursor       PgUp/PgDn, ^/G  Page / Top / Bottom",
+                help_pair(
+                    "Enter, →, l",
+                    "Open app or dir",
+                    "Esc, ←, h, Bksp",
+                    "Back / parent dir",
+                    theme,
                 ),
-                Line::from("  Enter, →, l    Open dir / app    ←/h/Bksp/Esc    Back / parent dir"),
-                Line::from(
-                    "  ~              Jump to $HOME     /               Filter current list",
+                help_pair(
+                    "Tab / u",
+                    "Switch Apps / Files",
+                    "~ / /",
+                    "Home dir / Filter",
+                    theme,
                 ),
-                Line::from("  Tab / u        Switch Installed Apps <-> Files (DiskTree)"),
+                Line::from(""),
+                help_section("Sorting & Display", theme),
+                help_pair(
+                    "s / n",
+                    "Sort Size / Name",
+                    "C / M",
+                    "Sort Items / Mtime",
+                    theme,
+                ),
+                help_pair("a", "Disk vs Apparent", "t", "Dirs before files", theme),
+                help_pair(
+                    "c / m",
+                    "Counts / Mtime",
+                    "g / e",
+                    "Bar graph / Hidden",
+                    theme,
+                ),
+                Line::from(""),
+                help_section("Actions & Safety", theme),
+                help_pair("p", "Purge selected app", "Space", "Mark for delete", theme),
+                help_pair("d", "Delete selected", "T", "Trim cache dirs", theme),
+                help_pair("z / ?", "Settings / Help", "i", "Item details", theme),
+                help_pair("B", "Toggle auto-backup", "b", "Open shell here", theme),
+                help_pair("r", "Rescan current view", "q", "Quit", theme),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("   In Confirm:    ", key_style),
+                    Span::styled("b", key_style),
+                    Span::styled(" Backup  ·  ", desc_style),
+                    Span::styled("m", key_style),
+                    Span::styled(" Package manager  ·  ", desc_style),
+                    Span::styled("k", key_style),
+                    Span::styled(" Stop processes", desc_style),
+                ]),
                 Line::from(""),
                 Line::styled(
-                    "Sorting & Display (ncdu)",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::from(
-                    "  s / n / C / M  Sort Size / Name / Items / Mtime (repeat flips order)",
-                ),
-                Line::from("  a              Toggle Disk / Apparent size     t  Dirs before files"),
-                Line::from("  c / m / g / e  Toggle Counts / Mtime / Bar Graph / Hidden files"),
-                Line::from(""),
-                Line::styled(
-                    "Actions, Safety & Help",
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::from("  Space          Mark / unmark item for batch delete"),
-                Line::from("  d / p / T      Delete marked | p Purge app (Apps) | T Trim caches"),
-                Line::from("  z / ? / i      Settings (config.toml) | ? This Help | i Item Info"),
-                Line::from("  B / b / r      Toggle auto-backup | b Spawn $SHELL | r Rescan"),
-                Line::from("  In Confirm:    b Backup | m Package manager | k Stop processes"),
-                Line::styled(
-                    "Press Esc, Enter, q, or ? to close",
+                    " Press Esc, Enter, q, or ? to close",
                     Style::default().fg(theme.dim),
                 ),
             ];
@@ -875,6 +898,34 @@ fn draw_popup(
     }
 }
 
+fn help_section<'a>(title: &'a str, theme: &TuiTheme) -> Line<'a> {
+    Line::styled(
+        format!(" {title}"),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn help_pair<'a>(
+    l_key: &'a str,
+    l_desc: &'a str,
+    r_key: &'a str,
+    r_desc: &'a str,
+    theme: &TuiTheme,
+) -> Line<'a> {
+    let key_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(theme.fg);
+    Line::from(vec![
+        Span::styled(format!("   {l_key:<14} "), key_style),
+        Span::styled(format!("{l_desc:<20}  "), desc_style),
+        Span::styled(format!("{r_key:<15} "), key_style),
+        Span::styled(r_desc, desc_style),
+    ])
+}
+
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     let w = width
         .min(area.width.saturating_sub(2).max(1))
@@ -1082,18 +1133,26 @@ mod tests {
         assert_eq!(dark_buf[(help_x, 29)].fg, dark_theme.dim);
         assert_ne!(dark_buf[(help_x, 29)].fg, Color::White);
 
-        // Help popup renders cleanly with unabbreviated confirm-modal keybinds
+        // Help popup renders cleanly without ncdu clutter or clipping
         st.popup = Popup::Help;
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let help_str = format!("{:?}", term.backend().buffer());
+        assert!(help_str.contains("retro-uninstaller keybinds"));
+        assert!(!help_str.contains("ncdu"));
         assert!(help_str.contains("In Confirm:"));
         assert!(help_str.contains("Package manager"));
         assert!(help_str.contains("Stop processes"));
+        assert!(help_str.contains("Press Esc, Enter, q, or ? to close"));
+
+        let narrow_backend = TestBackend::new(80, 24);
+        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let narrow_help = format!("{:?}", narrow_term.backend().buffer());
+        assert!(narrow_help.contains("retro-uninstaller keybinds"));
+        assert!(narrow_help.contains("Press Esc, Enter, q, or ? to close"));
 
         // Narrow 80-column terminal keeps [Tab], [z] Settings, [?] Help, and [q] Quit visible
         st.popup = Popup::None;
-        let narrow_backend = TestBackend::new(80, 24);
-        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
         narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let narrow_str = format!("{:?}", narrow_term.backend().buffer());
         assert!(narrow_str.contains("[Tab] Files"));
