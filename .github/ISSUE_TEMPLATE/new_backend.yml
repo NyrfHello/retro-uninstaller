@@ -1,0 +1,25 @@
+name: New package backend or residual scanner
+description: Request or propose support for a Linux package manager or app cleanup area
+title: "[Support]: "
+labels: ["enhancement", "help wanted"]
+body:
+  - type: input
+    id: target
+    attributes:
+      label: Package manager, format, or environment
+      placeholder: "e.g. xbps (Void), apk (Alpine), nix, Wine/Proton, Docker/Podman"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Commands or filesystem paths involved
+      description: List the CLI commands for querying/listing/uninstalling/orphans, or the directories/files where leftovers live.
+    validations:
+      required: true
+  - type: checkboxes
+    id: pr_interest
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to help implement or test this in a PR

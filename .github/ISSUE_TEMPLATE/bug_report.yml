@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a crash, false positive, missed residual, or TUI issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what you ran, what you expected, and what actually happened.
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution & package manager(s)
+      placeholder: "e.g. Arch Linux (pacman + flatpak), Ubuntu 24.04 (apt)"
+    validations:
+      required: true
+  - type: textarea
+    id: version_output
+    attributes:
+      label: Output of `retro-uninstaller version`
+      render: text
+  - type: textarea
+    id: dry_run_output
+    attributes:
+      label: Dry-run or verbose logs (if relevant)
+      description: Run with `--dry-run -v` before pasting any paths or logs.
+      render: text

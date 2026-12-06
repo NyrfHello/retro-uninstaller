@@ -13,8 +13,9 @@
   \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
 ```
 
-**An interactive disk explorer and deep residual-hunting uninstaller for Linux terminals, written in Rust.**
+**Like Revo Uninstaller + `ncdu` for Linux terminals — a fast disk explorer and deep residual-hunting uninstaller written in Rust.**
 
+[![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
@@ -23,12 +24,19 @@
 
 ## Overview
 
-Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`) remove system binaries when uninstalling software, but leave behind user-space configuration, caches, runtime state, sandbox directories, `.desktop` launchers, and `systemd` user units across `$HOME`.
+Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`) remove system binaries when uninstalling software, but leave behind gigabytes of user-space configs, caches, runtime state, sandbox directories, `.desktop` launchers, and `systemd` user units across `$HOME`.
 
-`retro-uninstaller` pairs two workflows in a single lightweight native binary:
+`retro-uninstaller` pairs two workflows in a single lightweight native binary, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
 
 1. **Interactive TUI (`ratatui`):** Scans directories in the background with live progress, sorts entries largest-to-smallest, tracks disk usage (`blocks * 512`) vs. apparent size, deduplicates hardlinks, and lets you inspect, mark, trim caches, or switch to an **Installed Apps & Orphan Residuals** view.
 2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
+
+Want to test it risk-free first? `--dry-run` never modifies disk:
+
+```bash
+retro-uninstaller scan                         # find orphaned app dirs, broken launchers & dead links
+retro-uninstaller purge discord --dry-run -t   # preview exact residual tree before deleting anything
+```
 
 ---
 
@@ -107,25 +115,16 @@ Target: discord (Detected via flatpak, pacman)
 
 ### Prerequisites
 
-- Linux (`x86_64`)
-- Rust `1.85+` and `cargo` (building from source or if no prebuilt release matches)
+- Linux (`x86_64` or `aarch64`)
+- Rust `1.85+` and `cargo` (only needed when building from source or when no prebuilt release tarball matches)
 
-### Automated Install & Update Script
+### Build and Install with Cargo (Recommended if you have Rust)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
+cargo install --git https://github.com/NyrfHello/retro-uninstaller
 ```
 
-Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
-
-* **Update:** Re-run the same `curl` command above (outside a local git checkout).
-* **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
-* **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
-  ```bash
-  rm -f ~/.local/bin/retro-uninstaller   # or: sudo rm -f /usr/local/bin/retro-uninstaller
-  ```
-
-### Build and Install from Source (Cargo)
+Or from a local clone:
 
 ```bash
 git clone https://github.com/NyrfHello/retro-uninstaller.git
@@ -138,6 +137,23 @@ This installs the binary to `~/.cargo/bin/retro-uninstaller`. To uninstall later
 ```bash
 cargo uninstall retro-uninstaller
 ```
+
+### Prebuilt Binary / Automated Install Script
+
+Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release (or builds from source if no release tarball matches). Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh -o install.sh
+less install.sh   # inspect before running
+bash install.sh
+```
+
+* **Update:** Re-run `install.sh` outside a local git checkout.
+* **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
+* **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
+  ```bash
+  rm -f ~/.local/bin/retro-uninstaller   # or: sudo rm -f /usr/local/bin/retro-uninstaller
+  ```
 
 ### Using Make
 
@@ -318,13 +334,16 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 
 ## Contributing
 
-1. Fork the repository and create a feature branch (`git checkout -b feature/my-change`).
-2. Run formatting, linting, and tests before opening a pull request:
-   ```bash
-   make lint
-   make test
-   ```
-3. Open an issue or pull request at [NyrfHello/retro-uninstaller](https://github.com/NyrfHello/retro-uninstaller/issues).
+Contributions are welcome—especially new [`PackageManager`](src/pkgmanager.rs) backends (`xbps`, `apk`, `nix`), residual scanners, distro packaging (`PKGBUILD`, `.deb`, `.rpm`), and tests!
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase guide and how to add & unit-test a backend without needing that distro installed. Before opening a pull request:
+
+```bash
+make lint
+make test
+```
+
+Browse open [`good first issue`](https://github.com/NyrfHello/retro-uninstaller/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or open an issue at [NyrfHello/retro-uninstaller](https://github.com/NyrfHello/retro-uninstaller/issues).
 
 ---
 

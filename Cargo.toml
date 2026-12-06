@@ -6,6 +6,10 @@ rust-version = "1.85"
 license = "MIT"
 description = "Deep, residual-hunting uninstaller and DiskTree analyzer for the Linux terminal"
 repository = "https://github.com/NyrfHello/retro-uninstaller"
+homepage = "https://github.com/NyrfHello/retro-uninstaller"
+readme = "README.md"
+keywords = ["linux", "uninstaller", "tui", "disk-usage", "cli"]
+categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
