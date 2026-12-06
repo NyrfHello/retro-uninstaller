@@ -38,14 +38,14 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
 
 ```text
  retro-uninstaller v0.1.0  Apps  [Files] : [Tab] | Sort: Size ↓ | Disk | Backup: ON
- --- /home/user/.cache -----------------------------------------------------------------
+ --- /home/user/.cache  [Find: ] [f] ------------------------------------------------------
    4.5 GB [##########]  74.2%    1842  /lutris [cache]
    1.1 GB [##        ]  18.1%     412  /mesa_shader_cache [cache]
  298.4 MB [#         ]   4.9%      96  /discord [cache]
   42.0 MB [          ]   0.7%      15  /thumbnails [cache]
  ---------------------------------------------------------------------------------------
  Disk usage: 6.06 GB  Apparent: 5.98 GB  Items: 2410  Marked: 0
- [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge [Tab] Apps [z] Settings [?] Help [q] Quit
+ [↑↓] Move [Enter] Open [Esc] Up [i] Info [f] Search [d] Delete [p] Purge [Tab] Apps [z] Settings [?] Help [q] Quit
 ```
 
 ### Deep Residual Purge (`retro-uninstaller purge discord`)
@@ -200,7 +200,7 @@ retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.
 | `Enter` / `Right` / `l` | Open directory or inspect app residuals |
 | `Left` / `h` / `Backspace` / `Esc` / `<` | Go up to parent directory / app list |
 | `~` | Jump to `$HOME` and scan |
-| `/` | Filter current list (`Esc` clears, `Enter` locks) |
+| `f` / `/` | Open `[Find: ] [f]` live search (`Enter` locks, `Esc` clears) |
 | `Tab` / `u` | Switch between **Apps** and **Files** (`ncdu` DiskTree) views |
 
 ### Sorting & Display

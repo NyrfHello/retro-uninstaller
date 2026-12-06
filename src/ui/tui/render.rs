@@ -86,9 +86,9 @@ pub fn draw(
     let is_plain = palette.theme == ThemeName::Plain;
     let area = frame.area();
 
-    let footer_height = if area.width < 58 {
+    let footer_height = if area.width < 74 {
         4
-    } else if area.width < 106 {
+    } else if area.width < 118 {
         3
     } else {
         2
@@ -104,7 +104,7 @@ pub fn draw(
         .split(area);
 
     draw_header(frame, chunks[0], state, &theme, is_plain);
-    draw_breadcrumb(frame, chunks[1], state, &theme);
+    draw_breadcrumb(frame, chunks[1], state, &theme, is_plain);
 
     if state.fs_scanning && state.active_tab == ViewTab::Files {
         draw_main_placeholder(frame, chunks[2], "Scanning filesystem...", &theme);
@@ -174,7 +174,25 @@ fn draw_header(
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_breadcrumb(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
+fn truncate_left(text: &str, max_chars: usize) -> String {
+    let len = text.chars().count();
+    if len <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let tail: String = text.chars().skip(len - (max_chars - 3)).collect();
+    format!("...{tail}")
+}
+
+fn draw_breadcrumb(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &TuiState,
+    theme: &TuiTheme,
+    is_plain: bool,
+) {
     let loc = match state.active_tab {
         ViewTab::Files => state.current_dir_path().display().to_string(),
         ViewTab::Apps => match &state.selected_app_name {
@@ -182,18 +200,50 @@ fn draw_breadcrumb(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &
             None => "Installed Apps".to_string(),
         },
     };
+    let cursor_extra = usize::from(state.filter_active);
+    let max_query_chars = (area.width as usize).saturating_sub(18 + cursor_extra);
+    let shown_query = truncate_left(&state.filter_query, max_query_chars);
+    // "[Find: " (7) + shown_query + cursor + "] [f]" (5)
+    let find_len = 12 + cursor_extra + shown_query.chars().count();
+    let max_loc_chars = (area.width as usize).saturating_sub(find_len + 6);
+    let prefix = if max_loc_chars >= 4 {
+        format!(" --- {} ", truncate_left(&loc, max_loc_chars))
+    } else {
+        " --- ".to_string()
+    };
+
     let mut spans = vec![Span::styled(
-        format!(" --- {loc} "),
+        prefix,
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )];
-    if state.filter_active || !state.filter_query.is_empty() {
+
+    let find_style = if state.filter_active || !state.filter_query.is_empty() {
+        Style::default().fg(theme.warn)
+    } else {
+        Style::default().fg(theme.dim)
+    };
+    let cue_style = if is_plain {
+        Style::default()
+    } else {
+        Style::default().fg(Color::White)
+    };
+    if state.filter_active {
+        let cursor = if state.search_cursor_on { "|" } else { " " };
+        spans.push(Span::styled(format!("[Find: {shown_query}"), find_style));
         spans.push(Span::styled(
-            format!(" [/{}]", state.filter_query),
-            Style::default().fg(theme.warn),
+            cursor,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         ));
+        spans.push(Span::styled("] ", find_style));
+    } else {
+        spans.push(Span::styled(format!("[Find: {shown_query}] "), find_style));
     }
+    spans.push(Span::styled("[f]", cue_style));
+
     if !state.status_msg.is_empty() {
         spans.push(Span::styled(
             format!("  {}", state.status_msg),
@@ -476,9 +526,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
         "[Tab] Apps"
     };
     let mut lines = vec![line1];
-    if area.width < 106 {
+    if area.width < 118 {
         lines.push(Line::styled(
-            " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge",
+            " [↑↓] Move [Enter] Open [Esc] Up [i] Info [f] Search [d] Delete [p] Purge",
             Style::default().fg(theme.dim),
         ));
         lines.push(Line::styled(
@@ -488,7 +538,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
     } else {
         lines.push(Line::styled(
             format!(
-                " [↑↓] Move [Enter] Open [Esc] Up [i] Info [d] Delete [p] Purge {tab_hint} [z] Settings [?] Help [q] Quit"
+                " [↑↓] Move [Enter] Open [Esc] Up [i] Info [f] Search [d] Delete [p] Purge {tab_hint} [z] Settings [?] Help [q] Quit"
             ),
             Style::default().fg(theme.dim),
         ));
@@ -591,8 +641,15 @@ fn draw_popup(
                 help_pair(
                     "Tab / u",
                     "Switch Apps / Files",
-                    "~ / /",
-                    "Home dir / Filter",
+                    "~",
+                    "Jump to $HOME",
+                    theme,
+                ),
+                help_pair(
+                    "f / /",
+                    "Find / Search list",
+                    "Enter / Esc",
+                    "Lock / clear Find",
                     theme,
                 ),
                 Line::from(""),
@@ -623,8 +680,13 @@ fn draw_popup(
                     "Settings / Help",
                     theme,
                 ),
-                help_pair("B", "Toggle auto-backup", "b", "Open shell here", theme),
-                help_pair("r", "Rescan current view", "q", "Quit", theme),
+                help_pair(
+                    "B / b",
+                    "Auto-backup / Shell",
+                    "r / q",
+                    "Rescan / Quit",
+                    theme,
+                ),
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("   In Confirm:    ", key_style),
@@ -1191,6 +1253,7 @@ mod tests {
         assert!(apps_str.contains("--- Installed Apps "));
         assert!(!apps_str.contains("Orphan Residuals"));
         assert!(apps_str.contains("[i] Info"));
+        assert!(apps_str.contains("[f] Search"));
         assert!(apps_str.contains("[Tab] Files"));
         assert!(apps_str.contains("[d] Delete"));
         assert!(apps_str.contains("[z] Settings"));
@@ -1205,8 +1268,11 @@ mod tests {
             .expect(": [Tab] in header row") as u16;
         assert!(!buf[(tab_x, 0)].modifier.contains(Modifier::REVERSED));
 
+        let footer_top: String = (0..110).map(|x| buf[(x, 28)].symbol()).collect();
         let footer_row: String = (0..110).map(|x| buf[(x, 29)].symbol()).collect();
-        let info_x = footer_row.find("[i] Info").expect("[i] Info in footer") as u16;
+        let info_x = footer_top.find("[i] Info").expect("[i] Info in footer") as u16;
+        let search_x = footer_top.find("[f] Search").expect("[f] Search in footer") as u16;
+        assert!(info_x < search_x);
         let footer_tab_x = footer_row
             .find("[Tab] Files")
             .expect("[Tab] Files in footer") as u16;
@@ -1215,7 +1281,6 @@ mod tests {
             .expect("[z] Settings in footer") as u16;
         let help_x = footer_row.find("[?] Help").expect("[?] Help in footer") as u16;
         let quit_x = footer_row.find("[q] Quit").expect("[q] Quit in footer") as u16;
-        assert!(info_x < footer_tab_x);
         assert!(settings_x < help_x);
         assert!(help_x < quit_x);
 
@@ -1252,6 +1317,8 @@ mod tests {
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let help_str = format!("{:?}", term.backend().buffer());
         assert!(help_str.contains("retro-uninstaller keybinds"));
+        assert!(help_str.contains("Find / Search list"));
+        assert!(help_str.contains("Lock / clear Find"));
         assert!(help_str.contains("Info / owner & refs"));
         assert!(!help_str.contains("ncdu"));
         assert!(help_str.contains("In Confirm:"));
@@ -1266,15 +1333,93 @@ mod tests {
         assert!(narrow_help.contains("retro-uninstaller keybinds"));
         assert!(narrow_help.contains("Press Esc, Enter, q, or ? to close"));
 
-        // Narrow 80-column terminal keeps [i] Info, [Tab], [z] Settings, [?] Help, and [q] Quit visible
+        // Verify idle '[Find: ] [f]' renders, blinking '|' toggles without '_', and locked omits cursor
         st.popup = Popup::None;
+        st.filter_active = false;
+        st.filter_query.clear();
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let idle_str = format!("{:?}", narrow_term.backend().buffer());
+        assert!(idle_str.contains("[Find: ] [f]"));
+
+        st.filter_active = true;
+        st.filter_query = "disc".into();
+        st.search_cursor_on = true;
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let blink_on_row: String = (0..80)
+            .map(|x| narrow_term.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(blink_on_row.contains("[Find: disc|] [f]"));
+        assert!(!blink_on_row.contains('_'));
+
+        st.search_cursor_on = false;
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let blink_off_row: String = (0..80)
+            .map(|x| narrow_term.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(blink_off_row.contains("[Find: disc ] [f]"));
+        assert!(!blink_off_row.contains("disc|"));
+
+        st.filter_active = false;
         narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let narrow_str = format!("{:?}", narrow_term.backend().buffer());
+        assert!(narrow_str.contains("[Find: disc] [f]"));
         assert!(narrow_str.contains("[i] Info"));
+        assert!(narrow_str.contains("[f] Search"));
         assert!(narrow_str.contains("[Tab] Files"));
         assert!(narrow_str.contains("[z] Settings"));
         assert!(narrow_str.contains("[?] Help"));
         assert!(narrow_str.contains("[q] Quit"));
+
+        // Long paths truncate cleanly so '[Find: ] [f]' stays visible, and giant queries preserve tail + '|' + '[f]'
+        st.active_tab = ViewTab::Files;
+        st.fs_scanning = false;
+        st.scan_root = st
+            .paths
+            .home
+            .join("very/deeply/nested/workspace/project/subdirectory/that/keeps/going");
+        st.fs_tree = Some(FsNode {
+            name: "going".into(),
+            path: st.scan_root.clone(),
+            apparent_size: 0,
+            disk_usage: 0,
+            item_count: 1,
+            mtime_secs: 0,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![],
+        });
+        st.filter_query.clear();
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let long_path_row: String = (0..80)
+            .map(|x| narrow_term.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(long_path_row.contains("..."));
+        assert!(long_path_row.contains("[Find: ] [f]"));
+
+        st.filter_active = true;
+        st.search_cursor_on = true;
+        st.filter_query =
+            "super-long-search-query-that-exceeds-eighty-columns-easily-end-tail".into();
+        narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let long_query_row: String = (0..80)
+            .map(|x| narrow_term.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(long_query_row.contains("end-tail|] [f]"));
+
+        // Medium-narrow width (64 cols, between 58 and 73) gets 4 footer rows so bottom actions are not clipped
+        st.filter_active = false;
+        st.filter_query.clear();
+        let mid_backend = TestBackend::new(64, 16);
+        let mut mid_term = Terminal::new(mid_backend).unwrap();
+        mid_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let mid_str = format!("{:?}", mid_term.backend().buffer());
+        assert!(mid_str.contains("[Tab] Apps"));
+        assert!(mid_str.contains("[z] Settings"));
+        assert!(mid_str.contains("[?] Help"));
+        assert!(mid_str.contains("[q] Quit"));
     }
 
     #[test]

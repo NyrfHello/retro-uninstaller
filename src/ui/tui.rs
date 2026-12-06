@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backup;
 use crate::config::Config;
@@ -166,6 +166,7 @@ pub fn run_tui(
     let mut pending_app = initial_app_filter;
     let mut needs_redraw = true;
     let mut running = true;
+    let mut search_blink_at = Instant::now();
 
     while running {
         if let Some(ref rx) = fs_rx {
@@ -240,6 +241,11 @@ pub fn run_tui(
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
             needs_redraw = true;
         }
+        if state.filter_active && search_blink_at.elapsed() >= Duration::from_millis(500) {
+            state.search_cursor_on = !state.search_cursor_on;
+            search_blink_at = Instant::now();
+            needs_redraw = true;
+        }
 
         if needs_redraw {
             term.terminal
@@ -262,6 +268,9 @@ pub fn run_tui(
                     Event::Key(key) if should_process_key(key.kind) => {
                         let had_popup = !matches!(state.popup, Popup::None);
                         let eff = state.handle_key(key, guard);
+                        if state.filter_active {
+                            search_blink_at = Instant::now();
+                        }
                         needs_redraw = true;
                         let stop_drain = should_break_drain(&eff, had_popup, &state);
                         match eff {

@@ -245,6 +245,7 @@ pub struct TuiState {
     pub marked: BTreeSet<PathBuf>,
     pub filter_active: bool,
     pub filter_query: String,
+    pub search_cursor_on: bool,
     pub popup: Popup,
     pub status_msg: String,
     pub paths: SystemPaths,
@@ -289,6 +290,7 @@ impl TuiState {
             marked: BTreeSet::new(),
             filter_active: false,
             filter_query: String::new(),
+            search_cursor_on: true,
             popup: Popup::None,
             status_msg: String::new(),
             paths,
@@ -527,7 +529,10 @@ impl TuiState {
         filter_lower: &'a str,
     ) -> impl Iterator<Item = &'a AppFootprint> {
         apps.iter().filter(move |a| {
-            filter_lower.is_empty() || a.name.to_ascii_lowercase().contains(filter_lower)
+            filter_lower.is_empty()
+                || a.name.to_ascii_lowercase().contains(filter_lower)
+                || a.manager.to_ascii_lowercase().contains(filter_lower)
+                || (a.is_orphan && "orphan".contains(filter_lower))
         })
     }
 
@@ -822,11 +827,18 @@ impl TuiState {
                 let rows = self.visible_rows();
                 self.enter_selected(&rows)
             }
-            KeyCode::Left
-            | KeyCode::Char('h')
-            | KeyCode::Backspace
-            | KeyCode::Char('<')
-            | KeyCode::Esc => self.go_up(),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Char('<') => {
+                self.go_up()
+            }
+            KeyCode::Esc => {
+                if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.clamp_cursor();
+                    TuiEffect::None
+                } else {
+                    self.go_up()
+                }
+            }
             KeyCode::Char('~') => {
                 self.apps_return_root = None;
                 self.active_tab = ViewTab::Files;
@@ -840,8 +852,9 @@ impl TuiState {
                 self.fs_scanning = true;
                 TuiEffect::StartFsScan(self.scan_root.clone())
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('f') | KeyCode::Char('/') => {
                 self.filter_active = true;
+                self.search_cursor_on = true;
                 TuiEffect::None
             }
             KeyCode::Char('s') => {
@@ -1121,6 +1134,7 @@ impl TuiState {
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> TuiEffect {
+        self.search_cursor_on = true;
         match key.code {
             KeyCode::Esc => {
                 self.filter_query.clear();
@@ -1135,7 +1149,11 @@ impl TuiState {
                 self.filter_query.pop();
                 self.clamp_cursor();
             }
-            KeyCode::Char(ch) => {
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.filter_query.push(ch);
                 self.clamp_cursor();
             }
@@ -2419,5 +2437,136 @@ mod tests {
             .unwrap();
         let link_eff = st.handle_key(key(KeyCode::Char('i')), &guard);
         assert!(matches!(link_eff, TuiEffect::InspectPathOwner(p) if p == link_bin));
+    }
+
+    #[test]
+    fn f_activates_search_filters_files_and_apps_and_esc_clears_before_going_up() {
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.home.join("work");
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.fs_tree = Some(sample_tree(&root));
+
+        // Enter subdir 'sub' then trigger search via 'f'
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.fs_trail, vec![root.join("sub")]);
+
+        st.search_cursor_on = false;
+        st.handle_key(key(KeyCode::Char('f')), &guard);
+        assert!(st.filter_active);
+        assert!(st.search_cursor_on);
+
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &guard,
+        );
+        assert!(st.filter_query.is_empty());
+
+        st.search_cursor_on = false;
+        for ch in "inny".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert!(st.search_cursor_on);
+        assert_eq!(st.filter_query, "inny");
+        assert_eq!(st.visible_row_count(), 1); // only Parent row
+
+        st.handle_key(key(KeyCode::Backspace), &guard);
+        st.handle_key(key(KeyCode::Char('e')), &guard);
+        st.handle_key(key(KeyCode::Char('r')), &guard);
+        assert_eq!(st.filter_query, "inner");
+        assert_eq!(st.visible_row_count(), 2); // Parent + inner.bin
+
+        // Enter commits search while staying filtered; first Esc clears search without leaving subdir
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert!(!st.filter_active);
+        assert_eq!(st.filter_query, "inner");
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(st.filter_query.is_empty());
+        assert_eq!(st.fs_trail, vec![root.join("sub")]);
+
+        // Second Esc goes up to parent now that search query is clear
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(st.fs_trail.is_empty());
+
+        // Switching to Apps: 'f' / '/' searches by app name, manager, or is_orphan flag and filters artifacts inside app
+        st.active_tab = ViewTab::Apps;
+        st.apps_scanning = false;
+        st.apps_loaded = true;
+        st.apps = vec![
+            AppFootprint {
+                name: "discord".into(),
+                manager: "flatpak".into(),
+                is_orphan: false,
+                packages: vec![],
+                artifacts: vec![
+                    Artifact {
+                        category: ArtifactCategory::Config,
+                        path: paths.config_dir.join("discord"),
+                        size_bytes: 50,
+                        reason: "cfg".into(),
+                    },
+                    Artifact {
+                        category: ArtifactCategory::Cache,
+                        path: paths.cache_dir.join("discord"),
+                        size_bytes: 50,
+                        reason: "cache".into(),
+                    },
+                ],
+                total_bytes: 100,
+            },
+            AppFootprint {
+                name: "ghost-app".into(),
+                manager: "apt".into(),
+                is_orphan: true,
+                packages: vec![],
+                artifacts: vec![],
+                total_bytes: 50,
+            },
+        ];
+
+        st.handle_key(key(KeyCode::Char('f')), &guard);
+        for ch in "flat".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert_eq!(st.visible_row_count(), 1);
+        assert!(matches!(
+            &st.visible_rows()[0],
+            DisplayRow::App { name, .. } if name == "discord"
+        ));
+
+        // '/' alias activates search and 'orphan' matches is_orphan=true regardless of manager label
+        st.handle_key(key(KeyCode::Esc), &guard);
+        st.handle_key(key(KeyCode::Char('/')), &guard);
+        assert!(st.filter_active);
+        for ch in "orphan".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert_eq!(st.visible_row_count(), 1);
+        assert!(matches!(
+            &st.visible_rows()[0],
+            DisplayRow::App { name, .. } if name == "ghost-app"
+        ));
+
+        // Inside Apps / discord, 'f' filters AppArtifact paths
+        st.handle_key(key(KeyCode::Esc), &guard);
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.selected_app_name.as_deref(), Some("discord"));
+        st.handle_key(key(KeyCode::Char('f')), &guard);
+        for ch in "cache".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert_eq!(st.visible_row_count(), 2); // Parent + cache artifact
+        assert!(matches!(
+            &st.visible_rows()[1],
+            DisplayRow::AppArtifact {
+                category: ArtifactCategory::Cache,
+                ..
+            }
+        ));
     }
 }
