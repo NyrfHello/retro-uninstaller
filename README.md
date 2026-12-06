@@ -36,17 +36,7 @@ Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `s
 
 ### Interactive TUI (`retro-uninstaller` / `retro-uninstaller ~`)
 
-```text
- retro-uninstaller v0.1.0  Apps  [Files] : [Tab] | Sort: Size ↓ | Disk | Backup: ON
- --- /home/user/.cache  [Find: ] [f] ------------------------------------------------------
-   4.5 GB [##########]  74.2%    1842  /lutris [cache]
-   1.1 GB [##        ]  18.1%     412  /mesa_shader_cache [cache]
- 298.4 MB [#         ]   4.9%      96  /discord [cache]
-  42.0 MB [          ]   0.7%      15  /thumbnails [cache]
- ---------------------------------------------------------------------------------------
- Disk usage: 6.06 GB  Apparent: 5.98 GB  Items: 2410  Marked: 0
- [↑↓] Move [Enter] Open [Esc] Up [i] Info [f] Search [d] Delete [p] Purge [Tab] Apps [z] Settings [?] Help [q] Quit
-```
+<img width="1213" height="297" alt="image" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
 ### Deep Residual Purge (`retro-uninstaller purge discord`)
 
@@ -87,8 +77,10 @@ Target: discord (Detected via flatpak, pacman)
 
 ## Key Features
 
-- **Interactive Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and single-key navigation.
 - **Installed Apps & Orphan Residuals Default View:** Launching `retro-uninstaller` opens directly on the **Apps** tab sorted by total footprint so you can inspect or purge installed apps and orphans right away (`p` defaults to files-only removal; press `m` in the confirmation modal to also run the package manager and `k` to stop running processes first), or press `Tab` to jump into the disk explorer.
+- **Interactive Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and single-key navigation.
+<img width="1213" height="297" alt="image" src="https://github.com/user-attachments/assets/2da81d7e-f41e-45ba-a033-8b029c82ece7" />
+
 - **Multi-Backend Package Detection:** Integrates with `pacman` (`-Qi`, `-Qlq`, `-Qs`, `-Rsp` preview, `sudo pacman -Rns`), `apt`, `dnf`, `zypper`, `flatpak` (`uninstall --delete-data`), `snap`, `$PATH` executables (`which -a`), and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `~/Downloads/*.AppImage`, `/opt`, and `/usr/local/bin`.
 - **Six-Layer Deep Residual & Reference Cleanup:** Stops running processes (`pgrep` / `SIGTERM`), previews dependencies, removes `$XDG_CONFIG_HOME`, `<app>rc`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` (including AUR `~/.cache/yay` / `~/.cache/paru/clone` and Fish completions), `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and `~/.config/autostart` entries, icons, `systemd` user units, audits `~/.config/mimeapps.list` and shell/Hyprland dotfile references, and runs a post-purge verification pass.
 - **System Health Diagnostics (`scan`):** Detects orphaned app directories, broken launchers in `~/.local/share/applications` and `~/.config/autostart` (including uninstalled Flatpak launchers and quoted `Exec=` paths), dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`).
@@ -124,7 +116,7 @@ Target: discord (Detected via flatpak, pacman)
 curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
 ```
 
-Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release—or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
+Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
 
 * **Update:** Re-run the same `curl` command above (outside a local git checkout).
 * **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
