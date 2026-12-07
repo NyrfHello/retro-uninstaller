@@ -4,7 +4,7 @@
 
 ---
 
-**Find forgotten, space-hogging apps across Linux (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, AppImages) and remove them cleanly with `.tar.gz` rollback.**
+**A Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
 
 <!-- [![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml) -->
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -17,12 +17,12 @@
 
 ## Overview
 
-Over time, Linux systems accumulate old AppImages in `~/Downloads`, forgotten Flatpaks/Snaps, unused native packages, and gigabytes of leftover configs and caches across `$HOME` even after running `pacman -Rns` or `apt remove`.
+When your Linux disk fills up, finding where heavy apps are hiding across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt` usually means diving into nested folders in `ncdu` or guessing package names one by one.
 
-`retro-uninstaller` pairs two workflows in a single lightweight Rust binary, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
+`retro-uninstaller` puts everything in one size-sorted **App List** first, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
 
-1. **Locate Forgotten Apps & Leftovers (Interactive TUI):** Launches directly into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages, Flatpaks, Snaps, standalone binaries/AppImages, and orphan `$HOME` folders so you can spot what you forgot you installed and clear it out. Press `Tab` anytime for an `ncdu`-style disk explorer with live progress, hardlink deduplication, and cache trimming.
-2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, flags broken `.desktop` launchers and dead symlinks, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
+1. **Instant App & Junk List (Interactive TUI):** Launches straight into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpaks, Snaps, standalone binaries/AppImages, and orphaned `$HOME` junk folders, so you never have to dig through nested directories just to locate heavy apps. Press `Tab` whenever you want a full `ncdu`-style folder explorer.
+2. **App Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes packages via your system package manager, cleans out leftover configs, caches, sandboxes, broken `.desktop` launchers, and `systemd` user units, and saves a `.tar.gz` rollback archive before deletion.
 
 Want to test it risk-free first? `--dry-run` never modifies disk:
 
@@ -37,9 +37,9 @@ retro-uninstaller purge discord --dry-run -t   # preview exact residual tree bef
 
 | Capability | `retro-uninstaller` | `ncdu` / `dust` | `pacman -Rns` / `apt purge` | `BleachBit` |
 | :--- | :--- | :--- | :--- | :--- |
-| Inventory installed apps + orphans by footprint | Yes (native, Flatpak, Snap, AppImage, `$HOME`) | Directories/files only | Native system packages only | Predefined cleaner list |
-| Interactive disk explorer TUI | Yes (`Tab` view) | Yes | No | No |
-| Clean `$HOME` configs, caches, `.desktop` & `systemd` units | Yes | Manual `rm` only | No (leaves `$HOME` untouched) | Caches/logs (not an app uninstaller) |
+| Find heavy apps without diving through nested folders | Yes (unified App List sorted largest-first) | No (drill directory by directory) | Flat package names only (ignores `$HOME` & AppImages) | Predefined cleaner list only |
+| Interactive folder disk explorer TUI | Yes (`Tab` view) | Yes | No | No |
+| Uninstall apps + clean `$HOME` junk (`.config`, `.cache`, `.desktop`, `systemd`) | Yes | Manual `rm` only | System files only (leaves `$HOME` untouched) | Caches/logs (not an app uninstaller) |
 | Automatic `.tar.gz` rollback (`restore`) | Yes | No | No `$HOME` rollback | No |
 
 ---
