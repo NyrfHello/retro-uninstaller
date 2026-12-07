@@ -101,13 +101,37 @@ pub enum Command {
         /// Optional package/app filter to clean caches for
         target: Option<String>,
     },
-    /// Restore purged files from a previous rollback archive
+    /// Restore purged files from a previous rollback archive (or list stored backups)
     Restore {
-        /// Path to rollback .tar.gz archive
-        file: PathBuf,
+        /// Path or filename of rollback .tar.gz archive
+        #[arg(required_unless_present = "list")]
+        file: Option<PathBuf>,
+        /// List available rollback archives in the backup directory
+        #[arg(short = 'l', long = "list")]
+        list: bool,
+    },
+    /// List or prune stored .tar.gz rollback archives
+    Backups {
+        #[command(subcommand)]
+        action: Option<BackupsAction>,
     },
     /// Print retro-uninstaller version details
     Version,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BackupsAction {
+    /// List stored rollback archives and total backup storage size
+    List,
+    /// Remove older rollback archives to reclaim disk space
+    Prune {
+        /// Keep at least this many newest rollback archives (defaults to 5 if --older-than is unset)
+        #[arg(long = "keep")]
+        keep: Option<usize>,
+        /// Only prune archives older than this many days
+        #[arg(long = "older-than")]
+        older_than: Option<u64>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -173,6 +197,38 @@ mod tests {
         assert!(matches!(
             tui_cli.command,
             Some(Command::Tui { target: Some(t) }) if t == "/tmp"
+        ));
+    }
+
+    #[test]
+    fn parses_restore_list_and_backups_prune_flags() {
+        let list_cli = Cli::try_parse_from(["retro-uninstaller", "restore", "--list"]).unwrap();
+        assert!(matches!(
+            list_cli.command,
+            Some(Command::Restore {
+                file: None,
+                list: true
+            })
+        ));
+
+        let prune_cli = Cli::try_parse_from([
+            "retro-uninstaller",
+            "backups",
+            "prune",
+            "--keep",
+            "3",
+            "--older-than",
+            "14",
+        ])
+        .unwrap();
+        assert!(matches!(
+            prune_cli.command,
+            Some(Command::Backups {
+                action: Some(BackupsAction::Prune {
+                    keep: Some(3),
+                    older_than: Some(14)
+                })
+            })
         ));
     }
 }

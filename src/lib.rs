@@ -113,7 +113,10 @@ pub fn run_with_io<R: BufRead, W: Write>(
         Some(Command::Tree { target, ascii }) => commands::tree::execute(&target, ascii, &mut ctx),
         Some(Command::Scan { orphans }) => commands::scan::execute(orphans, &mut ctx),
         Some(Command::Clean { target }) => commands::clean::execute(target.as_deref(), &mut ctx),
-        Some(Command::Restore { file }) => commands::restore::execute(&file, &mut ctx),
+        Some(Command::Restore { file, list }) => {
+            commands::restore::execute(file.as_deref(), list, &mut ctx)
+        }
+        Some(Command::Backups { action }) => backup::execute_backups_cmd(action, &mut ctx),
         Some(Command::Version) => commands::version::execute(&mut ctx),
     }
 }
