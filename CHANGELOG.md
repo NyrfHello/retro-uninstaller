@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Desktop `.desktop` parser now respects `NoDisplay`/`Hidden`, `env -u`/`--unset`, and `flatpak run` flag arguments, while ignoring generic reverse-DNS tails (such as `.desktop`).
 
 ### Fixed & Security
+- Upgraded `ratatui` to `0.30` (updating transitive `lru` to `0.18.5` to address the `lru` Stacked Borrows advisory; raises MSRV to Rust `1.88`) and scoped `.github/workflows/ci.yml` permissions to `contents: read`.
 - Hardened `SafetyGuard::validate_package_query` to reject leading-dash flags (`-V`, `-rf`), fixed rooted path normalization in `normalize_lexical` so `/../etc/ssh` cannot escape validation, and enforced `protected_roots_only` and un-normalizable target rejection in `check_symlink_target`.
 - Added regression tests covering batch sizing, alias/WMClass bridging, multi-manager purge state, `restore --list` / `backups prune`, and over-escaped symlink blocking.
 

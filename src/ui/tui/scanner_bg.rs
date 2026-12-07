@@ -98,7 +98,7 @@ struct WalkCtx<'a> {
 impl WalkCtx<'_> {
     fn maybe_emit(&mut self, force: bool, path: &Path) {
         if force
-            || self.progress.items_scanned % 128 == 0
+            || self.progress.items_scanned.is_multiple_of(128)
             || self.last_emit.elapsed().as_millis() >= 40
         {
             self.progress.current_path = path.to_path_buf();

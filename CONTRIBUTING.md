@@ -4,7 +4,7 @@ Thanks for checking out `retro-uninstaller`! Pull requests of any size (new pack
 
 ## Development Setup
 
-Requirements: Linux (`x86_64` or `aarch64`) and Rust `1.85+` (matching `rust-toolchain.toml`).
+Requirements: Linux (`x86_64` or `aarch64`) and Rust `1.88+` (matching `rust-toolchain.toml`).
 
 ```bash
 git clone https://github.com/NyrfHello/retro-uninstaller.git
