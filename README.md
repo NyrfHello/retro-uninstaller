@@ -13,7 +13,7 @@
   \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
 ```
 
-**Like Revo Uninstaller + `ncdu` for Linux terminals — a fast disk explorer and deep residual-hunting uninstaller written in Rust.**
+**Like Revo Uninstaller + `ncdu` for Linux terminals: a fast disk explorer and deep residual-hunting uninstaller written in Rust.**
 
 [![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -334,7 +334,7 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 
 ## Contributing
 
-Contributions are welcome—especially new [`PackageManager`](src/pkgmanager.rs) backends (`xbps`, `apk`, `nix`), residual scanners, distro packaging (`PKGBUILD`, `.deb`, `.rpm`), and tests!
+Contributions are welcome, especially new [`PackageManager`](src/pkgmanager.rs) backends (`xbps`, `apk`, `nix`), residual scanners, distro packaging (`PKGBUILD`, `.deb`, `.rpm`), and tests!
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase guide and how to add & unit-test a backend without needing that distro installed. Before opening a pull request:
 

@@ -1,6 +1,6 @@
 # Contributing to `retro-uninstaller`
 
-Thanks for checking out `retro-uninstaller`! Pull requests of any size—new package backends, residual scanners, packaging scripts, bug fixes, tests, or documentation improvements—are very welcome.
+Thanks for checking out `retro-uninstaller`! Pull requests of any size (new package backends, residual scanners, packaging scripts, bug fixes, tests, or documentation improvements) are very welcome.
 
 ## Development Setup
 
@@ -31,7 +31,7 @@ make build  # build target/release/retro-uninstaller
 
 You **do not** need to run a target distribution to implement or test a new backend (`xbps`, `apk`, `nix`, `emerge`, etc.):
 
-1. Create `src/pkgmanager/<name>.rs` and implement `PackageManager` (`src/pkgmanager.rs`) — see `src/pkgmanager/zypper.rs` for a compact ~45-line example.
+1. Create `src/pkgmanager/<name>.rs` and implement `PackageManager` (`src/pkgmanager.rs`); see `src/pkgmanager/zypper.rs` for a compact ~45-line example.
 2. All external process checks and executions go through `&dyn CommandRunner`, so your backend stays unit-testable with a mock `CommandRunner`.
 3. Register the module and add it to `all_managers()` in `src/pkgmanager.rs`.
 4. Add unit tests covering `is_available`, `find_package`, `list_installed_names`, `list_orphans` (if supported), and `uninstall` (including `dry_run = true`).
