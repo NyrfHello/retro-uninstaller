@@ -2,7 +2,7 @@
 name = "retro-uninstaller"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 description = "Linux app uninstaller and junk-file remover with a size-sorted App List and DiskTree TUI"
 repository = "https://github.com/NyrfHello/retro-uninstaller"
@@ -15,7 +15,7 @@ categories = ["command-line-utilities", "filesystem"]
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 flate2 = "1.1"
-ratatui = "0.29"
+ratatui = "0.30"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tar = "0.4"

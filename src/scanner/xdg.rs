@@ -149,19 +149,17 @@ pub(crate) fn scan_residuals(
         "XDG state directory",
     );
 
-    if deep {
-        if let Ok(entries) = std::fs::read_dir(&paths.home) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(stripped) = name.strip_prefix('.') {
-                    let stripped_rc = stripped.strip_suffix("rc").unwrap_or(stripped);
-                    if query.matches_name(stripped) || query.matches_name(stripped_rc) {
-                        collector.push(
-                            ArtifactCategory::Dotfile,
-                            entry.path(),
-                            "Deep scan home dotfile",
-                        );
-                    }
+    if deep && let Ok(entries) = std::fs::read_dir(&paths.home) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stripped) = name.strip_prefix('.') {
+                let stripped_rc = stripped.strip_suffix("rc").unwrap_or(stripped);
+                if query.matches_name(stripped) || query.matches_name(stripped_rc) {
+                    collector.push(
+                        ArtifactCategory::Dotfile,
+                        entry.path(),
+                        "Deep scan home dotfile",
+                    );
                 }
             }
         }

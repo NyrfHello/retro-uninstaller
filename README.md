@@ -9,7 +9,7 @@
 [![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
-[![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+[![Rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
 
 <img width="1213" height="297" alt="retro-uninstaller TUI preview" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
@@ -116,7 +116,7 @@ Target: discord (Detected via flatpak, pacman)
 ### Prerequisites
 
 - Linux (`x86_64` or `aarch64`)
-- Rust `1.85+` and `cargo` (only needed when building from source or when no prebuilt release tarball matches)
+- Rust `1.88+` and `cargo` (only needed when building from source or when no prebuilt release tarball matches)
 
 ### Prebuilt Binary / Automated Install Script
 
