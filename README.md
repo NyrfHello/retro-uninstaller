@@ -4,7 +4,7 @@
 
 ---
 
-**A Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
+**An advanced Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
 
 <!-- [![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml) -->
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -17,11 +17,11 @@
 
 ## Overview
 
-When your Linux disk fills up, finding where heavy apps are hiding across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt` usually means diving into nested folders in `ncdu` or guessing package names one by one.
+When your Linux disk fills up, finding where heavy apps are hiding across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt` usually means diving into nested folders or guessing package names one by one.
 
 `retro-uninstaller` puts everything in one size-sorted **App List** first, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
 
-1. **Instant App & Junk List (Interactive TUI):** Launches straight into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpaks, Snaps, standalone binaries/AppImages, and orphaned `$HOME` junk folders, so you never have to dig through nested directories just to locate heavy apps. Press `Tab` whenever you want a full `ncdu`-style folder explorer.
+1. **Instant App List (Interactive TUI):** Launches straight into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpaks, Snaps, standalone binaries/AppImages, and orphaned `$HOME` junk folders, so you never have to dig through nested directories just to locate heavy apps. Press `Tab` whenever you want a full `ncdu`-style folder explorer.
 2. **App Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes packages via your system package manager, cleans out leftover configs, caches, sandboxes, broken `.desktop` launchers, and `systemd` user units, and saves a `.tar.gz` rollback archive before deletion.
 
 Want to test it risk-free first? `--dry-run` never modifies disk:
@@ -118,7 +118,24 @@ Target: discord (Detected via flatpak, pacman)
 - Linux (`x86_64` or `aarch64`)
 - Rust `1.85+` and `cargo` (only needed when building from source or when no prebuilt release tarball matches)
 
-### Build and Install with Cargo (Recommended if you have Rust)
+### Prebuilt Binary / Automated Install Script
+
+Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release (or builds from source if no release tarball matches). Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh -o install.sh
+less install.sh   # inspect before running
+bash install.sh
+```
+
+* **Update:** Re-run `install.sh` outside a local git checkout.
+* **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
+* **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
+  ```bash
+  rm -f ~/.local/bin/retro-uninstaller   # or: sudo rm -f /usr/local/bin/retro-uninstaller
+  ```
+
+### Build and Install from Source (Cargo)
 
 ```bash
 cargo install --git https://github.com/NyrfHello/retro-uninstaller
@@ -137,23 +154,6 @@ This installs the binary to `~/.cargo/bin/retro-uninstaller`. To uninstall later
 ```bash
 cargo uninstall retro-uninstaller
 ```
-
-### Prebuilt Binary / Automated Install Script
-
-Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release (or builds from source if no release tarball matches). Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh -o install.sh
-less install.sh   # inspect before running
-bash install.sh
-```
-
-* **Update:** Re-run `install.sh` outside a local git checkout.
-* **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
-* **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
-  ```bash
-  rm -f ~/.local/bin/retro-uninstaller   # or: sudo rm -f /usr/local/bin/retro-uninstaller
-  ```
 
 ### Using Make
 
