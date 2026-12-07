@@ -22,8 +22,8 @@ make build  # build target/release/retro-uninstaller
 | `src/pkgmanager.rs`, `src/pkgmanager/` | `PackageManager` trait, mockable `CommandRunner`, and distro/sandbox backends (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, `standalone`) |
 | `src/scanner.rs`, `src/scanner/` | Residual and health scanners (`xdg`, `sandbox`, `system`, `desktop`, `systemd`, `references`, `reverse`) |
 | `src/safety.rs` | `SafetyGuard` path validation, root/subtree lockouts, and symlink-safe deletion |
-| `src/backup.rs` | `.tar.gz` rollback archive creation and Zip-Slip-safe restoration |
-| `src/commands/` | CLI subcommands (`tui`, `purge`, `tree`, `scan`, `clean`, `restore`, `version`) |
+| `src/backup.rs` | `.tar.gz` rollback archive creation, listing/pruning (`backups`), and Zip-Slip-safe restoration |
+| `src/commands/` | CLI subcommands (`tui`, `purge`, `tree`, `scan`, `clean`, `restore`, `backups`, `version`) |
 | `src/ui/tui.rs`, `src/ui/tui/` | Interactive `ratatui` TUI (Apps & Files views, key handling, background scanning) |
 | `tests/cli.rs`, `tests/purge.rs` | End-to-end integration tests with isolated temp `$HOME` fixtures |
 
@@ -34,11 +34,11 @@ You **do not** need to run a target distribution to implement or test a new back
 1. Create `src/pkgmanager/<name>.rs` and implement `PackageManager` (`src/pkgmanager.rs`); see `src/pkgmanager/zypper.rs` for a compact ~45-line example.
 2. All external process checks and executions go through `&dyn CommandRunner`, so your backend stays unit-testable with a mock `CommandRunner`.
 3. Register the module and add it to `all_managers()` in `src/pkgmanager.rs`.
-4. Add unit tests covering `is_available`, `find_package`, `list_installed_names`, `list_orphans` (if supported), and `uninstall` (including `dry_run = true`).
+4. Add unit tests covering `is_available`, `find_package`, `list_installed_names`, `list_orphans` (if supported), `installed_size_bytes` (where exposed), and `uninstall` (including `dry_run = true`).
 
 ## Adding a Residual Scanner
 
-1. Add or extend a module under `src/scanner/` and wire it into `scan_package_residuals()` (or `scan_system_health()`) in `src/scanner.rs`.
+1. Add or extend a module under `src/scanner/` and wire it into `scan_package_residuals()` / `scan_package_residuals_with_index()` (or `scan_system_health()`) in `src/scanner.rs`.
 2. Push discovered paths through `ScanCollector::push(...)` with the matching `ArtifactCategory` and a clear reason string. `ScanCollector` handles deduplication and enforces `SafetyGuard::check_deletable`.
 3. Never delete or modify files directly inside scanners or `--dry-run` paths.
 4. Add targeted tests in `src/scanner.rs` (unit tests) or `tests/purge.rs` using `tempfile::TempDir`.

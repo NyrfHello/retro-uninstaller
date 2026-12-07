@@ -85,14 +85,14 @@ Target: discord (Detected via flatpak, pacman)
 
 ## Key Features
 
-- **Installed Apps & Orphan Residuals Default View:** Launching `retro-uninstaller` opens directly on the **Apps** tab sorted by total footprint so you can inspect or purge installed apps and orphans right away (`p` defaults to files-only removal; press `m` in the confirmation modal to also run the package manager and `k` to stop running processes first), or press `Tab` to jump into the disk explorer.
+- **Installed Apps & Orphan Residuals Default View:** Launching `retro-uninstaller` opens directly on the **Apps** tab sorted by combined footprint (installed system package size + `$HOME` residuals) across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpak, Snap, standalone binaries/AppImages, `.desktop` applications, `custom_scan_dirs`, and orphan folders (`p` opens **Clean App Files** for files-only removal or **Purge Application** when `m` is toggled to also uninstall the package, and `k` stops running processes first), or press `Tab` to jump into the disk explorer.
 - **Interactive Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and single-key navigation.
 <img width="1213" height="297" alt="image" src="https://github.com/user-attachments/assets/2da81d7e-f41e-45ba-a033-8b029c82ece7" />
 
 - **Multi-Backend Package Detection:** Integrates with `pacman` (`-Qi`, `-Qlq`, `-Qs`, `-Rsp` preview, `sudo pacman -Rns`), `apt`, `dnf`, `zypper`, `flatpak` (`uninstall --delete-data`), `snap`, `$PATH` executables (`which -a`), and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `~/Downloads/*.AppImage`, `/opt`, and `/usr/local/bin`.
 - **Six-Layer Deep Residual & Reference Cleanup:** Stops running processes (`pgrep` / `SIGTERM`), previews dependencies, removes `$XDG_CONFIG_HOME`, `<app>rc`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` (including AUR `~/.cache/yay` / `~/.cache/paru/clone` and Fish completions), `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and `~/.config/autostart` entries, icons, `systemd` user units, audits `~/.config/mimeapps.list` and shell/Hyprland dotfile references, and runs a post-purge verification pass.
 - **System Health Diagnostics (`scan`):** Detects orphaned app directories, broken launchers in `~/.local/share/applications` and `~/.config/autostart` (including uninstalled Flatpak launchers and quoted `Exec=` paths), dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`).
-- **Safety & Rollback Engine:** Locks critical OS roots (`/`, `/etc`, `/var`, `/usr`, `/home`, etc.), core `/etc` & `/var/lib/*` subtrees, and custom `[safelist].protected` entries while leaving `/home` containers unprotected by default, prevents accidental cache-trim or self-backup loops on `~/.cache/retro-uninstaller`, and creates `.tar.gz` rollback archives restorable via `retro-uninstaller restore <archive>`.
+- **Safety & Rollback Engine:** Locks critical OS roots (`/`, `/etc`, `/var`, `/usr`, `/home`, etc.), core `/etc` & `/var/lib/*` subtrees, and custom `[safelist].protected` entries while leaving `/home` containers unprotected by default, rejects leading-dash queries and over-escaped symlinks, prevents accidental cache-trim or self-backup loops on `~/.cache/retro-uninstaller`, and creates `.tar.gz` rollback archives manageable via `restore --list`, `restore <file>`, and `backups prune`.
 
 ---
 
@@ -189,8 +189,10 @@ retro-uninstaller scan --orphans
 # Clean user application caches (retro-uninstaller backups are always preserved)
 retro-uninstaller clean
 
-# Restore files from a rollback archive
+# List, restore, or prune rollback archives
+retro-uninstaller restore --list
 retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.tar.gz
+retro-uninstaller backups prune --keep 5 --dry-run
 
 ```
 
@@ -234,7 +236,7 @@ retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.
 | `d` | Delete selected or marked items (safety-checked confirmation) |
 | `T` | Trim cache directories under current view |
 | `p` | Open app purge modal (`m` toggles pkg manager, `k` stops running processes, `b` toggles backup) |
-| `z` | Open Settings menu (backups, theme, CLI prompt defaults, display toggles, auto-saves to `config.toml`) |
+| `z` | Open Settings menu (backups + storage summary, theme, CLI prompt defaults, display toggles, auto-saves to `config.toml`) |
 | `B` | Toggle automatic `.tar.gz` rollback backup before deletion |
 | `r` | Rescan current directory or app list |
 | `i` | Show metadata and safelist status modal |
@@ -255,7 +257,8 @@ Commands:
   tree <pkg|path>   Render an interactive DiskTree (TUI in TTY, ASCII with --ascii/--dry-run)
   scan              Scan system for orphaned residuals, broken launchers, and dead links
   clean [target]    Clean user application cache directories
-  restore <file>    Restore purged files from a .tar.gz rollback archive
+  restore [file]    Restore purged files from a .tar.gz rollback archive (or --list)
+  backups [cmd]     List or prune stored .tar.gz rollback archives
   version           Print version, platform, and detected package backends
 
 Options:
@@ -272,9 +275,11 @@ Options:
   -V, --version           Print version
 
 Command-Specific Flags:
-  purge --skip-native     Skip system package manager removal and scan residuals only
-  tree  --ascii           Force static ASCII output with text prompt instead of TUI
-  scan  --orphans         Limit output to orphaned residuals and unused package dependencies
+  purge   --skip-native     Skip system package manager removal and scan residuals only
+  tree    --ascii           Force static ASCII output with text prompt instead of TUI
+  scan    --orphans         Limit output to orphaned residuals and unused package dependencies
+  restore --list            List stored rollback archives in the backup directory
+  backups prune             Remove old rollback archives (--keep <N>, --older-than <DAYS>)
 ```
 
 ---
@@ -314,7 +319,7 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 
 - **Critical Root Lockout:** System roots (`/`, `/etc`, `/var`, `/opt`, `/usr`, `/usr/local`, `/home`, `/root`, `/tmp`) cannot be deleted directly.
 - **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/retro-uninstaller/backups`, deleting `~/.cache` itself also removes those stored backups.
-- **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, ancestor symlink escapes are resolved, `..` traversal and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip and intra-archive symlink traversal before writing (including in `--dry-run`).
+- **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, rooted and relative ancestor symlink escapes (`/../...`) are normalized and checked against protected roots and subtrees, `..` traversal, leading-dash flags, and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip and intra-archive symlink traversal before writing (including in `--dry-run`).
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and supported versions.
 
