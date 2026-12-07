@@ -78,7 +78,7 @@ jobs:
           cat *.sha256 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/retro-uninstaller-linux-x86_64.tar.gz
