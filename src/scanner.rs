@@ -8,6 +8,7 @@ pub mod xdg;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use crate::config::Config;
 use crate::disktree::size::path_size;
@@ -15,7 +16,7 @@ use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
     CommandRunner, InstalledPackage, collect_installed_identifiers, collect_manager_orphans,
-    is_reverse_dns,
+    reverse_dns_app_token,
 };
 use crate::safety::SafetyGuard;
 
@@ -86,11 +87,8 @@ impl ScanQuery {
             return;
         }
         set.insert(lower.clone());
-        if is_reverse_dns(&lower)
-            && let Some(last) = lower.rsplit('.').next()
-            && last.len() >= 2
-        {
-            set.insert(last.to_string());
+        if let Some(tok) = reverse_dns_app_token(&lower) {
+            set.insert(tok.to_string());
         }
     }
 
@@ -113,13 +111,9 @@ impl ScanQuery {
             }
         }
 
-        let last_seg = if is_reverse_dns(&norm) {
-            norm.rsplit('.').next().unwrap_or(&norm)
-        } else {
-            &norm
-        };
+        let rdns_tok = reverse_dns_app_token(&norm);
         for term in &self.terms {
-            if norm == *term || last_seg == *term {
+            if norm == *term || rdns_tok == Some(term.as_str()) {
                 return true;
             }
             for sep in ['-', '_', '.'] {
@@ -223,6 +217,39 @@ pub(crate) fn scan_dir_matches(
             collector.push(category, entry.path(), reason);
         }
     }
+}
+
+pub(crate) struct ResidualIndex {
+    desktop: desktop::DesktopIndex,
+    systemd: systemd::SystemdIndex,
+}
+
+impl ResidualIndex {
+    pub(crate) fn build(paths: &SystemPaths, cancel: &AtomicBool) -> Self {
+        Self {
+            desktop: desktop::DesktopIndex::build(paths, cancel),
+            systemd: systemd::SystemdIndex::build(paths, cancel),
+        }
+    }
+}
+
+pub(crate) fn scan_package_residuals_with_index(
+    query: &ScanQuery,
+    index: &ResidualIndex,
+    paths: &SystemPaths,
+    config: &Config,
+    guard: &SafetyGuard,
+    deep: bool,
+) -> Result<ScanResult> {
+    let mut collector = ScanCollector::new(guard);
+
+    xdg::scan_residuals(query, paths, config, deep, &mut collector);
+    sandbox::scan_residuals(query, paths, &mut collector);
+    system::scan_residuals(query, paths, &mut collector);
+    index.desktop.scan(query, &mut collector);
+    index.systemd.scan(query, &mut collector);
+
+    Ok(collector.finish())
 }
 
 pub fn scan_package_residuals(
@@ -361,6 +388,7 @@ mod tests {
             extra_identifiers: vec!["com.discordapp.Discord".into()],
             uninstall_cmd: vec![],
             standalone_paths: vec![],
+            installed_size_bytes: 0,
         };
         let query = ScanQuery::from_packages("discord", &[pkg]);
 
@@ -576,6 +604,84 @@ mod tests {
                 .orphan_residuals
                 .iter()
                 .any(|a| a.path.ends_with("yay") || a.path.ends_with("paru"))
+        );
+    }
+
+    #[test]
+    fn generic_rdns_tail_does_not_match_desktop_directories_and_flags_broken_flatpak_with_args() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        std::fs::create_dir_all(paths.data_dir.join("desktop-directories")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("desktop-directories/apps.directory"),
+            b"[Desktop Entry]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("TelegramDesktop")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("telegram")).unwrap();
+
+        let tg_pkg = InstalledPackage {
+            manager: "flatpak",
+            canonical_id: "org.telegram.desktop".into(),
+            display_name: "org.telegram.desktop (Telegram Desktop)".into(),
+            extra_identifiers: vec!["org.telegram.desktop".into(), "Telegram Desktop".into()],
+            uninstall_cmd: vec![],
+            standalone_paths: vec![],
+            installed_size_bytes: 0,
+        };
+        let query = ScanQuery::from_packages("telegram", &[tg_pkg]);
+        let res = scan_package_residuals(&query, &paths, &cfg, &guard, false).unwrap();
+        assert!(
+            !res.artifacts
+                .iter()
+                .any(|a| a.path.ends_with("desktop-directories")),
+            "generic '.desktop' tail must not match desktop-directories"
+        );
+        assert!(res.artifacts.iter().any(|a| a.path.ends_with("telegram")));
+
+        // Real flatpak desktop file with --branch/--arch/--command flags + /usr/bin/env launcher
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/real-flatpak.desktop"),
+            "[Desktop Entry]\nName=Gone\nExec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=gone com.gone.App @@u %u @@\n",
+        )
+        .unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/env-missing.desktop"),
+            "[Desktop Entry]\nName=EnvMissing\nExec=/usr/bin/env FOO=1 missing-env-bin --run\n",
+        )
+        .unwrap();
+
+        let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, false).unwrap();
+        assert!(
+            health
+                .broken_desktops
+                .iter()
+                .any(|a| a.path.ends_with("real-flatpak.desktop"))
+        );
+        assert!(
+            health
+                .broken_desktops
+                .iter()
+                .any(|a| a.path.ends_with("env-missing.desktop"))
+        );
+
+        // Multi-ExecStart systemd unit matches second ExecStart= binary
+        std::fs::create_dir_all(paths.config_dir.join("systemd/user")).unwrap();
+        std::fs::write(
+            paths.config_dir.join("systemd/user/custom.service"),
+            "[Service]\nExecStart=/bin/true\nExecStart=/usr/bin/telegram\n",
+        )
+        .unwrap();
+        let tg_res = scan_package_residuals(&query, &paths, &cfg, &guard, false).unwrap();
+        assert!(
+            tg_res
+                .artifacts
+                .iter()
+                .any(|a| a.path.ends_with("custom.service"))
         );
     }
 }

@@ -129,6 +129,7 @@ pub enum DisplayRow {
         name: String,
         manager: String,
         is_orphan: bool,
+        pkg_bytes: u64,
         total_bytes: u64,
         artifact_count: usize,
         marked: bool,
@@ -532,7 +533,7 @@ impl TuiState {
             filter_lower.is_empty()
                 || a.name.to_ascii_lowercase().contains(filter_lower)
                 || a.manager.to_ascii_lowercase().contains(filter_lower)
-                || (a.is_orphan && "orphan".contains(filter_lower))
+                || (a.is_orphan && filter_lower.len() >= 3 && "orphan".starts_with(filter_lower))
         })
     }
 
@@ -667,6 +668,7 @@ impl TuiState {
                             name: a.name.clone(),
                             manager: a.manager.clone(),
                             is_orphan: a.is_orphan,
+                            pkg_bytes: a.pkg_bytes,
                             total_bytes: a.total_bytes,
                             artifact_count: a.artifacts.len(),
                             marked: false,
@@ -688,9 +690,8 @@ impl TuiState {
     }
 
     pub fn remove_deleted_paths(&mut self, deleted: &[PathBuf]) {
-        for p in deleted {
-            self.marked.remove(p);
-        }
+        self.marked
+            .retain(|m| !deleted.iter().any(|d| m.starts_with(d)));
         if let Some(ref tree) = self.fs_tree
             && deleted.iter().any(|d| tree.path.starts_with(d))
         {
@@ -709,13 +710,15 @@ impl TuiState {
         for app in &mut self.apps {
             app.artifacts
                 .retain(|a| !deleted.iter().any(|d| a.path.starts_with(d)));
-            app.total_bytes = app
+            app.residual_bytes = app
                 .artifacts
                 .iter()
                 .fold(0u64, |acc, a| acc.saturating_add(a.size_bytes));
+            app.total_bytes = app.pkg_bytes.saturating_add(app.residual_bytes);
         }
         self.apps.retain(|a| {
             !a.artifacts.is_empty()
+                || a.pkg_bytes > 0
                 || a.packages
                     .iter()
                     .any(|p| p.manager == "flatpak" || p.manager == "snap")
@@ -733,6 +736,38 @@ impl TuiState {
             app.packages.clear();
             app.manager = "orphan".into();
             app.is_orphan = true;
+            app.pkg_bytes = 0;
+            app.total_bytes = app.residual_bytes;
+        }
+    }
+
+    /// Removes one uninstalled package from an app entry, recalculating `manager`,
+    /// `pkg_bytes`, `is_orphan`, and `total_bytes` so partial multi-manager failures stay accurate.
+    pub fn mark_package_uninstalled(&mut self, app_name: &str, manager: &str, canonical_id: &str) {
+        if let Some(app) = self.apps.iter_mut().find(|a| a.name == app_name) {
+            let mut removed_bytes = 0u64;
+            app.packages.retain(|p| {
+                let matched = p.manager == manager && p.canonical_id == canonical_id;
+                if matched {
+                    removed_bytes = removed_bytes.saturating_add(p.installed_size_bytes);
+                }
+                !matched
+            });
+            if app.packages.is_empty() {
+                app.manager = "orphan".into();
+                app.is_orphan = true;
+                app.pkg_bytes = 0;
+            } else {
+                let mut mgrs = Vec::new();
+                for p in &app.packages {
+                    if !mgrs.contains(&p.manager) {
+                        mgrs.push(p.manager);
+                    }
+                }
+                app.manager = mgrs.join(",");
+                app.pkg_bytes = app.pkg_bytes.saturating_sub(removed_bytes);
+            }
+            app.total_bytes = app.pkg_bytes.saturating_add(app.residual_bytes);
         }
     }
 
@@ -1940,6 +1975,73 @@ mod tests {
 
         st.remove_deleted_paths(&[root]);
         assert!(st.fs_tree.is_none());
+
+        // Deleting a parent directory clears any marked descendants underneath it
+        let discord_cache = st.paths.cache_dir.join("discord");
+        let other_keep = st.paths.cache_dir.join("other/keep.bin");
+        st.marked.insert(discord_cache.join("Cache/a.bin"));
+        st.marked.insert(other_keep.clone());
+        st.remove_deleted_paths(&[discord_cache]);
+        assert_eq!(st.marked.len(), 1);
+        assert!(st.marked.contains(&other_keep));
+
+        // Marking native package uninstalled zeroes pkg_bytes so remove_deleted_paths drops empty orphan
+        st.apps.push(crate::ui::tui::scanner_bg::AppFootprint {
+            name: "pkg-only".into(),
+            manager: "pacman".into(),
+            is_orphan: false,
+            packages: vec![],
+            artifacts: vec![],
+            pkg_bytes: 50_000,
+            residual_bytes: 0,
+            total_bytes: 50_000,
+        });
+        st.mark_app_packages_uninstalled("pkg-only");
+        st.remove_deleted_paths(&[]);
+        assert!(!st.apps.iter().any(|a| a.name == "pkg-only"));
+
+        // Partial multi-manager uninstall preserves remaining packages and updates manager/pkg_bytes
+        st.apps.push(crate::ui::tui::scanner_bg::AppFootprint {
+            name: "multi".into(),
+            manager: "pacman,flatpak".into(),
+            is_orphan: false,
+            packages: vec![
+                crate::pkgmanager::InstalledPackage {
+                    manager: "pacman",
+                    canonical_id: "multi".into(),
+                    display_name: "multi".into(),
+                    extra_identifiers: vec![],
+                    uninstall_cmd: vec![],
+                    standalone_paths: vec![],
+                    installed_size_bytes: 30_000,
+                },
+                crate::pkgmanager::InstalledPackage {
+                    manager: "flatpak",
+                    canonical_id: "org.example.Multi".into(),
+                    display_name: "Multi".into(),
+                    extra_identifiers: vec![],
+                    uninstall_cmd: vec![],
+                    standalone_paths: vec![],
+                    installed_size_bytes: 70_000,
+                },
+            ],
+            artifacts: vec![],
+            pkg_bytes: 100_000,
+            residual_bytes: 5_000,
+            total_bytes: 105_000,
+        });
+        st.mark_package_uninstalled("multi", "pacman", "multi");
+        let rem = st.apps.iter().find(|a| a.name == "multi").unwrap();
+        assert_eq!(rem.manager, "flatpak");
+        assert!(!rem.is_orphan);
+        assert_eq!(rem.pkg_bytes, 70_000);
+        assert_eq!(rem.total_bytes, 75_000);
+        st.mark_package_uninstalled("multi", "flatpak", "org.example.Multi");
+        let orphan = st.apps.iter().find(|a| a.name == "multi").unwrap();
+        assert_eq!(orphan.manager, "orphan");
+        assert!(orphan.is_orphan);
+        assert_eq!(orphan.pkg_bytes, 0);
+        assert_eq!(orphan.total_bytes, 5_000);
     }
 
     #[test]
@@ -2044,8 +2146,11 @@ mod tests {
                     "discord".into(),
                 ],
                 standalone_paths: vec![],
+                installed_size_bytes: 0,
             }],
             artifacts: vec![],
+            pkg_bytes: 0,
+            residual_bytes: 0,
             total_bytes: 0,
         }];
 
@@ -2204,6 +2309,8 @@ mod tests {
                 size_bytes: 2048,
                 reason: "XDG config".into(),
             }],
+            pkg_bytes: 0,
+            residual_bytes: 2048,
             total_bytes: 2048,
         }];
 
@@ -2320,6 +2427,8 @@ mod tests {
                         reason: "cache".into(),
                     },
                 ],
+                pkg_bytes: 0,
+                residual_bytes: 300,
                 total_bytes: 300,
             },
             AppFootprint {
@@ -2328,6 +2437,8 @@ mod tests {
                 is_orphan: false,
                 packages: vec![],
                 artifacts: vec![],
+                pkg_bytes: 0,
+                residual_bytes: 0,
                 total_bytes: 0,
             },
         ];
@@ -2517,6 +2628,8 @@ mod tests {
                         reason: "cache".into(),
                     },
                 ],
+                pkg_bytes: 0,
+                residual_bytes: 100,
                 total_bytes: 100,
             },
             AppFootprint {
@@ -2525,6 +2638,8 @@ mod tests {
                 is_orphan: true,
                 packages: vec![],
                 artifacts: vec![],
+                pkg_bytes: 0,
+                residual_bytes: 50,
                 total_bytes: 50,
             },
         ];
@@ -2539,10 +2654,14 @@ mod tests {
             DisplayRow::App { name, .. } if name == "discord"
         ));
 
-        // '/' alias activates search and 'orphan' matches is_orphan=true regardless of manager label
+        // '/' alias activates search and 'orphan' matches is_orphan=true regardless of manager label,
+        // while single-letter queries like 'n' do not accidentally match unrelated orphans
         st.handle_key(key(KeyCode::Esc), &guard);
         st.handle_key(key(KeyCode::Char('/')), &guard);
         assert!(st.filter_active);
+        st.handle_key(key(KeyCode::Char('n')), &guard);
+        assert_eq!(st.visible_row_count(), 0);
+        st.handle_key(key(KeyCode::Backspace), &guard);
         for ch in "orphan".chars() {
             st.handle_key(key(KeyCode::Char(ch)), &guard);
         }

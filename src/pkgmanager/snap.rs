@@ -7,6 +7,65 @@ use crate::safety::SafetyGuard;
 
 pub struct SnapManager;
 
+pub(crate) fn list_installed_snaps(runner: &dyn CommandRunner) -> Vec<String> {
+    runner
+        .run("snap", &["list"])
+        .ok()
+        .filter(|o| o.status_code == 0)
+        .map(|o| {
+            o.stdout
+                .lines()
+                .skip(1)
+                .filter_map(|l| l.split_whitespace().next())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn snap_installed_size(name: &str, paths: &SystemPaths) -> u64 {
+    let snaps_dir = paths.system_var.join("lib/snapd/snaps");
+    let Ok(entries) = std::fs::read_dir(snaps_dir) else {
+        return 0;
+    };
+    let prefix = format!("{name}_");
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&prefix) && fname.ends_with(".snap") {
+                e.metadata().ok().map(|m| m.len())
+            } else {
+                None
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn match_in_list(
+    query: &str,
+    snaps: &[String],
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+) -> Option<InstalledPackage> {
+    let q_lower = query.to_ascii_lowercase();
+    for name in snaps {
+        if name.eq_ignore_ascii_case(&q_lower) {
+            return Some(InstalledPackage {
+                manager: "snap",
+                canonical_id: name.clone(),
+                display_name: name.clone(),
+                extra_identifiers: vec![name.clone()],
+                uninstall_cmd: maybe_sudo(&["snap", "remove", name], runner),
+                standalone_paths: Vec::new(),
+                installed_size_bytes: snap_installed_size(name, paths),
+            });
+        }
+    }
+    None
+}
+
 impl PackageManager for SnapManager {
     fn name(&self) -> &'static str {
         "snap"
@@ -20,29 +79,10 @@ impl PackageManager for SnapManager {
         &self,
         query: &str,
         runner: &dyn CommandRunner,
-        _paths: &SystemPaths,
+        paths: &SystemPaths,
     ) -> Option<InstalledPackage> {
-        let out = runner.run("snap", &["list"]).ok()?;
-        if out.status_code != 0 {
-            return None;
-        }
-        let q_lower = query.to_ascii_lowercase();
-        for line in out.stdout.lines().skip(1) {
-            let Some(name) = line.split_whitespace().next() else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case(&q_lower) {
-                return Some(InstalledPackage {
-                    manager: self.name(),
-                    canonical_id: name.to_string(),
-                    display_name: name.to_string(),
-                    extra_identifiers: vec![name.to_string()],
-                    uninstall_cmd: maybe_sudo(&["snap", "remove", name], runner),
-                    standalone_paths: Vec::new(),
-                });
-            }
-        }
-        None
+        let snaps = list_installed_snaps(runner);
+        match_in_list(query, &snaps, runner, paths)
     }
 
     fn list_installed_names(
@@ -50,19 +90,7 @@ impl PackageManager for SnapManager {
         runner: &dyn CommandRunner,
         _paths: &SystemPaths,
     ) -> Vec<String> {
-        runner
-            .run("snap", &["list"])
-            .ok()
-            .filter(|o| o.status_code == 0)
-            .map(|o| {
-                o.stdout
-                    .lines()
-                    .skip(1)
-                    .filter_map(|l| l.split_whitespace().next())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
+        list_installed_snaps(runner)
     }
 
     fn uninstall(

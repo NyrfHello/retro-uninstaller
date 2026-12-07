@@ -78,11 +78,12 @@ pub fn find_path_executables(query: &str, paths: &SystemPaths) -> Vec<PathBuf> {
 pub(crate) fn normalized_standalone_base(entry_name: &str) -> String {
     let lower = entry_name.to_ascii_lowercase();
     let no_ext = lower.strip_suffix(".appimage").unwrap_or(&lower);
-    if let Some((prefix, rest)) = no_ext.split_once('-')
-        && !prefix.is_empty()
-        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return prefix.to_string();
+    for (idx, _) in no_ext.match_indices('-') {
+        let prefix = &no_ext[..idx];
+        let rest = &no_ext[idx + 1..];
+        if !prefix.is_empty() && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return prefix.to_string();
+        }
     }
     no_ext.to_string()
 }
@@ -133,6 +134,78 @@ fn is_standalone_candidate(path: &Path, dir_allows_bundle_dir: bool) -> bool {
     is_executable_binary(path)
 }
 
+#[derive(Default)]
+pub(crate) struct StandaloneIndex {
+    candidates: Vec<(String, PathBuf)>,
+    all_names: Vec<String>,
+}
+
+impl StandaloneIndex {
+    pub(crate) fn build(paths: &SystemPaths) -> Self {
+        let mut index = Self::default();
+        for dir in search_dirs(paths) {
+            let dir_allows_bundle_dir =
+                dir == paths.home.join("Applications") || dir == paths.system_opt;
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                index.all_names.push(name.clone());
+                if is_standalone_candidate(&path, dir_allows_bundle_dir) {
+                    index.candidates.push((name, path));
+                }
+            }
+        }
+        let downloads = paths.home.join("Downloads");
+        if let Ok(entries) = std::fs::read_dir(&downloads) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().ends_with(".appimage") {
+                    index.all_names.push(name.clone());
+                    let path = entry.path();
+                    if is_standalone_candidate(&path, false) {
+                        index.candidates.push((name, path));
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    pub(crate) fn find_package(&self, query: &str) -> Option<InstalledPackage> {
+        let q_lower = query.to_ascii_lowercase();
+        let mut matched: Vec<PathBuf> = self
+            .candidates
+            .iter()
+            .filter(|(name, _)| matches_standalone_name(name, &q_lower))
+            .map(|(_, p)| p.clone())
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort();
+        matched.dedup();
+        Some(InstalledPackage {
+            manager: "standalone",
+            canonical_id: normalized_standalone_base(query),
+            display_name: format!("{query} ({} standalone binary/dir)", matched.len()),
+            extra_identifiers: vec![query.to_string()],
+            uninstall_cmd: Vec::new(),
+            standalone_paths: matched,
+            installed_size_bytes: 0,
+        })
+    }
+
+    pub(crate) fn installed_stems(&self) -> Vec<String> {
+        self.all_names
+            .iter()
+            .flat_map(|name| normalized_standalone_stems(name))
+            .collect()
+    }
+}
+
 impl PackageManager for StandaloneManager {
     fn name(&self) -> &'static str {
         "standalone"
@@ -148,53 +221,7 @@ impl PackageManager for StandaloneManager {
         _runner: &dyn CommandRunner,
         paths: &SystemPaths,
     ) -> Option<InstalledPackage> {
-        let q_lower = query.to_ascii_lowercase();
-        let mut matched = Vec::new();
-
-        for dir in search_dirs(paths) {
-            let dir_allows_bundle_dir =
-                dir == paths.home.join("Applications") || dir == paths.system_opt;
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let path = entry.path();
-                if matches_standalone_name(&name, &q_lower)
-                    && is_standalone_candidate(&path, dir_allows_bundle_dir)
-                {
-                    matched.push(path);
-                }
-            }
-        }
-
-        let downloads = paths.home.join("Downloads");
-        if let Ok(entries) = std::fs::read_dir(&downloads) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.to_ascii_lowercase().ends_with(".appimage")
-                    && matches_standalone_name(&name, &q_lower)
-                    && is_standalone_candidate(&entry.path(), false)
-                {
-                    matched.push(entry.path());
-                }
-            }
-        }
-
-        if matched.is_empty() {
-            return None;
-        }
-        matched.sort();
-        matched.dedup();
-
-        Some(InstalledPackage {
-            manager: self.name(),
-            canonical_id: normalized_standalone_base(query),
-            display_name: format!("{query} ({} standalone binary/dir)", matched.len()),
-            extra_identifiers: vec![query.to_string()],
-            uninstall_cmd: Vec::new(),
-            standalone_paths: matched,
-        })
+        StandaloneIndex::build(paths).find_package(query)
     }
 
     fn list_installed_names(
@@ -202,25 +229,7 @@ impl PackageManager for StandaloneManager {
         _runner: &dyn CommandRunner,
         paths: &SystemPaths,
     ) -> Vec<String> {
-        let mut out = Vec::new();
-        for dir in search_dirs(paths) {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                out.extend(normalized_standalone_stems(&name));
-            }
-        }
-        if let Ok(entries) = std::fs::read_dir(paths.home.join("Downloads")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.to_ascii_lowercase().ends_with(".appimage") {
-                    out.extend(normalized_standalone_stems(&name));
-                }
-            }
-        }
-        out
+        StandaloneIndex::build(paths).installed_stems()
     }
 
     fn uninstall(
