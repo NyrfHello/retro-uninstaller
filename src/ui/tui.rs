@@ -691,7 +691,7 @@ fn handle_purge_app_effect(
             lines.push(format!("... and {} more", references.len() - 6));
         }
         state.popup = Popup::Notice {
-            title: "Purge Complete — Remaining Config Refs".into(),
+            title: "Purge Complete: Remaining Config Refs".into(),
             message: lines.join("\n"),
             is_error: false,
         };

@@ -1,42 +1,50 @@
-# retro-uninstaller
+---
 
-```text
- ______     ______     ______   ______     ______
-/\  == \   /\  ___\   /\__  _\ /\  == \   /\  __ \
-\ \  __<   \ \  __\   \/_/\ \/ \ \  __<   \ \ \/\ \
- \ \_\ \_\  \ \_____\    \ \_\  \ \_\ \_\  \ \_____\
-  \/_/ /_/   \/_____/     \/_/   \/_/ /_/   \/_____/
- __  __     __   __     __     __   __     ______     ______   ______     __         __         ______     ______
-/\ \/\ \   /\ "-.\ \   /\ \   /\ "-.\ \   /\  ___\   /\__  _\ /\  __ \   /\ \       /\ \       /\  ___\   /\  == \
-\ \ \_\ \  \ \ \-.  \  \ \ \  \ \ \-.  \  \ \___  \  \/_/\ \/ \ \  __ \  \ \ \____  \ \ \____  \ \  __\   \ \  __<
- \ \_____\  \ \_\\"\_\  \ \_\  \ \_\\"\_\  \/\_____\    \ \_\  \ \_\ \_\  \ \_____\  \ \_____\  \ \_____\  \ \_\ \_\
-  \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
-```
+<img width="1457" height="142" alt="image" src="https://github.com/user-attachments/assets/ed958e79-3028-4c59-a29b-b8e6ed4de5ce" />
 
-**An interactive disk explorer and deep residual-hunting uninstaller for Linux terminals, written in Rust.**
+---
 
+**An advanced Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
+
+[![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+
+<img width="1213" height="297" alt="retro-uninstaller TUI preview" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
 ---
 
 ## Overview
 
-Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`) remove system binaries when uninstalling software, but leave behind user-space configuration, caches, runtime state, sandbox directories, `.desktop` launchers, and `systemd` user units across `$HOME`.
+When your Linux disk fills up, finding where heavy apps are hiding across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt` usually means diving into nested folders or guessing package names one by one.
 
-`retro-uninstaller` pairs two workflows in a single lightweight native binary:
+`retro-uninstaller` puts everything in one size-sorted **App List** first, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
 
-1. **Interactive TUI (`ratatui`):** Scans directories in the background with live progress, sorts entries largest-to-smallest, tracks disk usage (`blocks * 512`) vs. apparent size, deduplicates hardlinks, and lets you inspect, mark, trim caches, or switch to an **Installed Apps & Orphan Residuals** view.
-2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
+1. **Instant App List (Interactive TUI):** Launches straight into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpaks, Snaps, standalone binaries/AppImages, and orphaned `$HOME` junk folders, so you never have to dig through nested directories just to locate heavy apps. Press `Tab` whenever you want a full `ncdu`-style folder explorer.
+2. **App Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes packages via your system package manager, cleans out leftover configs, caches, sandboxes, broken `.desktop` launchers, and `systemd` user units, and saves a `.tar.gz` rollback archive before deletion.
+
+Want to test it risk-free first? `--dry-run` never modifies disk:
+
+```bash
+retro-uninstaller scan                         # find orphaned app dirs, broken launchers & dead links
+retro-uninstaller purge discord --dry-run -t   # preview exact residual tree before deleting anything
+```
+
+---
+
+## Why `retro-uninstaller`?
+
+| Capability | `retro-uninstaller` | `ncdu` / `dust` | `pacman -Rns` / `apt purge` | `BleachBit` |
+| :--- | :--- | :--- | :--- | :--- |
+| Find heavy apps without diving through nested folders | Yes (unified App List sorted largest-first) | No (drill directory by directory) | Flat package names only (ignores `$HOME` & AppImages) | Predefined cleaner list only |
+| Interactive folder disk explorer TUI | Yes (`Tab` view) | Yes | No | No |
+| Uninstall apps + clean `$HOME` junk (`.config`, `.cache`, `.desktop`, `systemd`) | Yes | Manual `rm` only | System files only (leaves `$HOME` untouched) | Caches/logs (not an app uninstaller) |
+| Automatic `.tar.gz` rollback (`restore`) | Yes | No | No `$HOME` rollback | No |
 
 ---
 
 ## Terminal Preview
-
-### Interactive TUI (`retro-uninstaller` / `retro-uninstaller ~`)
-
-<img width="1213" height="297" alt="image" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
 ### Deep Residual Purge (`retro-uninstaller purge discord`)
 
@@ -107,18 +115,20 @@ Target: discord (Detected via flatpak, pacman)
 
 ### Prerequisites
 
-- Linux (`x86_64`)
-- Rust `1.85+` and `cargo` (building from source or if no prebuilt release matches)
+- Linux (`x86_64` or `aarch64`)
+- Rust `1.85+` and `cargo` (only needed when building from source or when no prebuilt release tarball matches)
 
-### Automated Install & Update Script
+### Prebuilt Binary / Automated Install Script
+
+Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release (or builds from source if no release tarball matches). Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh -o install.sh
+less install.sh   # inspect before running
+bash install.sh
 ```
 
-Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release or falls back to building from source if no release tarball is available. Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`.
-
-* **Update:** Re-run the same `curl` command above (outside a local git checkout).
+* **Update:** Re-run `install.sh` outside a local git checkout.
 * **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
 * **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
   ```bash
@@ -126,6 +136,12 @@ Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from t
   ```
 
 ### Build and Install from Source (Cargo)
+
+```bash
+cargo install --git https://github.com/NyrfHello/retro-uninstaller
+```
+
+Or from a local clone:
 
 ```bash
 git clone https://github.com/NyrfHello/retro-uninstaller.git
@@ -300,6 +316,8 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 - **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/retro-uninstaller/backups`, deleting `~/.cache` itself also removes those stored backups.
 - **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, ancestor symlink escapes are resolved, `..` traversal and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip and intra-archive symlink traversal before writing (including in `--dry-run`).
 
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and supported versions.
+
 ---
 
 ## Roadmap
@@ -318,18 +336,21 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 
 ## Contributing
 
-1. Fork the repository and create a feature branch (`git checkout -b feature/my-change`).
-2. Run formatting, linting, and tests before opening a pull request:
-   ```bash
-   make lint
-   make test
-   ```
-3. Open an issue or pull request at [NyrfHello/retro-uninstaller](https://github.com/NyrfHello/retro-uninstaller/issues).
+Contributions are welcome, especially new [`PackageManager`](src/pkgmanager.rs) backends (`xbps`, `apk`, `nix`), residual scanners, distro packaging (`PKGBUILD`, `.deb`, `.rpm`), and tests!
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase guide and how to add & unit-test a backend without needing that distro installed. Before opening a pull request:
+
+```bash
+make lint
+make test
+```
+
+Browse open [`good first issue`](https://github.com/NyrfHello/retro-uninstaller/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or open an issue at [NyrfHello/retro-uninstaller](https://github.com/NyrfHello/retro-uninstaller/issues).
 
 ---
 
 ## License
 
-Distributed under the MIT License. See [LICENSE](LICENSE) for details.
+Distributed under the MIT License. See [LICENSE](LICENSE) for details, and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Inspired by [ncdu](https://dev.yorhel.nl/ncdu) and [Revo Uninstaller](https://www.revouninstaller.com/).
