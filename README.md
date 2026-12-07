@@ -1,5 +1,17 @@
 # retro-uninstaller
 
+**Find forgotten, space-hogging apps across Linux (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, AppImages) and remove them cleanly with `.tar.gz` rollback.**
+
+[![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
+[![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+
+<img width="1213" height="297" alt="retro-uninstaller TUI preview" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
+
+<details>
+<summary>RETRO-UNINSTALLER ASCII Banner</summary>
+
 ```text
  ______     ______     ______   ______     ______
 /\  == \   /\  ___\   /\__  _\ /\  == \   /\  __ \
@@ -13,23 +25,18 @@
   \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
 ```
 
-**Like Revo Uninstaller + `ncdu` for Linux terminals: a fast disk explorer and deep residual-hunting uninstaller written in Rust.**
-
-[![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
-[![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
+</details>
 
 ---
 
 ## Overview
 
-Standard Linux package managers (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`) remove system binaries when uninstalling software, but leave behind gigabytes of user-space configs, caches, runtime state, sandbox directories, `.desktop` launchers, and `systemd` user units across `$HOME`.
+Over time, Linux systems accumulate old AppImages in `~/Downloads`, forgotten Flatpaks/Snaps, unused native packages, and gigabytes of leftover configs and caches across `$HOME` even after running `pacman -Rns` or `apt remove`.
 
-`retro-uninstaller` pairs two workflows in a single lightweight native binary, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
+`retro-uninstaller` pairs two workflows in a single lightweight Rust binary, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
 
-1. **Interactive TUI (`ratatui`):** Scans directories in the background with live progress, sorts entries largest-to-smallest, tracks disk usage (`blocks * 512`) vs. apparent size, deduplicates hardlinks, and lets you inspect, mark, trim caches, or switch to an **Installed Apps & Orphan Residuals** view.
-2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
+1. **Locate Forgotten Apps & Leftovers (Interactive TUI):** Launches directly into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages, Flatpaks, Snaps, standalone binaries/AppImages, and orphan `$HOME` folders so you can spot what you forgot you installed and clear it out. Press `Tab` anytime for an `ncdu`-style disk explorer with live progress, hardlink deduplication, and cache trimming.
+2. **Scriptable CLI (`purge`, `tree`, `scan`, `clean`, `restore`):** Removes packages via your system package manager, tracks down leftover files across XDG/sandbox/system locations, flags broken `.desktop` launchers and dead symlinks, renders ASCII disk trees, and backs up deletions to `.tar.gz` rollback archives.
 
 Want to test it risk-free first? `--dry-run` never modifies disk:
 
@@ -40,11 +47,18 @@ retro-uninstaller purge discord --dry-run -t   # preview exact residual tree bef
 
 ---
 
+## Why `retro-uninstaller`?
+
+| Capability | `retro-uninstaller` | `ncdu` / `dust` | `pacman -Rns` / `apt purge` | `BleachBit` |
+| :--- | :--- | :--- | :--- | :--- |
+| Inventory installed apps + orphans by footprint | Yes (native, Flatpak, Snap, AppImage, `$HOME`) | Directories/files only | Native system packages only | Predefined cleaner list |
+| Interactive disk explorer TUI | Yes (`Tab` view) | Yes | No | No |
+| Clean `$HOME` configs, caches, `.desktop` & `systemd` units | Yes | Manual `rm` only | No (leaves `$HOME` untouched) | Caches/logs (not an app uninstaller) |
+| Automatic `.tar.gz` rollback (`restore`) | Yes | No | No `$HOME` rollback | No |
+
+---
+
 ## Terminal Preview
-
-### Interactive TUI (`retro-uninstaller` / `retro-uninstaller ~`)
-
-<img width="1213" height="297" alt="image" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
 ### Deep Residual Purge (`retro-uninstaller purge discord`)
 
@@ -316,6 +330,8 @@ Deletion and restoration paths are validated by `SafetyGuard` before any filesys
 - **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/retro-uninstaller/backups`, deleting `~/.cache` itself also removes those stored backups.
 - **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, ancestor symlink escapes are resolved, `..` traversal and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip and intra-archive symlink traversal before writing (including in `--dry-run`).
 
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and supported versions.
+
 ---
 
 ## Roadmap
@@ -349,6 +365,6 @@ Browse open [`good first issue`](https://github.com/NyrfHello/retro-uninstaller/
 
 ## License
 
-Distributed under the MIT License. See [LICENSE](LICENSE) for details.
+Distributed under the MIT License. See [LICENSE](LICENSE) for details, and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Inspired by [ncdu](https://dev.yorhel.nl/ncdu) and [Revo Uninstaller](https://www.revouninstaller.com/).
