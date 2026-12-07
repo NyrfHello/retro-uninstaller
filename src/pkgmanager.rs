@@ -98,6 +98,17 @@ pub struct InstalledPackage {
     pub extra_identifiers: Vec<String>,
     pub uninstall_cmd: Vec<String>,
     pub standalone_paths: Vec<PathBuf>,
+    pub installed_size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BatchPkgInfo {
+    pub manager: &'static str,
+    pub name: String,
+    pub installed_size_bytes: u64,
+    pub explicit: bool,
+    pub extra_identifiers: Vec<String>,
+    pub desktop_stems: Vec<String>,
 }
 
 pub trait PackageManager: Send + Sync {
@@ -157,6 +168,21 @@ pub fn find_matching_packages(
         .collect()
 }
 
+const GENERIC_REVERSE_DNS_TAILS: &[&str] =
+    &["desktop", "app", "client", "gui", "cli", "linux", "bin"];
+
+const PKG_VARIANT_SUFFIXES: &[&str] = &[
+    "-appimage",
+    "-nightly",
+    "-stable",
+    "-beta",
+    "-bin",
+    "-git",
+    "-esr",
+    "-hg",
+    "-svn",
+];
+
 pub(crate) fn is_reverse_dns(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     lower.contains('.')
@@ -165,6 +191,73 @@ pub(crate) fn is_reverse_dns(id: &str) -> bool {
         ]
         .iter()
         .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Extracts the meaningful app identifier segment from a reverse-DNS ID,
+/// stepping back one segment when the final token is generic (e.g. `org.telegram.desktop` -> `telegram`).
+pub(crate) fn reverse_dns_app_token(id_lower: &str) -> Option<&str> {
+    if !is_reverse_dns(id_lower) {
+        return None;
+    }
+    let mut segs = id_lower.rsplit('.');
+    let last = segs.next()?;
+    if GENERIC_REVERSE_DNS_TAILS.contains(&last) {
+        let prev = segs.next()?;
+        if segs.next().is_some() && prev.len() >= 2 {
+            return Some(prev);
+        }
+        return None;
+    }
+    (last.len() >= 2).then_some(last)
+}
+
+/// Expands a lowercased installed package/binary identifier with its reverse-DNS app token,
+/// stripped packaging suffix (e.g. `brave-bin` -> `brave`), and well-known XDG folder aliases.
+pub(crate) fn expand_installed_aliases(id_lower: &str, out: &mut BTreeSet<String>) {
+    out.insert(id_lower.to_string());
+    if let Some(tok) = reverse_dns_app_token(id_lower) {
+        out.insert(tok.to_string());
+    }
+    let mut base = id_lower;
+    for suffix in PKG_VARIANT_SUFFIXES {
+        if let Some(stripped) = id_lower.strip_suffix(suffix)
+            && stripped.len() >= 2
+        {
+            out.insert(stripped.to_string());
+            base = stripped;
+            break;
+        }
+    }
+    for key in [id_lower, base] {
+        match key {
+            "firefox" | "firefox-developer-edition" => {
+                out.insert("mozilla".into());
+            }
+            "brave" | "brave-browser" => {
+                out.insert("bravesoftware".into());
+            }
+            "visual-studio-code" | "vscode" => {
+                out.insert("code".into());
+            }
+            "jetbrains-toolbox"
+            | "intellij-idea-community"
+            | "intellij-idea-ultimate"
+            | "pycharm"
+            | "pycharm-community"
+            | "pycharm-professional"
+            | "clion"
+            | "webstorm"
+            | "goland"
+            | "rustrover"
+            | "rider"
+            | "datagrip"
+            | "phpstorm"
+            | "rubymine" => {
+                out.insert("jetbrains".into());
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn collect_installed_identifiers(
@@ -177,13 +270,7 @@ pub fn collect_installed_identifiers(
             let trimmed = name.trim();
             if !trimmed.is_empty() {
                 let lower = trimmed.to_ascii_lowercase();
-                ids.insert(lower.clone());
-                if is_reverse_dns(&lower)
-                    && let Some(last) = lower.rsplit('.').next()
-                    && last.len() >= 2
-                {
-                    ids.insert(last.to_string());
-                }
+                expand_installed_aliases(&lower, &mut ids);
             }
         }
     }
@@ -242,15 +329,72 @@ pub(crate) fn lines_from_cmd(
         .unwrap_or_default()
 }
 
+pub(crate) fn parse_human_size(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "?" || trimmed == "-" {
+        return 0;
+    }
+    let normalized = trimmed.replace(',', ".");
+    let mut num_end = 0usize;
+    for (idx, ch) in normalized.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return 0;
+    }
+    let Ok(val) = normalized[..num_end].parse::<f64>() else {
+        return 0;
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let unit = normalized[num_end..].trim().to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" | "byte" | "bytes" => 1.0,
+        "kib" | "k" => 1024.0,
+        "kb" => 1000.0,
+        "mib" | "m" => 1024.0 * 1024.0,
+        "mb" => 1000.0 * 1000.0,
+        "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
+        "gb" => 1000.0 * 1000.0 * 1000.0,
+        "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "tb" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        _ => return 0,
+    };
+    let bytes = val * mult;
+    if bytes >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        bytes.round() as u64
+    }
+}
+
 pub(crate) fn rpm_find_package(
     manager: &'static str,
     remove_cmd: &[&str],
     query: &str,
     runner: &dyn CommandRunner,
 ) -> Option<InstalledPackage> {
-    let info = runner.run("rpm", &["-q", query]).ok()?;
-    if info.status_code != 0 {
-        return None;
+    let mut installed_size_bytes = 0u64;
+    let size_out = runner.run("rpm", &["-q", "--qf", "%{SIZE}\\n", query]).ok();
+    if let Some(ref out) = size_out
+        && out.status_code == 0
+    {
+        installed_size_bytes = out
+            .stdout
+            .lines()
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+    } else {
+        let info = runner.run("rpm", &["-q", query]).ok()?;
+        if info.status_code != 0 {
+            return None;
+        }
     }
     let extra_identifiers = runner
         .run("rpm", &["-ql", query])
@@ -268,11 +412,44 @@ pub(crate) fn rpm_find_package(
         extra_identifiers,
         uninstall_cmd: maybe_sudo(&args, runner),
         standalone_paths: Vec::new(),
+        installed_size_bytes,
     })
 }
 
 pub(crate) fn rpm_list_installed(runner: &dyn CommandRunner) -> Vec<String> {
     lines_from_cmd(runner, "rpm", &["-qa", "--qf", "%{NAME}\\n"])
+}
+
+pub(crate) fn rpm_list_batch(
+    manager: &'static str,
+    runner: &dyn CommandRunner,
+) -> Option<Vec<BatchPkgInfo>> {
+    let out = runner
+        .run("rpm", &["-qa", "--qf", "%{NAME}\\t%{SIZE}\\n"])
+        .ok()?;
+    if out.status_code != 0 {
+        return None;
+    }
+    let pkgs = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let (name, size_s) = line.split_once('\t')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(BatchPkgInfo {
+                manager,
+                name: name.to_string(),
+                installed_size_bytes: size_s.trim().parse::<u64>().unwrap_or(0),
+                explicit: true,
+                extra_identifiers: Vec::new(),
+                desktop_stems: Vec::new(),
+            })
+        })
+        .collect();
+    Some(pkgs)
 }
 
 pub(crate) fn execute_uninstall_cmd(
@@ -302,29 +479,42 @@ pub(crate) fn execute_uninstall_cmd(
     Ok(format!("Executed {joined}"))
 }
 
+pub(crate) fn record_filelist_path(
+    trimmed: &str,
+    ids: &mut BTreeSet<String>,
+    desktop_stems: Option<&mut BTreeSet<String>>,
+) {
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return;
+    }
+    let p = Path::new(trimmed);
+    if let Some(ext) = p.extension().and_then(|e| e.to_str())
+        && ext == "desktop"
+        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+    {
+        ids.insert(stem.to_string());
+        if let Some(stems) = desktop_stems
+            && (trimmed.starts_with("/usr/share/applications/")
+                || trimmed.starts_with("/usr/local/share/applications/"))
+        {
+            stems.insert(stem.to_string());
+        }
+    } else if p.parent() == Some(Path::new("/usr/bin"))
+        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+    {
+        ids.insert(name.to_string());
+    } else if let Some(rest) = trimmed.strip_prefix("/opt/")
+        && let Some(dir) = rest.split('/').next()
+        && !dir.is_empty()
+    {
+        ids.insert(dir.to_string());
+    }
+}
+
 pub(crate) fn extract_identifiers_from_filelist(stdout: &str) -> Vec<String> {
     let mut ids = BTreeSet::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.ends_with('/') {
-            continue;
-        }
-        let p = Path::new(trimmed);
-        if let Some(ext) = p.extension().and_then(|e| e.to_str())
-            && ext == "desktop"
-            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-        {
-            ids.insert(stem.to_string());
-        } else if p.parent() == Some(Path::new("/usr/bin"))
-            && let Some(name) = p.file_name().and_then(|n| n.to_str())
-        {
-            ids.insert(name.to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("/opt/")
-            && let Some(dir) = rest.split('/').next()
-            && !dir.is_empty()
-        {
-            ids.insert(dir.to_string());
-        }
+        record_filelist_path(line.trim(), &mut ids, None);
     }
     ids.into_iter().collect()
 }
@@ -884,5 +1074,45 @@ mod tests {
                 via_path: None,
             }]
         );
+    }
+
+    #[test]
+    fn dpkg_list_installed_skips_rc_config_files_and_flatpak_handles_generic_rdns_tail() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let runner = FakeRunner::new(vec!["dpkg-query", "apt-get", "flatpak"])
+            .with_cmd(
+                "dpkg-query",
+                &["-W", "-f=${db:Status-Status}\\t${Package}\\n"],
+                0,
+                "installed\tvlc\nconfig-files\told-removed-app\ninstalled\tbrave-bin\n",
+            )
+            .with_cmd(
+                "flatpak",
+                &["list", "--app", "--columns=application,name"],
+                0,
+                "org.telegram.desktop\tTelegram Desktop\n",
+            );
+
+        let ids = collect_installed_identifiers(&runner, &paths);
+        assert!(ids.contains("vlc"));
+        assert!(!ids.contains("old-removed-app"));
+        assert!(ids.contains("brave-bin"));
+        assert!(ids.contains("brave"));
+        assert!(ids.contains("bravesoftware"));
+        assert!(ids.contains("telegram"));
+        assert!(!ids.contains("desktop"));
+
+        let tg = find_matching_packages("telegram", &runner, &paths);
+        assert_eq!(tg.len(), 1);
+        assert_eq!(tg[0].canonical_id, "org.telegram.desktop");
+        assert_eq!(
+            standalone::normalized_standalone_base("My-App-1.2.3.AppImage"),
+            "my-app"
+        );
+        assert_eq!(parse_human_size("285.42 MiB"), 299_284_562);
+        assert_eq!(parse_human_size("1.5 GB"), 1_500_000_000);
+        assert_eq!(parse_human_size("512 B"), 512);
+        assert_eq!(parse_human_size("?"), 0);
     }
 }

@@ -221,3 +221,69 @@ fn purge_covers_six_layers_rc_aur_autostart_mimeapps_and_verify() {
     assert_eq!(mime, "[Default Applications]\ntext/plain=kate.desktop;\n");
     assert!(home.join(".bashrc").exists());
 }
+
+#[test]
+fn restore_list_filename_lookup_and_backups_prune_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    let backup_dir = home.join(".cache/retro-uninstaller/backups");
+
+    for (idx, name) in ["app-a", "app-b", "app-c"].iter().enumerate() {
+        let cfg = home.join(format!(".config/{name}"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("data.bin"), vec![idx as u8 + 1; 128]).unwrap();
+        bin_cmd(home)
+            .args(["purge", name, "--backup", "--yes"])
+            .assert()
+            .success();
+    }
+
+    let mut archives: Vec<std::path::PathBuf> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".tar.gz"))
+        .collect();
+    archives.sort();
+    assert_eq!(archives.len(), 3);
+
+    bin_cmd(home)
+        .args(["restore", "--list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RETRO-UNINSTALLER BACKUPS"))
+        .stdout(predicate::str::contains("3 backup archive(s)"))
+        .stdout(predicate::str::contains("app-a"));
+
+    // Restore by filename only (without full path)
+    let first_name = archives[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    bin_cmd(home)
+        .args(["restore", &first_name, "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Restored"));
+    assert!(home.join(".config/app-a/data.bin").exists());
+
+    // Dry-run prune leaves all 3 archives intact
+    bin_cmd(home)
+        .args(["backups", "prune", "--keep", "1", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DRY RUN"))
+        .stdout(predicate::str::contains("2 backup archive(s)"));
+    assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 3);
+
+    // Real prune --keep 1 removes 2 oldest archives
+    bin_cmd(home)
+        .args(["backups", "prune", "--keep", "1", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Pruned old rollback backups"));
+    assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1);
+}

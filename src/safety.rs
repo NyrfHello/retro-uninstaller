@@ -114,6 +114,7 @@ impl SafetyGuard {
         }
         if trimmed == "."
             || trimmed == ".."
+            || trimmed.starts_with('-')
             || trimmed.contains('/')
             || trimmed.contains('\\')
             || trimmed.contains('\0')
@@ -146,19 +147,32 @@ impl SafetyGuard {
                 .map(|p| p.join(target))
                 .unwrap_or_else(|| target.to_path_buf())
         };
-        if let Some(norm) = normalize_lexical(&candidate) {
-            let canon = resolve_parent_canonical(&norm);
-            for check in [&norm, &canon] {
-                for subtree in &self.protected_subtrees {
-                    if check == subtree || check.starts_with(subtree) {
-                        return Err(RetroError::SafetyViolation {
-                            path: link_path.to_path_buf(),
-                            reason: format!(
-                                "symlink target resolves inside protected location {}",
-                                subtree.display()
-                            ),
-                        });
-                    }
+        let norm = normalize_lexical(&candidate).ok_or_else(|| RetroError::SafetyViolation {
+            path: link_path.to_path_buf(),
+            reason: "symlink target resolves outside root or cannot be normalized".into(),
+        })?;
+        let canon = resolve_parent_canonical(&norm);
+        for check in [&norm, &canon] {
+            for root in &self.protected_roots_only {
+                if check == root {
+                    return Err(RetroError::SafetyViolation {
+                        path: link_path.to_path_buf(),
+                        reason: format!(
+                            "symlink target resolves to protected root {}",
+                            root.display()
+                        ),
+                    });
+                }
+            }
+            for subtree in &self.protected_subtrees {
+                if check == subtree || check.starts_with(subtree) {
+                    return Err(RetroError::SafetyViolation {
+                        path: link_path.to_path_buf(),
+                        reason: format!(
+                            "symlink target resolves inside protected location {}",
+                            subtree.display()
+                        ),
+                    });
                 }
             }
         }
@@ -312,13 +326,20 @@ pub fn write_atomic_non_symlink(
 
 pub fn normalize_lexical(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
+    let mut is_rooted = false;
     for comp in path.components() {
         match comp {
-            Component::RootDir => out.push("/"),
-            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push("/");
+                is_rooted = true;
+            }
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+                is_rooted = true;
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if !out.pop() && !is_rooted {
                     return None;
                 }
             }
@@ -546,13 +567,46 @@ mod tests {
     fn validates_package_queries_against_empty_globs_and_paths() {
         assert!(SafetyGuard::validate_package_query("discord").is_ok());
         assert!(SafetyGuard::validate_package_query("com.discordapp.Discord").is_ok());
-        for bad in ["", "   ", ".", "..", "*", "foo/bar", "foo*", "a\0b"] {
+        for bad in [
+            "", "   ", ".", "..", "-V", "-rf", "*", "foo/bar", "foo*", "a\0b",
+        ] {
             assert!(
                 SafetyGuard::validate_package_query(bad).is_err(),
                 "expected query {:?} to fail",
                 bad
             );
         }
+    }
+
+    #[test]
+    fn check_symlink_target_blocks_over_escaped_relative_and_root_paths() {
+        let dir = TempDir::new().unwrap();
+        let (paths, guard) = make_guard(dir.path());
+        let link_path = paths.config_dir.join("app/evil");
+
+        assert!(
+            guard
+                .check_symlink_target(
+                    &link_path,
+                    Path::new("../../../../../../../../../etc/shadow")
+                )
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_symlink_target(&link_path, Path::new("/../etc/ssh"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_symlink_target(&link_path, Path::new("/etc"))
+                .is_err()
+        );
+        assert!(
+            guard
+                .check_symlink_target(&link_path, Path::new("../other/settings.json"))
+                .is_ok()
+        );
     }
 
     #[test]

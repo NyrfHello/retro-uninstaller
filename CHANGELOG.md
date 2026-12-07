@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Added
+- Batched package size and metadata collection (`InstalledPackage::installed_size_bytes`, `BatchPkgInfo`) across `pacman`, `apt` (with multiarch coalescing), `dnf`/`zypper` (`rpm`), `flatpak`, `snap`, and `StandaloneIndex`.
+- Combined `pkg_bytes` + `residual_bytes` tracking in `AppFootprint` and Apps view row labels (`(N path(s), pkg X)`).
+- Untouched `.desktop` app discovery (`list_system_desktop_apps`), `custom_scan_dirs` seeding, package variant/XDG alias expansion (`expand_installed_aliases`), `StartupWMClass` bridging, and cached `ResidualIndex` for desktop/systemd scans.
+- `retro-uninstaller restore --list` (`-l`), single-filename archive resolution inside `backup_dir`, and `retro-uninstaller backups [list | prune --keep <N> --older-than <DAYS>]` with rollback storage summary in TUI `Settings (z)`.
+
+### Changed
+- TUI purge modal now clearly distinguishes `Clean App Files` vs `Purge Application`, preserves standalone binaries when keeping native packages (`collect_purge_paths`), and tracks partial multi-manager uninstall state (`mark_package_uninstalled`).
+- TUI `orphan` filter now requires at least 3 characters (`"orp..."`) to avoid broad single-letter matches, and deleting a parent directory clears marked descendants.
+- Desktop `.desktop` parser now respects `NoDisplay`/`Hidden`, `env -u`/`--unset`, and `flatpak run` flag arguments, while ignoring generic reverse-DNS tails (such as `.desktop`).
+
+### Fixed & Security
+- Hardened `SafetyGuard::validate_package_query` to reject leading-dash flags (`-V`, `-rf`), fixed rooted path normalization in `normalize_lexical` so `/../etc/ssh` cannot escape validation, and enforced `protected_roots_only` and un-normalizable target rejection in `check_symlink_target`.
+- Added regression tests covering batch sizing, alias/WMClass bridging, multi-manager purge state, `restore --list` / `backups prune`, and over-escaped symlink blocking.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
 
 use crate::paths::SystemPaths;
@@ -6,71 +7,94 @@ use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
 const IGNORED_LOCK_SYMLINKS: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket"];
 
-pub(crate) fn scan_residuals(
-    query: &ScanQuery,
-    paths: &SystemPaths,
-    collector: &mut ScanCollector<'_>,
-) {
-    let unit_dirs = [
-        paths.config_dir.join("systemd/user"),
-        paths.data_dir.join("systemd/user"),
-    ];
-    for dir in unit_dirs {
-        if !dir.is_dir() {
-            continue;
+#[derive(Default)]
+pub(crate) struct SystemdIndex {
+    units: Vec<(PathBuf, String, Vec<String>)>,
+}
+
+impl SystemdIndex {
+    pub(crate) fn build(paths: &SystemPaths, cancel: &AtomicBool) -> Self {
+        let mut index = Self::default();
+        let unit_dirs = [
+            paths.config_dir.join("systemd/user"),
+            paths.data_dir.join("systemd/user"),
+        ];
+        for dir in unit_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(&dir)
+                .max_depth(3)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    return index;
+                }
+                let path = entry.path();
+                if path == dir {
+                    continue;
+                }
+                let ft = entry.file_type();
+                if ft.is_dir() && !ft.is_symlink() {
+                    continue;
+                }
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let exec_bases = extract_exec_start_bases(path);
+                index
+                    .units
+                    .push((path.to_path_buf(), file_name, exec_bases));
+            }
         }
-        for entry in WalkDir::new(&dir)
-            .max_depth(3)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
-        {
-            let path = entry.path();
-            if path == dir {
-                continue;
-            }
-            let ft = entry.file_type();
-            if ft.is_dir() && !ft.is_symlink() {
-                continue;
-            }
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            if query.matches_name(&file_name) || unit_exec_matches(path, query) {
-                collector.push(
-                    ArtifactCategory::Systemd,
-                    path.to_path_buf(),
-                    "Systemd user unit",
-                );
+        index
+    }
+
+    pub(crate) fn scan(&self, query: &ScanQuery, collector: &mut ScanCollector<'_>) {
+        for (path, file_name, exec_bases) in &self.units {
+            if query.matches_name(file_name) || exec_bases.iter().any(|b| query.matches_name(b)) {
+                collector.push(ArtifactCategory::Systemd, path.clone(), "Systemd user unit");
             }
         }
     }
 }
 
-fn unit_exec_matches(path: &Path, query: &ScanQuery) -> bool {
+pub(crate) fn scan_residuals(
+    query: &ScanQuery,
+    paths: &SystemPaths,
+    collector: &mut ScanCollector<'_>,
+) {
+    let cancel = AtomicBool::new(false);
+    SystemdIndex::build(paths, &cancel).scan(query, collector);
+}
+
+fn extract_exec_start_bases(path: &Path) -> Vec<String> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
+        return Vec::new();
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
+        return Vec::new();
     }
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
+        return Vec::new();
     };
+    let mut bases = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(exec) = trimmed.strip_prefix("ExecStart=")
             && let Some(bin) = exec.split_whitespace().next()
         {
-            let clean = bin.trim_start_matches(['-', '@', '+', '!']);
+            let clean = bin.trim_start_matches(['-', '@', '+', '!', ':']);
             let base = Path::new(clean)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(clean);
-            if query.matches_name(base) {
-                return true;
+            if !base.is_empty() && !bases.iter().any(|b| b == base) {
+                bases.push(base.to_string());
             }
         }
     }
-    false
+    bases
 }
 
 pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollector<'_>) {

@@ -2,22 +2,26 @@ use std::collections::BTreeSet;
 
 use crate::config::Config;
 use crate::paths::SystemPaths;
-use crate::pkgmanager::is_reverse_dns;
+use crate::pkgmanager::reverse_dns_app_token;
 use crate::pkgmanager::standalone::{
     normalized_standalone_stems, search_dirs as standalone_search_dirs,
 };
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery, scan_dir_matches};
 
 const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
+    "akonadi",
     "applications",
     "autostart",
+    "baloo",
     "bash",
     "bash-completion",
     "cargo",
+    "cef_user_data",
     "color",
     "containers",
     "dconf",
     "desktop-directories",
+    "enchant",
     "environment.d",
     "fcitx",
     "fcitx5",
@@ -29,14 +33,20 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "glib-2.0",
     "gnupg",
     "go",
+    "go-build",
+    "gstreamer-1.0",
     "gtk-2.0",
     "gtk-3.0",
     "gtk-4.0",
     "gvfs-metadata",
+    "huggingface",
     "ibus",
     "icc",
     "icons",
+    "kde.org",
+    "kdedefaults",
     "keyrings",
+    "kxmlgui5",
     "locale",
     "menus",
     "mesa",
@@ -49,10 +59,15 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "pip",
     "pipewire",
     "pki",
+    "plasma",
+    "plasma-workspace",
+    "pnpm",
     "procps",
     "pulse",
     "qt5ct",
     "qt6ct",
+    "qtshadercache",
+    "radv_builtin_shaders",
     "retro-uninstaller",
     "rustup",
     "session",
@@ -61,17 +76,26 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "systemd",
     "themes",
     "thumbnails",
+    "torch",
     "trash",
     "user-dirs.dirs",
     "user-dirs.locale",
+    "uv",
     "vulkan",
     "wayland",
     "wireplumber",
     "xdg-desktop-portal",
     "xorg",
+    "yarn",
     "yay",
     "zsh",
 ];
+
+pub(crate) fn is_desktop_infra_dir(name_lower: &str) -> bool {
+    DESKTOP_INFRA_ALLOWLIST.contains(&name_lower)
+        || name_lower.starts_with("mesa_shader_cache")
+        || name_lower.starts_with("qtshadercache")
+}
 
 pub(crate) fn scan_residuals(
     query: &ScanQuery,
@@ -141,17 +165,17 @@ pub(crate) fn scan_residuals(
                 }
             }
         }
+    }
 
-        for raw_dir in &config.paths.custom_scan_dirs {
-            let expanded = paths.expand_tilde(raw_dir);
-            scan_dir_matches(
-                &expanded,
-                ArtifactCategory::Data,
-                query,
-                collector,
-                "Custom scan directory match",
-            );
-        }
+    for raw_dir in &config.paths.custom_scan_dirs {
+        let expanded = paths.expand_tilde(raw_dir);
+        scan_dir_matches(
+            &expanded,
+            ArtifactCategory::Data,
+            query,
+            collector,
+            "Custom scan directory match",
+        );
     }
 }
 
@@ -270,7 +294,7 @@ pub(crate) fn scan_orphans(
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let lower = name.to_ascii_lowercase();
-            if DESKTOP_INFRA_ALLOWLIST.contains(&lower.as_str()) {
+            if is_desktop_infra_dir(&lower) {
                 continue;
             }
             if is_known_installed(&lower, installed_ids, path_bins) {
@@ -289,9 +313,8 @@ fn is_known_installed(
     if installed_ids.contains(name_lower) || path_bins.contains(name_lower) {
         return true;
     }
-    if is_reverse_dns(name_lower)
-        && let Some(last) = name_lower.rsplit('.').next()
-        && (installed_ids.contains(last) || path_bins.contains(last))
+    if let Some(tok) = reverse_dns_app_token(name_lower)
+        && (installed_ids.contains(tok) || path_bins.contains(tok))
     {
         return true;
     }

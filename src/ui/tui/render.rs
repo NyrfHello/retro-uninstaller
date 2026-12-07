@@ -4,8 +4,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
+use crate::backup::backup_storage_summary;
 use crate::config::ThemeName;
-use crate::disktree::size::format_bytes;
+use crate::disktree::size::{format_bytes, format_unix_timestamp};
 use crate::scanner::reverse::format_owners_summary;
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{
@@ -341,27 +342,6 @@ fn format_bar_and_pct(size: u64, max_sibling: u64, total: u64, mode: GraphMode) 
     }
 }
 
-fn format_mtime(secs: u64) -> String {
-    if secs == 0 {
-        return "---- -- --".to_string();
-    }
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let min = (rem % 3_600) / 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
-}
-
 fn app_manager_tag(manager: &str, is_orphan: bool) -> String {
     if is_orphan {
         "[ORPHAN]".to_string()
@@ -414,7 +394,7 @@ fn format_row<'a>(
                 String::new()
             };
             let mtime_col = if state.show_mtime {
-                format!("{} ", format_mtime(*mtime_secs))
+                format!("{} ", format_unix_timestamp(*mtime_secs))
             } else {
                 String::new()
             };
@@ -445,6 +425,7 @@ fn format_row<'a>(
             name,
             manager,
             is_orphan,
+            pkg_bytes,
             total_bytes,
             artifact_count,
             ..
@@ -454,6 +435,16 @@ fn format_row<'a>(
                 format_bar_and_pct(*total_bytes, max_size, parent_total, state.graph_mode);
             let tag = app_manager_tag(manager, *is_orphan);
             let tag_color = if *is_orphan { theme.warn } else { theme.fg };
+            let detail_label = if *pkg_bytes > 0 && *artifact_count > 0 {
+                format!(
+                    " ({artifact_count} path(s), pkg {})",
+                    format_bytes(*pkg_bytes)
+                )
+            } else if *pkg_bytes > 0 {
+                format!(" (pkg {})", format_bytes(*pkg_bytes))
+            } else {
+                format!(" ({artifact_count} path(s))")
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("  {size_col} "), Style::default().fg(theme.fg)),
                 Span::styled(graph_col, Style::default().fg(theme.fg)),
@@ -467,10 +458,7 @@ fn format_row<'a>(
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(" ({artifact_count} path(s))"),
-                    Style::default().fg(theme.dim),
-                ),
+                Span::styled(detail_label, Style::default().fg(theme.dim)),
             ]))
         }
         DisplayRow::AppArtifact {
@@ -722,7 +710,10 @@ fn draw_popup(
                     format_bytes(info.apparent_size)
                 )),
                 Line::from(format!("Items:         {}", info.item_count)),
-                Line::from(format!("Modified:      {}", format_mtime(info.mtime_secs))),
+                Line::from(format!(
+                    "Modified:      {}",
+                    format_unix_timestamp(info.mtime_secs)
+                )),
                 Line::from(format!("Safety:        {}", info.safelist_status)),
             ];
             if let Some(ref relations) = info.relations {
@@ -871,8 +862,14 @@ fn draw_popup(
             stop_running,
             references,
         } => {
+            let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
+            let title = if has_non_standalone && !*purge_native {
+                format!(" Clean App Files: {} ", app.name)
+            } else {
+                format!(" Purge Application: {} ", app.name)
+            };
             let block = Block::default()
-                .title(format!(" Purge Application: {} ", app.name))
+                .title(title)
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.warn));
             let backup_str = if state.auto_backup { "ON" } else { "OFF" };
@@ -886,7 +883,6 @@ fn draw_popup(
             } else {
                 Style::default().fg(theme.danger)
             };
-            let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
             let pkg_note = if !has_non_standalone {
                 if app.packages.is_empty() {
                     "Orphaned residual entries only".to_string()
@@ -910,11 +906,20 @@ fn draw_popup(
             };
             let mut lines = vec![
                 Line::from(pkg_note),
-                Line::from(format!(
-                    "Matched user/app paths: {} ({})",
-                    app.artifacts.len(),
-                    format_bytes(app.total_bytes)
-                )),
+                Line::from(if app.pkg_bytes > 0 {
+                    format!(
+                        "Matched user/app paths: {} ({}) | System pkg: {}",
+                        app.artifacts.len(),
+                        format_bytes(app.residual_bytes),
+                        format_bytes(app.pkg_bytes)
+                    )
+                } else {
+                    format!(
+                        "Matched user/app paths: {} ({})",
+                        app.artifacts.len(),
+                        format_bytes(app.total_bytes)
+                    )
+                }),
                 Line::from(format!(
                     "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
                 )),
@@ -954,12 +959,19 @@ fn draw_popup(
                     references.len()
                 )));
             }
+            let confirm_label = if has_non_standalone && !*purge_native {
+                " [ Yes, Clean Files ] "
+            } else if has_non_standalone {
+                " [ Yes, Uninstall & Purge ] "
+            } else {
+                " [ Yes, Purge ] "
+            };
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::raw("   "),
                 Span::styled(" [ No ] ", no_style),
                 Span::raw("   "),
-                Span::styled(" [ Yes, Purge ] ", yes_style),
+                Span::styled(confirm_label, yes_style),
             ]));
             let lines_rect = &lines;
             let rect = centered_rect(78, (lines_rect.len() as u16 + 4).clamp(13, 19), area);
@@ -1007,13 +1019,13 @@ fn draw_popup(
             );
         }
         Popup::Settings { cursor } => {
-            let rect = centered_rect(76, 17, area);
+            let rect = centered_rect(76, 18, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
                 .title(" Settings (z) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.accent));
-            let mut lines = Vec::with_capacity(SETTING_ITEMS.len() + 4);
+            let mut lines = Vec::with_capacity(SETTING_ITEMS.len() + 5);
             for (idx, item) in SETTING_ITEMS.iter().enumerate() {
                 let (label, value, is_saved) = state.setting_display(*item);
                 let scope = if is_saved { "[saved]" } else { "[view] " };
@@ -1026,7 +1038,16 @@ fn draw_popup(
                 };
                 lines.push(Line::styled(row_text, style));
             }
+            let (b_cnt, b_bytes) = backup_storage_summary(&state.paths);
             lines.push(Line::from(""));
+            lines.push(Line::styled(
+                format!(
+                    "  Rollback backups: {} archive(s) ({}); manage via 'backups prune'",
+                    b_cnt,
+                    format_bytes(b_bytes)
+                ),
+                Style::default().fg(theme.dim),
+            ));
             lines.push(Line::styled(
                 "  [saved] options persist automatically to config.toml",
                 Style::default().fg(theme.dim),
@@ -1201,8 +1222,11 @@ mod tests {
                 extra_identifiers: vec![],
                 uninstall_cmd: vec!["pacman".into(), "-Rns".into(), "discord".into()],
                 standalone_paths: vec![],
+                installed_size_bytes: 0,
             }],
             artifacts: vec![],
+            pkg_bytes: 0,
+            residual_bytes: 0,
             total_bytes: 0,
         }];
         st.open_confirm_purge_app(
@@ -1223,6 +1247,20 @@ mod tests {
         let modal_str = format!("{:?}", term.backend().buffer());
         assert!(modal_str.contains("PID 4242 (discord)"));
         assert!(modal_str.contains("files-only rm"));
+        assert!(modal_str.contains("Clean App Files: discord"));
+        assert!(modal_str.contains("[ Yes, Clean Files ]"));
+
+        if let Popup::ConfirmPurgeApp {
+            ref mut purge_native,
+            ..
+        } = st.popup
+        {
+            *purge_native = true;
+        }
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let native_modal_str = format!("{:?}", term.backend().buffer());
+        assert!(native_modal_str.contains("Purge Application: discord"));
+        assert!(native_modal_str.contains("[ Yes, Uninstall & Purge ]"));
 
         st.popup = Popup::Notice {
             title: "Purge Complete".into(),
@@ -1456,6 +1494,8 @@ mod tests {
                 is_orphan: false,
                 packages: vec![],
                 artifacts: vec![steam_art],
+                pkg_bytes: 0,
+                residual_bytes: 4096,
                 total_bytes: 4096,
             },
             AppFootprint {
@@ -1464,6 +1504,8 @@ mod tests {
                 is_orphan: false,
                 packages: vec![],
                 artifacts: vec![wd_data, wd_cfg],
+                pkg_bytes: 0,
+                residual_bytes: 2048,
                 total_bytes: 2048,
             },
         ];

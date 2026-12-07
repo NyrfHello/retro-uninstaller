@@ -1,8 +1,11 @@
+use std::collections::{BTreeSet, HashMap};
+
 use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
-    CommandRunner, InstalledPackage, PackageManager, execute_uninstall_cmd,
-    extract_identifiers_from_filelist, lines_from_cmd, maybe_sudo,
+    BatchPkgInfo, CommandRunner, InstalledPackage, PackageManager, execute_uninstall_cmd,
+    extract_identifiers_from_filelist, lines_from_cmd, maybe_sudo, parse_human_size,
+    record_filelist_path,
 };
 use crate::safety::SafetyGuard;
 
@@ -27,6 +30,7 @@ impl PackageManager for PacmanManager {
         if info.status_code != 0 {
             return None;
         }
+        let installed_size_bytes = parse_pacman_qi_size(&info.stdout);
         let extra_identifiers = runner
             .run("pacman", &["-Qlq", query])
             .ok()
@@ -41,6 +45,7 @@ impl PackageManager for PacmanManager {
             extra_identifiers,
             uninstall_cmd: maybe_sudo(&["pacman", "-Rns", "--noconfirm", query], runner),
             standalone_paths: Vec::new(),
+            installed_size_bytes,
         })
     }
 
@@ -69,6 +74,113 @@ impl PackageManager for PacmanManager {
     fn removal_preview(&self, pkg: &InstalledPackage, runner: &dyn CommandRunner) -> Vec<String> {
         preview_remove(&pkg.canonical_id, runner)
     }
+}
+
+fn parse_pacman_qi_size(stdout: &str) -> u64 {
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim() == "Installed Size"
+        {
+            return parse_human_size(v);
+        }
+    }
+    0
+}
+
+/// Fetches installed package sizes, install reasons, and filelists across all pacman packages
+/// in two batch calls (`pacman -Qi` and `pacman -Ql`) instead of per-package subprocesses.
+pub(crate) fn list_batch_packages(runner: &dyn CommandRunner) -> Option<Vec<BatchPkgInfo>> {
+    let qi = runner.run("pacman", &["-Qi"]).ok()?;
+    if qi.status_code != 0 || qi.stdout.trim().is_empty() {
+        return None;
+    }
+
+    let mut pkgs = Vec::new();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_size = 0u64;
+    let mut cur_explicit = false;
+
+    let flush_pkg = |name: Option<String>,
+                     size: u64,
+                     explicit: bool,
+                     pkgs: &mut Vec<BatchPkgInfo>,
+                     map: &mut HashMap<String, usize>| {
+        if let Some(n) = name
+            && !n.is_empty()
+        {
+            let idx = pkgs.len();
+            map.insert(n.clone(), idx);
+            pkgs.push(BatchPkgInfo {
+                manager: "pacman",
+                name: n,
+                installed_size_bytes: size,
+                explicit,
+                extra_identifiers: Vec::new(),
+                desktop_stems: Vec::new(),
+            });
+        }
+    };
+
+    for line in qi.stdout.lines() {
+        if line.trim().is_empty() {
+            flush_pkg(
+                cur_name.take(),
+                cur_size,
+                cur_explicit,
+                &mut pkgs,
+                &mut name_to_idx,
+            );
+            cur_size = 0;
+            cur_explicit = false;
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace)
+            && let Some((k, v)) = line.split_once(':')
+        {
+            match k.trim() {
+                "Name" => cur_name = Some(v.trim().to_string()),
+                "Installed Size" => cur_size = parse_human_size(v),
+                "Install Reason" => cur_explicit = v.contains("Explicitly installed"),
+                _ => {}
+            }
+        }
+    }
+    flush_pkg(
+        cur_name,
+        cur_size,
+        cur_explicit,
+        &mut pkgs,
+        &mut name_to_idx,
+    );
+
+    if pkgs.is_empty() {
+        return None;
+    }
+
+    if let Ok(ql) = runner.run("pacman", &["-Ql"])
+        && ql.status_code == 0
+    {
+        let mut extra_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        let mut desktop_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        for line in ql.stdout.lines() {
+            if let Some((pkg_name, path_part)) = line.split_once(' ')
+                && let Some(&idx) = name_to_idx.get(pkg_name.trim())
+            {
+                record_filelist_path(
+                    path_part.trim(),
+                    &mut extra_sets[idx],
+                    Some(&mut desktop_sets[idx]),
+                );
+            }
+        }
+        for (idx, pkg) in pkgs.iter_mut().enumerate() {
+            pkg.extra_identifiers = std::mem::take(&mut extra_sets[idx]).into_iter().collect();
+            pkg.desktop_stems = std::mem::take(&mut desktop_sets[idx]).into_iter().collect();
+        }
+    }
+
+    Some(pkgs)
 }
 
 /// Simulates `pacman -Rs -p <pkg>` to list target and orphan dependencies that would be removed.

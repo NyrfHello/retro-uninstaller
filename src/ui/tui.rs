@@ -556,6 +556,41 @@ fn handle_delete_effect(
     );
 }
 
+fn collect_purge_paths(
+    app: &crate::ui::tui::scanner_bg::AppFootprint,
+    purge_native: bool,
+) -> Vec<PathBuf> {
+    let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
+    let include_standalone = purge_native || !has_non_standalone;
+
+    let mut all_paths: Vec<PathBuf> = Vec::new();
+    for art in &app.artifacts {
+        if !include_standalone {
+            let is_standalone_art = app
+                .packages
+                .iter()
+                .filter(|p| p.manager == "standalone")
+                .any(|p| p.standalone_paths.contains(&art.path));
+            if is_standalone_art {
+                continue;
+            }
+        }
+        if !all_paths.contains(&art.path) {
+            all_paths.push(art.path.clone());
+        }
+    }
+    if include_standalone {
+        for pkg in &app.packages {
+            for sp in &pkg.standalone_paths {
+                if !all_paths.contains(sp) {
+                    all_paths.push(sp.clone());
+                }
+            }
+        }
+    }
+    all_paths
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_purge_app_effect(
     term: &mut TerminalGuard,
@@ -568,14 +603,7 @@ fn handle_purge_app_effect(
     paths: &SystemPaths,
     guard: &SafetyGuard,
 ) -> Result<()> {
-    let mut all_paths: Vec<PathBuf> = app.artifacts.iter().map(|a| a.path.clone()).collect();
-    for pkg in &app.packages {
-        for sp in &pkg.standalone_paths {
-            if !all_paths.contains(sp) {
-                all_paths.push(sp.clone());
-            }
-        }
-    }
+    let all_paths = collect_purge_paths(app, purge_native);
 
     for p in &all_paths {
         if let Err(err) = guard.check_deletable(p) {
@@ -619,18 +647,21 @@ fn handle_purge_app_effect(
         }
     }
 
-    let mut native_removed = false;
+    let mut uninstalled_pkg_bytes = 0u64;
     if purge_native {
         for pkg in &app.packages {
             if pkg.manager == "standalone" {
-                native_removed = true;
                 continue;
             }
             term.suspend()?;
             let res = uninstall_via_manager(pkg, &runner, guard, false);
             term.resume()?;
             match res {
-                Ok(_) => native_removed = true,
+                Ok(_) => {
+                    uninstalled_pkg_bytes =
+                        uninstalled_pkg_bytes.saturating_add(pkg.installed_size_bytes);
+                    state.mark_package_uninstalled(&app.name, pkg.manager, &pkg.canonical_id);
+                }
                 Err(err) => {
                     state.popup = Popup::Notice {
                         title: "Package Removal Failed".into(),
@@ -641,9 +672,6 @@ fn handle_purge_app_effect(
                 }
             }
         }
-    }
-    if native_removed {
-        state.mark_app_packages_uninstalled(&app.name);
     }
 
     let mut removed = Vec::new();
@@ -662,18 +690,25 @@ fn handle_purge_app_effect(
         }
     }
 
-    if purge_native || !app.packages.iter().any(|p| p.manager != "standalone") {
+    let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
+    if purge_native || !has_non_standalone {
+        let total_reclaimed = reclaimed.saturating_add(uninstalled_pkg_bytes);
         state.remove_purged_app(&app.name, &removed);
+        state.status_msg = format!(
+            "Purged '{}', reclaimed {}{}",
+            app.name,
+            format_bytes(total_reclaimed),
+            backup_note
+        );
     } else {
         state.remove_deleted_paths(&removed);
+        state.status_msg = format!(
+            "Cleaned '{}' residuals, reclaimed {} (package kept){}",
+            app.name,
+            format_bytes(reclaimed),
+            backup_note
+        );
     }
-
-    state.status_msg = format!(
-        "Purged '{}', reclaimed {}{}",
-        app.name,
-        format_bytes(reclaimed),
-        backup_note
-    );
     if !references.is_empty() {
         let mut lines: Vec<String> = references
             .iter()
@@ -729,5 +764,80 @@ mod tests {
         let had_popup = !matches!(st.popup, Popup::None);
         let eff = st.handle_key(press, &guard);
         assert!(should_break_drain(&eff, had_popup, &st));
+    }
+
+    #[test]
+    fn collect_purge_paths_preserves_standalone_when_keeping_native_packages() {
+        use crate::pkgmanager::InstalledPackage;
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::AppFootprint;
+
+        let bin = PathBuf::from("/home/u/.local/bin/mytool");
+        let opt_dir = PathBuf::from("/opt/mytool");
+        let cfg = PathBuf::from("/home/u/.config/mytool");
+
+        let mixed = AppFootprint {
+            name: "mytool".into(),
+            manager: "pacman,standalone".into(),
+            is_orphan: false,
+            packages: vec![
+                InstalledPackage {
+                    manager: "pacman",
+                    canonical_id: "mytool".into(),
+                    display_name: "mytool".into(),
+                    extra_identifiers: vec![],
+                    uninstall_cmd: vec![],
+                    standalone_paths: vec![],
+                    installed_size_bytes: 5_000,
+                },
+                InstalledPackage {
+                    manager: "standalone",
+                    canonical_id: "mytool".into(),
+                    display_name: "mytool".into(),
+                    extra_identifiers: vec![],
+                    uninstall_cmd: vec![],
+                    standalone_paths: vec![bin.clone(), opt_dir.clone()],
+                    installed_size_bytes: 0,
+                },
+            ],
+            artifacts: vec![
+                Artifact {
+                    category: ArtifactCategory::Binary,
+                    path: bin.clone(),
+                    size_bytes: 200,
+                    reason: "bin".into(),
+                },
+                Artifact {
+                    category: ArtifactCategory::System,
+                    path: opt_dir.clone(),
+                    size_bytes: 400,
+                    reason: "opt".into(),
+                },
+                Artifact {
+                    category: ArtifactCategory::Config,
+                    path: cfg.clone(),
+                    size_bytes: 100,
+                    reason: "cfg".into(),
+                },
+            ],
+            pkg_bytes: 5_000,
+            residual_bytes: 700,
+            total_bytes: 5_700,
+        };
+
+        assert_eq!(collect_purge_paths(&mixed, false), vec![cfg.clone()]);
+        assert_eq!(
+            collect_purge_paths(&mixed, true),
+            vec![bin.clone(), opt_dir.clone(), cfg.clone()]
+        );
+
+        // Pure standalone apps always include standalone_paths even with purge_native = false
+        let mut pure_standalone = mixed;
+        pure_standalone.packages.remove(0);
+        pure_standalone.manager = "standalone".into();
+        assert_eq!(
+            collect_purge_paths(&pure_standalone, false),
+            vec![bin, opt_dir, cfg]
+        );
     }
 }

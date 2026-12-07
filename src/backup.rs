@@ -4,7 +4,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -12,9 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tar::{Archive, Builder, EntryType, Header};
 use walkdir::WalkDir;
 
+use crate::cli::BackupsAction;
+use crate::commands::AppContext;
+use crate::disktree::size::{format_bytes, format_unix_timestamp};
 use crate::error::{Result, RetroError};
 use crate::paths::SystemPaths;
 use crate::safety::{SafetyGuard, normalize_lexical};
+use crate::ui::prompt::ask_yes_no;
 
 pub const MANIFEST_NAME: &str = ".retro-manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
@@ -40,6 +44,16 @@ pub struct RestoreReport {
     pub target: String,
     pub restored_paths: Vec<PathBuf>,
     pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSummary {
+    pub archive_path: PathBuf,
+    pub file_name: String,
+    pub target: String,
+    pub created_unix_secs: u64,
+    pub entry_count: usize,
+    pub archive_size_bytes: u64,
 }
 
 fn sanitize_filename_part(raw: &str) -> String {
@@ -309,6 +323,238 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
     ))
 }
 
+fn is_backup_archive_file(path: &Path, meta: &std::fs::Metadata) -> bool {
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".tar.gz"))
+}
+
+/// Lists rollback `.tar.gz` archives in `paths.backup_dir()`, sorted newest-first.
+pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
+    let dir = paths.backup_dir();
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !is_backup_archive_file(&path, &meta) {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (target, created_unix_secs, entry_count) = match inspect_backup(&path) {
+            Ok(m) => (m.target, m.created_unix_secs, m.entries.len()),
+            Err(_) => (file_name.clone(), mtime_secs, 0),
+        };
+        out.push(BackupSummary {
+            archive_path: path,
+            file_name,
+            target,
+            created_unix_secs,
+            entry_count,
+            archive_size_bytes: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_unix_secs
+            .cmp(&a.created_unix_secs)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    Ok(out)
+}
+
+/// Fast metadata-only count and total bytes of `.tar.gz` archives in `paths.backup_dir()`.
+pub fn backup_storage_summary(paths: &SystemPaths) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(paths.backup_dir()) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && is_backup_archive_file(&path, &meta)
+        {
+            count += 1;
+            total = total.saturating_add(meta.len());
+        }
+    }
+    (count, total)
+}
+
+/// Selects backups to prune from a newest-first `BackupSummary` slice.
+/// Defaults to keeping the 5 newest backups if neither `keep_newest` nor `older_than_days` is set.
+pub fn plan_backup_prune(
+    backups_newest_first: &[BackupSummary],
+    keep_newest: Option<usize>,
+    older_than_days: Option<u64>,
+    now_unix_secs: u64,
+) -> Vec<&BackupSummary> {
+    let effective_keep = if keep_newest.is_none() && older_than_days.is_none() {
+        Some(5)
+    } else {
+        keep_newest
+    };
+    let cutoff_secs = older_than_days.map(|d| d.saturating_mul(86_400));
+
+    backups_newest_first
+        .iter()
+        .enumerate()
+        .filter(|(idx, b)| {
+            if effective_keep.is_some_and(|k| *idx < k) {
+                return false;
+            }
+            if let Some(max_age) = cutoff_secs {
+                return now_unix_secs.saturating_sub(b.created_unix_secs) >= max_age;
+            }
+            true
+        })
+        .map(|(_, b)| b)
+        .collect()
+}
+
+/// Executes `retro-uninstaller backups [list|prune]`.
+pub fn execute_backups_cmd<R: BufRead, W: Write>(
+    action: Option<BackupsAction>,
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<()> {
+    match action.unwrap_or(BackupsAction::List) {
+        BackupsAction::List => list_backups_cmd(ctx),
+        BackupsAction::Prune { keep, older_than } => prune_backups_cmd(keep, older_than, ctx),
+    }
+}
+
+/// Prints stored rollback backups and total storage size.
+pub fn list_backups_cmd<R: BufRead, W: Write>(ctx: &mut AppContext<'_, R, W>) -> Result<()> {
+    ctx.printer.banner("RETRO-UNINSTALLER BACKUPS")?;
+    let backups = list_backups(ctx.paths)?;
+    if backups.is_empty() {
+        ctx.printer.info(&format!(
+            "No rollback backups found in {}.",
+            ctx.paths.display_path(&ctx.paths.backup_dir())
+        ))?;
+        return Ok(());
+    }
+
+    let mut total_bytes = 0u64;
+    for (idx, b) in backups.iter().enumerate() {
+        total_bytes = total_bytes.saturating_add(b.archive_size_bytes);
+        ctx.printer.line(&format!(
+            "  [{:>2}] {}  {:>9}  {} ({} path(s)) -> {}",
+            idx + 1,
+            format_unix_timestamp(b.created_unix_secs),
+            format_bytes(b.archive_size_bytes),
+            b.target,
+            b.entry_count,
+            ctx.paths.display_path(&b.archive_path)
+        ))?;
+    }
+    ctx.printer.separator()?;
+    ctx.printer.info(&format!(
+        "{} backup archive(s), total storage: {}",
+        backups.len(),
+        format_bytes(total_bytes)
+    ))?;
+    ctx.printer
+        .substep("Restore: retro-uninstaller restore <archive>")?;
+    ctx.printer
+        .substep("Prune old backups: retro-uninstaller backups prune --keep 5")?;
+    Ok(())
+}
+
+/// Evaluates and deletes expired rollback backups per retention flags.
+pub fn prune_backups_cmd<R: BufRead, W: Write>(
+    keep: Option<usize>,
+    older_than: Option<u64>,
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<()> {
+    ctx.printer.banner("RETRO-UNINSTALLER BACKUP PRUNE")?;
+    let backups = list_backups(ctx.paths)?;
+    if backups.is_empty() {
+        ctx.printer.info("No rollback backups found to prune.")?;
+        return Ok(());
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let candidates = plan_backup_prune(&backups, keep, older_than, now_secs);
+    if candidates.is_empty() {
+        ctx.printer
+            .info("All stored rollback backups satisfy the retention rules; nothing to prune.")?;
+        return Ok(());
+    }
+
+    let total_bytes = candidates
+        .iter()
+        .fold(0u64, |acc, b| acc.saturating_add(b.archive_size_bytes));
+    ctx.printer.warn(&format!(
+        "Found {} backup archive(s) eligible for pruning ({}):",
+        candidates.len(),
+        format_bytes(total_bytes)
+    ))?;
+    for b in &candidates {
+        ctx.printer.substep(&format!(
+            "{}  {:>9}  {}",
+            format_unix_timestamp(b.created_unix_secs),
+            format_bytes(b.archive_size_bytes),
+            ctx.paths.display_path(&b.archive_path)
+        ))?;
+    }
+
+    if ctx.opts.dry_run {
+        ctx.printer
+            .info("[DRY RUN] Simulation complete. No backups were deleted.")?;
+        return Ok(());
+    }
+
+    if ctx.should_confirm() {
+        let palette = *ctx.printer.palette();
+        let ok = ask_yes_no(
+            ctx.reader,
+            ctx.printer.writer_mut(),
+            &format!(
+                "Delete {} rollback archive(s) and reclaim {}?",
+                candidates.len(),
+                format_bytes(total_bytes)
+            ),
+            false,
+            &palette,
+        )?;
+        if !ok {
+            ctx.printer.warn("Aborted. No backups were deleted.")?;
+            return Ok(());
+        }
+    }
+
+    let mut reclaimed = 0u64;
+    for b in candidates {
+        ctx.guard.safe_remove(&b.archive_path)?;
+        reclaimed = reclaimed.saturating_add(b.archive_size_bytes);
+        ctx.printer
+            .removed(&ctx.paths.display_path(&b.archive_path))?;
+    }
+    ctx.printer.success(&format!(
+        "Pruned old rollback backups, reclaimed {}.",
+        format_bytes(reclaimed)
+    ))?;
+    Ok(())
+}
+
 fn map_archive_entry_dest(
     entry_path: &Path,
     manifest: &BackupManifest,
@@ -460,7 +706,7 @@ pub fn restore_backup(
     let file = File::open(archive_path)?;
     let dec = GzDecoder::new(file);
     let mut archive = Archive::new(dec);
-    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut deferred_dir_modes: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
@@ -468,7 +714,8 @@ pub fn restore_backup(
         if raw_path == Path::new(MANIFEST_NAME) {
             continue;
         }
-        let (_, dest) = map_archive_entry_dest(&raw_path, &manifest)?;
+        let (idx, dest) = map_archive_entry_dest(&raw_path, &manifest)?;
+        let entry_root = &manifest.entries[idx].original_path;
         guard.check_restorable(&dest)?;
 
         let kind = entry.header().entry_type();
@@ -487,7 +734,7 @@ pub fn restore_backup(
                 // Ensure owner write bit while unpacking child entries; real mode applied last.
                 set_permissions_if_unix(&dest, 0o700);
                 if let Some(m) = mode {
-                    deferred_dir_modes.push((dest, m));
+                    deferred_dir_modes.push((entry_root.clone(), dest, m));
                 }
             }
             EntryType::Regular | EntryType::Continuous => {
@@ -523,8 +770,10 @@ pub fn restore_backup(
     }
 
     // Apply directory modes deepest-first so read-only parent dirs don't lock children
-    for (dir_path, mode) in deferred_dir_modes.into_iter().rev() {
-        set_permissions_if_unix(&dir_path, mode);
+    for (entry_root, dir_path, mode) in deferred_dir_modes.into_iter().rev() {
+        if has_no_symlink_within_root(&entry_root, &dir_path) {
+            set_permissions_if_unix(&dir_path, mode);
+        }
     }
 
     Ok(RestoreReport {
@@ -547,6 +796,25 @@ fn remove_existing_dest(dest: &Path, guard: &SafetyGuard) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn has_no_symlink_within_root(entry_root: &Path, dir_path: &Path) -> bool {
+    let mut cur = dir_path;
+    loop {
+        let Ok(meta) = std::fs::symlink_metadata(cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+        if cur == entry_root {
+            return true;
+        }
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
 }
 
 fn set_permissions_if_unix(path: &Path, mode: u32) {
@@ -818,6 +1086,112 @@ mod tests {
     }
 
     #[test]
+    fn restore_blocks_over_escaped_symlink_and_does_not_chmod_colliding_symlink() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+
+        // 1. Over-escaped relative symlink targeting /etc/shadow must be rejected
+        let esc_tar = dir.path().join("over-escape.tar.gz");
+        {
+            let file = File::create(&esc_tar).unwrap();
+            let mut builder = Builder::new(GzEncoder::new(file, Compression::default()));
+            let manifest = BackupManifest {
+                version: 1,
+                target: "esc".into(),
+                created_unix_secs: 0,
+                entries: vec![BackupEntry {
+                    archive_root: "items/0".into(),
+                    original_path: paths.config_dir.join("app"),
+                    is_dir: true,
+                    is_symlink: false,
+                }],
+            };
+            let mb = serde_json::to_vec(&manifest).unwrap();
+            let mut mh = Header::new_gnu();
+            mh.set_size(mb.len() as u64);
+            mh.set_mode(0o644);
+            mh.set_cksum();
+            builder
+                .append_data(&mut mh, MANIFEST_NAME, mb.as_slice())
+                .unwrap();
+
+            let mut sh = Header::new_gnu();
+            sh.set_entry_type(EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_link_name("../../../../../../../../../etc/shadow")
+                .unwrap();
+            sh.set_cksum();
+            builder
+                .append_data(&mut sh, "items/0/evil", std::io::empty())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(restore_backup(&esc_tar, &guard, true).is_err());
+        assert!(restore_backup(&esc_tar, &guard, false).is_err());
+
+        // 2. Nested directory followed by symlink replacing parent must not chmod symlink target subdirs
+        let target_dir = paths.home.join("victim_dir");
+        let target_sub = target_dir.join("sub");
+        std::fs::create_dir_all(&target_sub).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&target_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let collide_tar = dir.path().join("collide.tar.gz");
+        {
+            let file = File::create(&collide_tar).unwrap();
+            let mut builder = Builder::new(GzEncoder::new(file, Compression::default()));
+            let manifest = BackupManifest {
+                version: 1,
+                target: "collide".into(),
+                created_unix_secs: 0,
+                entries: vec![BackupEntry {
+                    archive_root: "items/0".into(),
+                    original_path: paths.config_dir.join("collide_app"),
+                    is_dir: true,
+                    is_symlink: false,
+                }],
+            };
+            let mb = serde_json::to_vec(&manifest).unwrap();
+            let mut mh = Header::new_gnu();
+            mh.set_size(mb.len() as u64);
+            mh.set_mode(0o644);
+            mh.set_cksum();
+            builder
+                .append_data(&mut mh, MANIFEST_NAME, mb.as_slice())
+                .unwrap();
+
+            for path in ["items/0/slot", "items/0/slot/sub"] {
+                let mut dh = Header::new_gnu();
+                dh.set_entry_type(EntryType::Directory);
+                dh.set_size(0);
+                dh.set_mode(0o777);
+                dh.set_cksum();
+                builder
+                    .append_data(&mut dh, path, std::io::empty())
+                    .unwrap();
+            }
+
+            let mut sh = Header::new_gnu();
+            sh.set_entry_type(EntryType::Symlink);
+            sh.set_size(0);
+            sh.set_mode(0o777);
+            sh.set_link_name(&target_dir).unwrap();
+            sh.set_cksum();
+            builder
+                .append_data(&mut sh, "items/0/slot", std::io::empty())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        restore_backup(&collide_tar, &guard, false).unwrap();
+        let victim_mode = std::fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777;
+        let victim_sub_mode = std::fs::metadata(&target_sub).unwrap().permissions().mode() & 0o777;
+        assert_eq!(victim_mode, 0o700);
+        assert_eq!(victim_sub_mode, 0o700);
+    }
+
+    #[test]
     fn create_backup_of_cache_dir_skips_backup_dir_and_archive_self() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
@@ -905,5 +1279,51 @@ mod tests {
         let cache_link = paths.home.join("cache_link");
         symlink(&paths.cache_dir, &cache_link).unwrap();
         assert!(!targets_overlap_backup_dir(&[cache_link], &paths));
+    }
+
+    #[test]
+    fn list_backups_and_plan_backup_prune_preserve_newest_and_recent_archives() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let src = paths.config_dir.join("demo");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+
+        let created = create_backup("demo", std::slice::from_ref(&src), &paths).unwrap();
+        let listed = list_backups(&paths).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].archive_path, created);
+        assert_eq!(listed[0].target, "demo");
+        assert_eq!(listed[0].entry_count, 1);
+
+        let (cnt, bytes) = backup_storage_summary(&paths);
+        assert_eq!(cnt, 1);
+        assert!(bytes > 0);
+
+        let synthetic: Vec<BackupSummary> = [1000u64, 900, 800, 100, 50]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ts)| BackupSummary {
+                archive_path: PathBuf::from(format!("/tmp/b-{i}.tar.gz")),
+                file_name: format!("b-{i}.tar.gz"),
+                target: format!("app-{i}"),
+                created_unix_secs: ts,
+                entry_count: 1,
+                archive_size_bytes: 100,
+            })
+            .collect();
+
+        let now = 1000 + 40 * 86_400;
+        let keep2: Vec<_> = plan_backup_prune(&synthetic, Some(2), None, now)
+            .into_iter()
+            .map(|b| b.file_name.as_str())
+            .collect();
+        assert_eq!(keep2, vec!["b-2.tar.gz", "b-3.tar.gz", "b-4.tar.gz"]);
+
+        // Recent archive at ts=1000 is within 30 days of `now_recent`, older ones are not
+        let now_recent = 1000 + 5 * 86_400;
+        let age_only = plan_backup_prune(&synthetic, None, Some(1), now_recent);
+        assert_eq!(age_only.len(), 5);
+        assert_eq!(plan_backup_prune(&synthetic, Some(0), None, now).len(), 5);
     }
 }
