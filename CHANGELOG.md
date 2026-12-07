@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
 ### Added
 - Interactive live search/filter (`f` / `/`) across Apps and Files views in the TUI.
 - Metadata and reverse-reference modal (`i`) showing package owners and dotfile/systemd/desktop references.
@@ -16,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Polished TUI help overlay, selection highlighting, and `Esc` navigation handling.
-- Updated `README.md` with `--dry-run` quick start, alternative comparison table, and `x86_64`/`aarch64` install guidance.
+- Updated `README.md` with automated prebuilt install first, `--dry-run` quick start, alternative comparison table, and `x86_64`/`aarch64` install guidance.
 
 ## [0.1.0-alpha] - 2026-12-05
 
