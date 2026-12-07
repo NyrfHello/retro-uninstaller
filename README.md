@@ -1,4 +1,8 @@
-# retro-uninstaller
+---
+
+<img width="1457" height="142" alt="image" src="https://github.com/user-attachments/assets/ed958e79-3028-4c59-a29b-b8e6ed4de5ce" />
+
+---
 
 **Find forgotten, space-hogging apps across Linux (`pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, AppImages) and remove them cleanly with `.tar.gz` rollback.**
 
@@ -8,24 +12,6 @@
 [![Rust: 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
 
 <img width="1213" height="297" alt="retro-uninstaller TUI preview" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
-
-<details>
-<summary>RETRO-UNINSTALLER ASCII Banner</summary>
-
-```text
- ______     ______     ______   ______     ______
-/\  == \   /\  ___\   /\__  _\ /\  == \   /\  __ \
-\ \  __<   \ \  __\   \/_/\ \/ \ \  __<   \ \ \/\ \
- \ \_\ \_\  \ \_____\    \ \_\  \ \_\ \_\  \ \_____\
-  \/_/ /_/   \/_____/     \/_/   \/_/ /_/   \/_____/
- __  __     __   __     __     __   __     ______     ______   ______     __         __         ______     ______
-/\ \/\ \   /\ "-.\ \   /\ \   /\ "-.\ \   /\  ___\   /\__  _\ /\  __ \   /\ \       /\ \       /\  ___\   /\  == \
-\ \ \_\ \  \ \ \-.  \  \ \ \  \ \ \-.  \  \ \___  \  \/_/\ \/ \ \  __ \  \ \ \____  \ \ \____  \ \  __\   \ \  __<
- \ \_____\  \ \_\\"\_\  \ \_\  \ \_\\"\_\  \/\_____\    \ \_\  \ \_\ \_\  \ \_____\  \ \_____\  \ \_____\  \ \_\ \_\
-  \/_____/   \/_/ \/_/   \/_/   \/_/ \/_/   \/_____/     \/_/   \/_/\/_/   \/_____/   \/_____/   \/_____/   \/_/ /_/
-```
-
-</details>
 
 ---
 
