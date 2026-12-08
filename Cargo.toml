@@ -1,12 +1,11 @@
 [package]
 name = "retro-uninstaller"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "Linux app uninstaller and junk-file remover with a size-sorted App List and DiskTree TUI"
 repository = "https://github.com/NyrfHello/retro-uninstaller"
-homepage = "https://github.com/NyrfHello/retro-uninstaller"
 readme = "README.md"
 keywords = ["linux", "uninstaller", "tui", "disk-usage", "cli"]
 categories = ["command-line-utilities", "filesystem"]
