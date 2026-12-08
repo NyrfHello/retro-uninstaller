@@ -61,7 +61,7 @@ pub(crate) fn parse_desktop_file(path: &Path) -> Option<DesktopMeta> {
     Some(meta)
 }
 
-pub(crate) fn list_system_desktop_apps(paths: &SystemPaths) -> Vec<SystemDesktopApp> {
+fn application_desktop_dirs(paths: &SystemPaths) -> Vec<PathBuf> {
     let mut dirs = vec![
         paths.system_usr_share.join("applications"),
         paths.data_dir.join("applications"),
@@ -74,6 +74,45 @@ pub(crate) fn list_system_desktop_apps(paths: &SystemPaths) -> Vec<SystemDesktop
     if paths.system_usr_share == Path::new("/usr/share") {
         dirs.push(PathBuf::from("/usr/local/share/applications"));
     }
+    dirs
+}
+
+/// Collects lowercase `.desktop` file stems (and `<stem>.desktop` IDs) across all standard app dirs,
+/// including `NoDisplay=true` / `Hidden=true` entries used as MIME handlers.
+pub(crate) fn collect_known_desktop_ids(paths: &SystemPaths) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for dir in application_desktop_dirs(paths) {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&dir)
+            .max_depth(2)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+            {
+                ids.insert(format!("{stem}.desktop"));
+                ids.insert(stem);
+            }
+        }
+    }
+    ids
+}
+
+pub(crate) fn list_system_desktop_apps(paths: &SystemPaths) -> Vec<SystemDesktopApp> {
+    let dirs = application_desktop_dirs(paths);
     let mut out = Vec::new();
     for dir in dirs {
         if !dir.is_dir() {
@@ -447,7 +486,7 @@ pub(crate) fn scan_broken(
     }
 }
 
-fn binary_exists(bin: &str, paths: &SystemPaths) -> bool {
+pub(crate) fn binary_exists(bin: &str, paths: &SystemPaths) -> bool {
     let p = Path::new(bin);
     if p.is_absolute() {
         return p.exists();

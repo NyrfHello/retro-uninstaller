@@ -20,9 +20,11 @@ pub fn execute<R: BufRead, W: Write>(
     let mut combined = Vec::new();
     combined.extend(report.orphan_residuals);
     combined.extend(report.broken_desktops.clone());
+    combined.extend(report.broken_systemd.clone());
     combined.extend(report.dead_symlinks);
 
-    if combined.is_empty() && report.manager_orphans.is_empty() {
+    if combined.is_empty() && report.broken_mimeapps.is_empty() && report.manager_orphans.is_empty()
+    {
         ctx.printer
             .success("No orphaned residuals, broken launchers, or dead links found.")?;
         return Ok(());
@@ -34,9 +36,16 @@ pub fn execute<R: BufRead, W: Write>(
             combined.len()
         ))?;
         let _ = print_artifact_table(&combined, ctx)?;
-        if !ctx.opts.verbose && !report.broken_desktops.is_empty() {
-            for item in &report.broken_desktops {
-                if item.category == ArtifactCategory::Desktop {
+        if !ctx.opts.verbose {
+            for item in report
+                .broken_desktops
+                .iter()
+                .chain(report.broken_systemd.iter())
+            {
+                if matches!(
+                    item.category,
+                    ArtifactCategory::Desktop | ArtifactCategory::Systemd
+                ) {
                     ctx.printer.substep(&format!(
                         "{}: {}",
                         ctx.paths.display_path(&item.path),
@@ -44,6 +53,21 @@ pub fn execute<R: BufRead, W: Write>(
                     ))?;
                 }
             }
+        }
+    }
+
+    if !report.broken_mimeapps.is_empty() {
+        ctx.printer.warn(&format!(
+            "Found {} broken mimeapps.list handler line(s):",
+            report.broken_mimeapps.len()
+        ))?;
+        for r in &report.broken_mimeapps {
+            ctx.printer.substep(&format!(
+                "{}:{} -> {}",
+                ctx.paths.display_path(&r.path),
+                r.line_number,
+                r.line_preview
+            ))?;
         }
     }
 

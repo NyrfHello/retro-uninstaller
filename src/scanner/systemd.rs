@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
 
 use crate::paths::SystemPaths;
-use crate::scanner::desktop::extract_exec_cmd_and_args;
+use crate::scanner::desktop::{binary_exists, extract_exec_cmd_and_args};
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
 const IGNORED_LOCK_SYMLINKS: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket"];
@@ -141,4 +141,103 @@ pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollec
             }
         }
     }
+}
+
+pub(crate) fn scan_broken_units(paths: &SystemPaths, collector: &mut ScanCollector<'_>) {
+    for dir in [
+        paths.config_dir.join("systemd/user"),
+        paths.data_dir.join("systemd/user"),
+    ] {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&dir)
+            .max_depth(3)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let path = entry.path();
+            if path == dir {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    continue;
+                }
+                let Some((key, val)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                if !matches!(
+                    key.trim(),
+                    "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecReload"
+                ) {
+                    continue;
+                }
+                let raw_val = val.trim();
+                const PREFIX_CHARS: &[char] = &['-', '@', '+', '!', ':'];
+                let has_ignore_failure = raw_val
+                    .chars()
+                    .take_while(|c| PREFIX_CHARS.contains(c))
+                    .any(|c| c == '-');
+                // systemd '-' prefix anywhere in the leading prefix cluster ignores a missing binary
+                if has_ignore_failure {
+                    continue;
+                }
+                let cleaned_val = raw_val.trim_start_matches(PREFIX_CHARS);
+                let Some((cmd, _)) = extract_exec_cmd_and_args(cleaned_val) else {
+                    continue;
+                };
+                let cmd_clean = cmd.trim_start_matches(PREFIX_CHARS);
+                let expanded_cmd: std::borrow::Cow<'_, str> = if let Some(rest) =
+                    cmd_clean.strip_prefix("%h/")
+                {
+                    std::borrow::Cow::Owned(paths.home.join(rest).to_string_lossy().into_owned())
+                } else if cmd_clean == "%h" {
+                    std::borrow::Cow::Owned(paths.home.to_string_lossy().into_owned())
+                } else {
+                    std::borrow::Cow::Borrowed(cmd_clean)
+                };
+                if expanded_cmd.is_empty() || has_unexpanded_systemd_specifier(&expanded_cmd) {
+                    continue;
+                }
+                if !binary_exists(&expanded_cmd, paths) {
+                    collector.push(
+                        ArtifactCategory::Systemd,
+                        path.to_path_buf(),
+                        format!("Broken systemd unit (missing '{cmd_clean}')"),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn has_unexpanded_systemd_specifier(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes[i + 1] == b'%' {
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1].is_ascii_alphabetic() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
