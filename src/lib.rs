@@ -9,6 +9,7 @@ pub mod pkgmanager;
 pub mod process;
 pub mod safety;
 pub mod scanner;
+pub mod trash;
 pub mod ui;
 
 use std::io::{BufRead, IsTerminal, Write};
