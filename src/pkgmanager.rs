@@ -183,14 +183,16 @@ const PKG_VARIANT_SUFFIXES: &[&str] = &[
     "-svn",
 ];
 
+const RDNS_PREFIXES: &[&str] = &[
+    "com.", "org.", "net.", "io.", "dev.", "app.", "me.", "uk.", "de.", "fr.", "ch.", "ru.", "jp.",
+    "tv.", "im.", "sh.", "cc.", "co.", "edu.", "gov.", "re.", "xyz.", "page.", "ink.", "one.",
+    "rocks.", "social.", "studio.", "cloud.", "cafe.", "moe.", "pm.", "eu.", "nl.", "se.", "fi.",
+    "ca.", "au.", "br.",
+];
+
 pub(crate) fn is_reverse_dns(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    lower.contains('.')
-        && [
-            "com.", "org.", "net.", "io.", "dev.", "app.", "me.", "uk.", "de.", "fr.",
-        ]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    lower.contains('.') && RDNS_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
 /// Extracts the meaningful app identifier segment from a reverse-DNS ID,
@@ -238,6 +240,21 @@ pub(crate) fn expand_installed_aliases(id_lower: &str, out: &mut BTreeSet<String
             }
             "visual-studio-code" | "vscode" => {
                 out.insert("code".into());
+            }
+            "hyprland" => {
+                out.insert("hypr".into());
+            }
+            "neovim" => {
+                out.insert("nvim".into());
+            }
+            "heroic-games-launcher" | "com.heroicgameslauncher.hgl" => {
+                out.insert("heroic".into());
+            }
+            "obs-studio" => {
+                out.insert("obs".into());
+            }
+            "zen-browser" => {
+                out.insert("zen".into());
             }
             "jetbrains-toolbox"
             | "intellij-idea-community"
@@ -503,11 +520,20 @@ pub(crate) fn record_filelist_path(
         && let Some(name) = p.file_name().and_then(|n| n.to_str())
     {
         ids.insert(name.to_string());
-    } else if let Some(rest) = trimmed.strip_prefix("/opt/")
-        && let Some(dir) = rest.split('/').next()
-        && !dir.is_empty()
-    {
-        ids.insert(dir.to_string());
+    } else if let Some(rest) = trimmed.strip_prefix("/opt/") {
+        let mut segs = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(first), second) = (segs.next(), segs.next()) {
+            if matches!(
+                first.to_ascii_lowercase().as_str(),
+                "google" | "microsoft" | "jetbrains" | "mozilla"
+            ) {
+                if let Some(sub) = second {
+                    ids.insert(sub.to_string());
+                }
+            } else {
+                ids.insert(first.to_string());
+            }
+        }
     }
 }
 
@@ -1114,5 +1140,30 @@ mod tests {
         assert_eq!(parse_human_size("1.5 GB"), 1_500_000_000);
         assert_eq!(parse_human_size("512 B"), 512);
         assert_eq!(parse_human_size("?"), 0);
+    }
+
+    #[test]
+    fn expanded_rdns_aliases_and_opt_vendor_extraction() {
+        assert_eq!(reverse_dns_app_token("im.riot.riot"), Some("riot"));
+        assert_eq!(reverse_dns_app_token("tv.plex.plex"), Some("plex"));
+        assert_eq!(reverse_dns_app_token("sh.cider.cider"), Some("cider"));
+
+        let mut aliases = BTreeSet::new();
+        expand_installed_aliases("hyprland", &mut aliases);
+        assert!(aliases.contains("hypr"));
+        expand_installed_aliases("neovim", &mut aliases);
+        assert!(aliases.contains("nvim"));
+        expand_installed_aliases("heroic-games-launcher", &mut aliases);
+        assert!(aliases.contains("heroic"));
+
+        let mut ids = BTreeSet::new();
+        record_filelist_path("/opt/google/chrome/chrome", &mut ids, None);
+        record_filelist_path("/opt/jetbrains/pycharm/bin/pycharm.sh", &mut ids, None);
+        record_filelist_path("/opt/discord/Discord", &mut ids, None);
+        assert!(ids.contains("chrome"));
+        assert!(!ids.contains("google"));
+        assert!(ids.contains("pycharm"));
+        assert!(!ids.contains("jetbrains"));
+        assert!(ids.contains("discord") || ids.contains("Discord"));
     }
 }

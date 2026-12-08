@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
 use crate::paths::SystemPaths;
-use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery, scan_dir_matches};
+use crate::scanner::{ArtifactCategory, DirCache, ScanCollector, ScanQuery, scan_dir_matches};
 
 pub(crate) fn scan_residuals(
     query: &ScanQuery,
     paths: &SystemPaths,
+    dir_cache: Option<&DirCache>,
     collector: &mut ScanCollector<'_>,
 ) {
     let flatpak_dir = paths.home.join(".var/app");
@@ -15,6 +16,7 @@ pub(crate) fn scan_residuals(
         query,
         collector,
         "Flatpak user sandbox data",
+        dir_cache,
     );
 
     let snap_dir = paths.home.join("snap");
@@ -24,6 +26,7 @@ pub(crate) fn scan_residuals(
         query,
         collector,
         "Snap user sandbox data",
+        dir_cache,
     );
 }
 

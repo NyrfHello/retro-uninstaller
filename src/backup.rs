@@ -284,6 +284,25 @@ fn write_backup_archive(
     Ok(())
 }
 
+fn parse_manifest_from_entry<R: Read>(entry: tar::Entry<'_, R>) -> Result<BackupManifest> {
+    let mut buf = Vec::new();
+    entry.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(RetroError::Restore(
+            "backup manifest exceeds maximum allowed size".into(),
+        ));
+    }
+    let manifest: BackupManifest = serde_json::from_slice(&buf)
+        .map_err(|e| RetroError::Restore(format!("invalid backup manifest: {e}")))?;
+    if manifest.version != 1 {
+        return Err(RetroError::Restore(format!(
+            "unsupported backup manifest version {}",
+            manifest.version
+        )));
+    }
+    Ok(manifest)
+}
+
 pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
     if !archive_path.exists() {
         return Err(RetroError::NotFound(format!(
@@ -299,27 +318,28 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
         let entry = entry_res?;
         let path = entry.path()?;
         if path.as_ref() == Path::new(MANIFEST_NAME) {
-            let mut buf = Vec::new();
-            entry.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
-            if buf.len() as u64 > MAX_MANIFEST_BYTES {
-                return Err(RetroError::Restore(
-                    "backup manifest exceeds maximum allowed size".into(),
-                ));
-            }
-            let manifest: BackupManifest = serde_json::from_slice(&buf)
-                .map_err(|e| RetroError::Restore(format!("invalid backup manifest: {e}")))?;
-            if manifest.version != 1 {
-                return Err(RetroError::Restore(format!(
-                    "unsupported backup manifest version {}",
-                    manifest.version
-                )));
-            }
-            return Ok(manifest);
+            return parse_manifest_from_entry(entry);
         }
     }
 
     Err(RetroError::Restore(
         "backup archive is missing .retro-manifest.json".into(),
+    ))
+}
+
+fn inspect_backup_for_listing(archive_path: &Path) -> Result<BackupManifest> {
+    let file = File::open(archive_path)?;
+    let dec = GzDecoder::new(file);
+    let mut archive = Archive::new(dec);
+    for entry_res in archive.entries()?.take(4) {
+        let entry = entry_res?;
+        let path = entry.path()?;
+        if path.as_ref() == Path::new(MANIFEST_NAME) {
+            return parse_manifest_from_entry(entry);
+        }
+    }
+    Err(RetroError::Restore(
+        "backup archive is missing .retro-manifest.json header".into(),
     ))
 }
 
@@ -355,7 +375,7 @@ pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let (target, created_unix_secs, entry_count) = match inspect_backup(&path) {
+        let (target, created_unix_secs, entry_count) = match inspect_backup_for_listing(&path) {
             Ok(m) => (m.target, m.created_unix_secs, m.entries.len()),
             Err(_) => (file_name.clone(), mtime_secs, 0),
         };
@@ -1325,5 +1345,31 @@ mod tests {
         let age_only = plan_backup_prune(&synthetic, None, Some(1), now_recent);
         assert_eq!(age_only.len(), 5);
         assert_eq!(plan_backup_prune(&synthetic, Some(0), None, now).len(), 5);
+    }
+
+    #[test]
+    fn inspect_backup_for_listing_reads_manifest_and_errors_on_corrupt_archive() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let src = paths.config_dir.join("sample");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x.txt"), b"payload").unwrap();
+
+        let arc = create_backup("sample", std::slice::from_ref(&src), &paths).unwrap();
+        let manifest = inspect_backup_for_listing(&arc).unwrap();
+        assert_eq!(manifest.target, "sample");
+        assert_eq!(manifest.entries.len(), 1);
+
+        let corrupt = paths.backup_dir().join("corrupt.tar.gz");
+        std::fs::write(&corrupt, b"not-a-valid-gzip-archive").unwrap();
+        assert!(inspect_backup_for_listing(&corrupt).is_err());
+        // list_backups tolerates a corrupt file via fallback metadata (target = file_name, 0 entries)
+        let listed = list_backups(&paths).unwrap();
+        assert_eq!(listed.len(), 2);
+        let fallback = listed.iter().find(|b| b.archive_path == corrupt).unwrap();
+        assert_eq!(fallback.target, "corrupt.tar.gz");
+        assert_eq!(fallback.entry_count, 0);
+        let valid = listed.iter().find(|b| b.archive_path == arc).unwrap();
+        assert_eq!(valid.entry_count, 1);
     }
 }
