@@ -210,7 +210,7 @@ retro-uninstaller backups prune --keep 5 --dry-run
 | `Enter` / `Right` / `l` | Open directory or inspect app residuals |
 | `Left` / `h` / `Backspace` / `Esc` / `<` | Go up to parent directory / app list |
 | `~` | Jump to `$HOME` and scan |
-| `f` / `/` | Open `[Find: ] [f]` live search (`Enter` locks, `Esc` clears) |
+| `f` / `/` | Open live search (`Ctrl+f` toggles deep/flat, supports `>50mb`/`type:` filters and globs, `Enter` locks, `Esc` clears) |
 | `Tab` / `u` | Switch between **Apps** and **Files** (`ncdu` DiskTree) views |
 
 ### Sorting & Display
@@ -232,11 +232,11 @@ retro-uninstaller backups prune --keep 5 --dry-run
 
 | Key | Action |
 | :--- | :--- |
-| `Space` | Mark or unmark item for batch deletion |
+| `Space` | Mark or unmark item or app for batch deletion or batch purge |
 | `d` | Delete selected or marked items (safety-checked confirmation) |
 | `T` | Trim cache directories under current view |
-| `p` | Open app purge modal (`m` toggles pkg manager, `k` stops running processes, `b` toggles backup) |
-| `z` | Open Settings menu (backups + storage summary, theme, CLI prompt defaults, display toggles, auto-saves to `config.toml`) |
+| `p` | Open app (or batch) purge modal (`m` toggles pkg manager, `k` stops processes, `r` toggles mimeapps cleanup, `b` toggles backup) |
+| `z` | Open Settings menu (backups + storage summary, deep scan, theme, CLI prompt defaults, display toggles, auto-saves to `config.toml`) |
 | `B` | Toggle automatic `.tar.gz` rollback backup before deletion |
 | `r` | Rescan current directory or app list |
 | `i` | Show metadata and safelist status modal |
