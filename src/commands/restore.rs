@@ -1,7 +1,10 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::backup::{inspect_backup, list_backups_cmd, restore_backup};
+use crate::backup::{
+    RestoreConflictPolicy, detect_restore_collisions, inspect_backup, list_backups_cmd,
+    restore_backup, restore_backup_with_policy,
+};
 use crate::commands::AppContext;
 use crate::error::Result;
 use crate::ui::prompt::ask_yes_no;
@@ -36,6 +39,7 @@ pub fn execute<R: BufRead, W: Write>(
         )));
     }
     let manifest = inspect_backup(file)?;
+    let collisions = detect_restore_collisions(file, ctx.guard)?;
 
     ctx.printer.info(&format!(
         "Archive target: '{}' ({} entry/entries)",
@@ -45,6 +49,16 @@ pub fn execute<R: BufRead, W: Write>(
     for entry in &manifest.entries {
         ctx.printer
             .substep(&ctx.paths.display_path(&entry.original_path))?;
+    }
+    if !collisions.is_empty() {
+        ctx.printer.warn(&format!(
+            "Restoring will overwrite {} existing destination path(s):",
+            collisions.len()
+        ))?;
+        for col in &collisions {
+            ctx.printer
+                .substep(&format!("EXISTS: {}", ctx.paths.display_path(col)))?;
+        }
     }
 
     if ctx.opts.dry_run {
@@ -56,14 +70,29 @@ pub fn execute<R: BufRead, W: Write>(
 
     if ctx.should_confirm() {
         let palette = *ctx.printer.palette();
+        let (prompt, default_yes) = if collisions.is_empty() {
+            (
+                format!(
+                    "Restore {} path(s) from rollback archive?",
+                    manifest.entries.len()
+                ),
+                true,
+            )
+        } else {
+            (
+                format!(
+                    "Overwrite {} existing path(s) and restore {} path(s) from rollback archive?",
+                    collisions.len(),
+                    manifest.entries.len()
+                ),
+                false,
+            )
+        };
         let ok = ask_yes_no(
             ctx.reader,
             ctx.printer.writer_mut(),
-            &format!(
-                "Restore {} path(s) from rollback archive?",
-                manifest.entries.len()
-            ),
-            true,
+            &prompt,
+            default_yes,
             &palette,
         )?;
         if !ok {
@@ -72,7 +101,8 @@ pub fn execute<R: BufRead, W: Write>(
         }
     }
 
-    let report = restore_backup(file, ctx.guard, false)?;
+    let report =
+        restore_backup_with_policy(file, ctx.guard, false, RestoreConflictPolicy::Overwrite)?;
     for p in &report.restored_paths {
         ctx.printer
             .plus(&format!("Restored {}", ctx.paths.display_path(p)))?;

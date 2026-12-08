@@ -703,10 +703,65 @@ fn validate_archive_before_restore(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreConflictPolicy {
+    ErrorOnCollision,
+    Overwrite,
+}
+
+/// Lists destination paths on disk that already exist and would be overwritten by restoring
+/// `archive_path`.
+pub fn detect_restore_collisions(archive_path: &Path, guard: &SafetyGuard) -> Result<Vec<PathBuf>> {
+    let manifest = inspect_backup(archive_path)?;
+    validate_archive_before_restore(archive_path, &manifest, guard)?;
+
+    let file = File::open(archive_path)?;
+    let dec = GzDecoder::new(file);
+    let mut archive = Archive::new(dec);
+    let mut collisions = Vec::new();
+
+    for entry_res in archive.entries()? {
+        let entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        if raw_path == Path::new(MANIFEST_NAME) {
+            continue;
+        }
+        let (_, dest) = map_archive_entry_dest(&raw_path, &manifest)?;
+        guard.check_restorable(&dest)?;
+        let kind = entry.header().entry_type();
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            let collides = match kind {
+                EntryType::Directory => !meta.is_dir(),
+                EntryType::Regular | EntryType::Continuous | EntryType::Symlink => true,
+                _ => false,
+            };
+            if collides && !collisions.contains(&dest) {
+                collisions.push(dest);
+            }
+        }
+    }
+    collisions.sort();
+    Ok(collisions)
+}
+
 pub fn restore_backup(
     archive_path: &Path,
     guard: &SafetyGuard,
     dry_run: bool,
+) -> Result<RestoreReport> {
+    restore_backup_with_policy(
+        archive_path,
+        guard,
+        dry_run,
+        RestoreConflictPolicy::ErrorOnCollision,
+    )
+}
+
+pub fn restore_backup_with_policy(
+    archive_path: &Path,
+    guard: &SafetyGuard,
+    dry_run: bool,
+    policy: RestoreConflictPolicy,
 ) -> Result<RestoreReport> {
     let manifest = inspect_backup(archive_path)?;
     validate_archive_before_restore(archive_path, &manifest, guard)?;
@@ -721,6 +776,17 @@ pub fn restore_backup(
                 .collect(),
             dry_run: true,
         });
+    }
+
+    if policy == RestoreConflictPolicy::ErrorOnCollision {
+        let collisions = detect_restore_collisions(archive_path, guard)?;
+        if let Some(first) = collisions.first() {
+            return Err(RetroError::Restore(format!(
+                "{} existing destination path(s) would be overwritten (e.g. {})",
+                collisions.len(),
+                first.display()
+            )));
+        }
     }
 
     let file = File::open(archive_path)?;
@@ -742,13 +808,16 @@ pub fn restore_backup(
         let mode = entry.header().mode().ok();
         match kind {
             EntryType::Directory => {
-                if let Ok(meta) = std::fs::symlink_metadata(&dest)
-                    && meta.file_type().is_symlink()
-                {
-                    return Err(RetroError::SafetyViolation {
-                        path: dest,
-                        reason: "refusing to restore directory over existing symlink".into(),
-                    });
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if meta.file_type().is_symlink() {
+                        return Err(RetroError::SafetyViolation {
+                            path: dest,
+                            reason: "refusing to restore directory over existing symlink".into(),
+                        });
+                    }
+                    if !meta.is_dir() && policy == RestoreConflictPolicy::Overwrite {
+                        remove_existing_dest(&dest, guard)?;
+                    }
                 }
                 std::fs::create_dir_all(&dest)?;
                 // Ensure owner write bit while unpacking child entries; real mode applied last.
@@ -1371,5 +1440,52 @@ mod tests {
         assert_eq!(fallback.entry_count, 0);
         let valid = listed.iter().find(|b| b.archive_path == arc).unwrap();
         assert_eq!(valid.entry_count, 1);
+    }
+
+    #[test]
+    fn restore_refuses_silent_overwrite_of_existing_file_by_default() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let cfg_file = paths.config_dir.join("settings.ini");
+        std::fs::write(&cfg_file, b"original-v1").unwrap();
+
+        let archive = create_backup("cfg", std::slice::from_ref(&cfg_file), &paths).unwrap();
+        std::fs::write(&cfg_file, b"newer-user-edits").unwrap();
+
+        let res = restore_backup(&archive, &guard, false);
+        assert!(
+            res.is_err(),
+            "restore_backup must refuse silently clobbering existing file"
+        );
+        assert_eq!(std::fs::read(&cfg_file).unwrap(), b"newer-user-edits");
+
+        let cols = detect_restore_collisions(&archive, &guard).unwrap();
+        assert_eq!(cols, vec![cfg_file.clone()]);
+
+        let report =
+            restore_backup_with_policy(&archive, &guard, false, RestoreConflictPolicy::Overwrite)
+                .unwrap();
+        assert_eq!(report.restored_paths, vec![cfg_file.clone()]);
+        assert_eq!(std::fs::read(&cfg_file).unwrap(), b"original-v1");
+
+        // Directory entry restoring over existing regular file under Overwrite policy
+        let dir_target = paths.config_dir.join("dir_slot");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        std::fs::write(dir_target.join("nested.txt"), b"inside-dir").unwrap();
+        let dir_arc = create_backup("dirslot", std::slice::from_ref(&dir_target), &paths).unwrap();
+        guard.safe_remove(&dir_target).unwrap();
+        std::fs::write(&dir_target, b"conflicting-regular-file").unwrap();
+        assert_eq!(
+            detect_restore_collisions(&dir_arc, &guard).unwrap(),
+            vec![dir_target.clone()]
+        );
+        restore_backup_with_policy(&dir_arc, &guard, false, RestoreConflictPolicy::Overwrite)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir_target.join("nested.txt")).unwrap(),
+            b"inside-dir"
+        );
     }
 }
