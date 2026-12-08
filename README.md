@@ -91,8 +91,8 @@ Target: discord (Detected via flatpak, pacman)
 
 - **Multi-Backend Package Detection:** Integrates with `pacman` (`-Qi`, `-Qlq`, `-Qs`, `-Rsp` preview, `sudo pacman -Rns`), `apt`, `dnf`, `zypper`, `flatpak` (`uninstall --delete-data`), `snap`, `$PATH` executables (`which -a`), and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `~/Downloads/*.AppImage`, `/opt`, and `/usr/local/bin`.
 - **Six-Layer Deep Residual & Reference Cleanup:** Stops running processes (`pgrep` / `SIGTERM`), previews dependencies, removes `$XDG_CONFIG_HOME`, `<app>rc`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` (including AUR `~/.cache/yay` / `~/.cache/paru/clone` and Fish completions), `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and `~/.config/autostart` entries, icons, `systemd` user units, audits `~/.config/mimeapps.list` and shell/Hyprland dotfile references, and runs a post-purge verification pass.
-- **System Health Diagnostics (`scan`):** Detects orphaned app directories, broken launchers in `~/.local/share/applications` and `~/.config/autostart` (including uninstalled Flatpak launchers and quoted `Exec=` paths), dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`).
-- **Safety & Rollback Engine:** Locks critical OS roots (`/`, `/etc`, `/var`, `/usr`, `/home`, etc.), core `/etc` & `/var/lib/*` subtrees, and custom `[safelist].protected` entries while leaving `/home` containers unprotected by default, rejects leading-dash queries and over-escaped symlinks, prevents accidental cache-trim or self-backup loops on `~/.cache/retro-uninstaller`, and creates `.tar.gz` rollback archives manageable via `restore --list`, `restore <file>`, and `backups prune`.
+- **System Health Diagnostics (`scan` & TUI `Ctrl+h`):** Detects orphaned app directories, broken launchers in `~/.local/share/applications` and `~/.config/autostart` (including uninstalled Flatpak launchers and quoted `Exec=` paths), broken `systemd` user units (`ExecStart*` missing binaries), dangling `mimeapps.list` desktop handlers, dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`), with interactive TUI cleanup (`d`).
+- **Safety, Trash & Rollback Engine:** Locks critical OS roots (`/`, `/etc`, `/var`, `/usr`, `/home`, etc.), core `/etc` & `/var/lib/*` subtrees, and custom `[safelist].protected` entries while leaving `/home` containers unprotected by default, rejects leading-dash queries and over-escaped symlinks, prevents accidental cache-trim or self-backup loops on `~/.cache/retro-uninstaller`, supports non-destructive FreeDesktop Move-to-Trash (`x` / `Ctrl+t`), and creates `.tar.gz` rollback archives manageable via `Ctrl+r` in the TUI or `restore --list`, `restore <file>`, and `backups prune`.
 
 ---
 
@@ -210,7 +210,8 @@ retro-uninstaller backups prune --keep 5 --dry-run
 | `Enter` / `Right` / `l` | Open directory or inspect app residuals |
 | `Left` / `h` / `Backspace` / `Esc` / `<` | Go up to parent directory / app list |
 | `~` | Jump to `$HOME` and scan |
-| `f` / `/` | Open live search (`Ctrl+f` toggles deep/flat, supports `>50mb`/`type:` filters and globs, `Enter` locks, `Esc` clears) |
+| `f` / `/` | Open flat live search in current view (supports `>50mb`/`type:` filters and globs, `Enter` locks, `Esc` clears) |
+| `Ctrl+f` | Toggle scoped `[deep]` search (top 500 ranked hits in current subtree; `Ctrl+w`/`Ctrl+u` edits) |
 | `Tab` / `u` | Switch between **Apps** and **Files** (`ncdu` DiskTree) views |
 
 ### Sorting & Display
@@ -234,8 +235,12 @@ retro-uninstaller backups prune --keep 5 --dry-run
 | :--- | :--- |
 | `Space` | Mark or unmark item or app for batch deletion or batch purge |
 | `d` | Delete selected or marked items (safety-checked confirmation) |
+| `x` | Move selected or marked item(s) to FreeDesktop Trash (`$XDG_DATA_HOME/Trash`) |
 | `T` | Trim cache directories under current view |
 | `p` | Open app (or batch) purge modal (`m` toggles pkg manager, `k` stops processes, `r` toggles mimeapps cleanup, `b` toggles backup) |
+| `Ctrl+h` | Open **System Health** screen (`Space` marks, `d` cleans/fixes, `r` rescans) |
+| `Ctrl+r` | Open **Rollback Restore** screen (`i` manifest, `Enter`/`R` restores, `d` deletes, `P` prunes keeping 5 newest) |
+| `Ctrl+t` | Open **FreeDesktop Trash** bin (`i` info, `Enter` restores, `d` deletes permanently, `E` empties Trash) |
 | `z` | Open Settings menu (backups + storage summary, deep scan, theme, CLI prompt defaults, display toggles, auto-saves to `config.toml`) |
 | `B` | Toggle automatic `.tar.gz` rollback backup before deletion |
 | `r` | Rescan current directory or app list |
