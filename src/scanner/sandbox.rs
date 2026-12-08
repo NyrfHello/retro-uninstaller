@@ -30,18 +30,17 @@ pub(crate) fn scan_residuals(
     );
 }
 
-pub(crate) fn scan_orphans(
+pub(crate) fn scan_orphans_with_status(
     paths: &SystemPaths,
     installed_ids: &BTreeSet<String>,
+    flatpak_ok: bool,
+    snap_ok: bool,
     collector: &mut ScanCollector<'_>,
 ) {
-    for dir in [paths.home.join(".var/app"), paths.home.join("snap")] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
+    if flatpak_ok && let Ok(entries) = std::fs::read_dir(paths.home.join(".var/app")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name == "snapd" || installed_ids.contains(&name) {
+            if installed_ids.contains(&name) {
                 continue;
             }
             collector.push(
@@ -51,4 +50,33 @@ pub(crate) fn scan_orphans(
             );
         }
     }
+
+    if snap_ok && let Ok(entries) = std::fs::read_dir(paths.home.join("snap")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "snapd"
+                || name == "common"
+                || installed_ids.contains(&name)
+                || name.rsplit_once('_').is_some_and(|(base, inst)| {
+                    !base.is_empty() && !inst.is_empty() && installed_ids.contains(base)
+                })
+            {
+                continue;
+            }
+            collector.push(
+                ArtifactCategory::Sandbox,
+                entry.path(),
+                "Orphaned sandbox data directory",
+            );
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn scan_orphans(
+    paths: &SystemPaths,
+    installed_ids: &BTreeSet<String>,
+    collector: &mut ScanCollector<'_>,
+) {
+    scan_orphans_with_status(paths, installed_ids, true, true, collector);
 }

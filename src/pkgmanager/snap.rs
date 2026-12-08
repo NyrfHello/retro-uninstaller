@@ -7,7 +7,7 @@ use crate::safety::SafetyGuard;
 
 pub struct SnapManager;
 
-pub(crate) fn list_installed_snaps(runner: &dyn CommandRunner) -> Vec<String> {
+pub(crate) fn try_list_installed_snaps(runner: &dyn CommandRunner) -> Option<Vec<String>> {
     runner
         .run("snap", &["list"])
         .ok()
@@ -20,7 +20,10 @@ pub(crate) fn list_installed_snaps(runner: &dyn CommandRunner) -> Vec<String> {
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
+}
+
+pub(crate) fn list_installed_snaps(runner: &dyn CommandRunner) -> Vec<String> {
+    try_list_installed_snaps(runner).unwrap_or_default()
 }
 
 pub(crate) fn snap_installed_size(name: &str, paths: &SystemPaths) -> u64 {
@@ -91,6 +94,14 @@ impl PackageManager for SnapManager {
         _paths: &SystemPaths,
     ) -> Vec<String> {
         list_installed_snaps(runner)
+    }
+
+    fn list_installed_names_checked(
+        &self,
+        runner: &dyn CommandRunner,
+        _paths: &SystemPaths,
+    ) -> Option<Vec<String>> {
+        try_list_installed_snaps(runner)
     }
 
     fn uninstall(

@@ -15,8 +15,8 @@ use crate::pkgmanager::flatpak::FlatpakAppEntry;
 use crate::pkgmanager::standalone::{StandaloneIndex, normalized_standalone_base};
 use crate::pkgmanager::{
     BatchPkgInfo, CommandRunner, InstalledPackage, PackageManager, RealCommandRunner, apt,
-    detect_available, expand_installed_aliases, flatpak, maybe_sudo, pacman, reverse_dns_app_token,
-    rpm_list_batch, snap,
+    detect_available, expand_installed_aliases, flatpak, is_generic_launcher_exec, maybe_sudo,
+    pacman, reverse_dns_app_token, rpm_list_batch, snap,
 };
 use crate::safety::SafetyGuard;
 use crate::scanner::{
@@ -300,7 +300,7 @@ fn make_leaf_or_push_dir(
     ctx.stats.items_scanned.fetch_add(1, Ordering::Relaxed);
     ctx.record_path(&path);
 
-    let is_cache = crate::disktree::is_cache_dir(&path, true, ctx.paths);
+    let is_cache = crate::disktree::is_user_cache_dir(&path, true, ctx.paths);
     if should_skip_virtual_dir(&path, ctx.scan_root) {
         return Ok(Some(FsNode {
             name,
@@ -731,37 +731,6 @@ fn batch_info_to_installed(
     }
 }
 
-fn is_generic_launcher_exec(bin_lower: &str) -> bool {
-    matches!(
-        bin_lower,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "env"
-            | "python"
-            | "python3"
-            | "perl"
-            | "ruby"
-            | "node"
-            | "nodejs"
-            | "electron"
-            | "java"
-            | "javaw"
-            | "wine"
-            | "wine64"
-            | "pkexec"
-            | "sudo"
-            | "xdg-open"
-            | "gio"
-            | "flatpak"
-            | "snap"
-            | "steam-runtime"
-            | "files"
-            | "terminal"
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_packages_cached(
     query_names: &[String],
@@ -871,23 +840,49 @@ pub fn scan_apps_sync(
     });
 
     let managers = detect_available(runner);
-    let flatpak_apps = managers
-        .iter()
-        .any(|m| m.name() == "flatpak")
-        .then(|| flatpak::list_installed_apps(runner));
-    let snap_list = managers
-        .iter()
-        .any(|m| m.name() == "snap")
-        .then(|| snap::list_installed_snaps(runner));
-    let standalone_index = StandaloneIndex::build(paths);
+    let has_flatpak = managers.iter().any(|m| m.name() == "flatpak");
+    let flatpak_apps = if has_flatpak {
+        flatpak::try_list_installed_apps(runner)
+    } else {
+        None
+    };
+    let flatpak_ok = !has_flatpak || flatpak_apps.is_some();
+
+    let has_snap = managers.iter().any(|m| m.name() == "snap");
+    let snap_list = if has_snap {
+        snap::try_list_installed_snaps(runner)
+    } else {
+        None
+    };
+    let snap_ok = !has_snap || snap_list.is_some();
+
+    let mut standalone_index = StandaloneIndex::build(paths);
+    let mut owned_opt_roots: BTreeSet<PathBuf> = BTreeSet::new();
 
     let mut known_installed: BTreeSet<String> = BTreeSet::new();
     let mut alias_to_pkgs: BTreeMap<String, Vec<(&'static str, String)>> = BTreeMap::new();
     let mut batch_by_key: HashMap<(&'static str, String), BatchPkgInfo> = HashMap::new();
     let mut batch_loaded_mgrs: BTreeSet<&'static str> = BTreeSet::new();
     let mut desktop_app_candidates: BTreeSet<(&'static str, String)> = BTreeSet::new();
+    let mut failed_managers: BTreeSet<&'static str> = BTreeSet::new();
+    if has_flatpak && flatpak_apps.is_none() {
+        failed_managers.insert("flatpak");
+    }
+    if has_snap && snap_list.is_none() {
+        failed_managers.insert("snap");
+    }
 
+    let mut mgr_order: Vec<&Box<dyn PackageManager>> = managers
+        .iter()
+        .filter(|m| m.name() != "standalone")
+        .collect();
     for mgr in &managers {
+        if mgr.name() == "standalone" {
+            mgr_order.push(mgr);
+        }
+    }
+
+    for mgr in mgr_order {
         if cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
@@ -949,6 +944,7 @@ pub fn scan_apps_sync(
         }
 
         if mgr_name == "standalone" {
+            standalone_index.remove_paths_matching(&owned_opt_roots);
             for raw in standalone_index.installed_stems() {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed.starts_with('-') {
@@ -961,6 +957,7 @@ pub fn scan_apps_sync(
                 }
                 let mut aliases = BTreeSet::new();
                 expand_installed_aliases(&lower, &mut aliases);
+                expand_installed_aliases(&canonical_target, &mut aliases);
                 aliases.insert(canonical_target.clone());
                 for alias in &aliases {
                     known_installed.insert(alias.clone());
@@ -982,7 +979,7 @@ pub fn scan_apps_sync(
         // Native distro managers: prefer single-command batch metadata, fall back to list_installed_names
         let batch_opt = match mgr_name {
             "pacman" => pacman::list_batch_packages(runner),
-            "apt" => apt::list_batch_packages(runner),
+            "apt" => apt::list_batch_packages(runner, paths),
             "dnf" | "zypper" => rpm_list_batch(mgr_name, runner),
             _ => None,
         };
@@ -999,8 +996,21 @@ pub fn scan_apps_sync(
                 for stem in &info.desktop_stems {
                     let s_lower = stem.to_ascii_lowercase();
                     if !s_lower.is_empty() && !xdg::is_desktop_infra_dir(&s_lower) {
-                        aliases.insert(s_lower);
+                        expand_installed_aliases(&s_lower, &mut aliases);
                     }
+                }
+                for extra in &info.extra_identifiers {
+                    let e_lower = extra.to_ascii_lowercase();
+                    if !e_lower.is_empty()
+                        && !xdg::is_desktop_infra_dir(&e_lower)
+                        && !is_generic_launcher_exec(&e_lower)
+                    {
+                        known_installed.insert(e_lower.clone());
+                        expand_installed_aliases(&e_lower, &mut known_installed);
+                    }
+                }
+                for opt_rel in &info.opt_paths {
+                    owned_opt_roots.insert(paths.system_opt.join(opt_rel));
                 }
                 for alias in &aliases {
                     known_installed.insert(alias.clone());
@@ -1017,17 +1027,24 @@ pub fn scan_apps_sync(
             continue;
         }
 
-        for raw in mgr.list_installed_names(runner, paths) {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('-') {
-                continue;
+        match mgr.list_installed_names_checked(runner, paths) {
+            Some(names) => {
+                for raw in names {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('-') {
+                        continue;
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    let mut aliases = BTreeSet::new();
+                    expand_installed_aliases(&lower, &mut aliases);
+                    for alias in &aliases {
+                        known_installed.insert(alias.clone());
+                        push_alias_target(&mut alias_to_pkgs, alias.clone(), mgr_name, trimmed);
+                    }
+                }
             }
-            let lower = trimmed.to_ascii_lowercase();
-            let mut aliases = BTreeSet::new();
-            expand_installed_aliases(&lower, &mut aliases);
-            for alias in &aliases {
-                known_installed.insert(alias.clone());
-                push_alias_target(&mut alias_to_pkgs, alias.clone(), mgr_name, trimmed);
+            None => {
+                failed_managers.insert(mgr_name);
             }
         }
     }
@@ -1039,6 +1056,11 @@ pub fn scan_apps_sync(
         if cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
+        let active_desktop = sys_app.exec_present
+            || sys_app
+                .flatpak_app_id_lower
+                .as_deref()
+                .is_some_and(|fp| known_installed.contains(fp));
         let exec_cand = sys_app
             .exec_bin_lower
             .as_deref()
@@ -1047,10 +1069,34 @@ pub fn scan_apps_sync(
             .name_lower
             .as_deref()
             .filter(|n| !is_generic_launcher_exec(n));
+        if active_desktop {
+            expand_installed_aliases(&sys_app.stem_lower, &mut known_installed);
+            if let Some(ref wm) = sys_app.wm_class_lower {
+                expand_installed_aliases(wm, &mut known_installed);
+            }
+            if let Some(ec) = exec_cand {
+                expand_installed_aliases(ec, &mut known_installed);
+            }
+            for wb in &sys_app.wrapper_bins_lower {
+                if !is_generic_launcher_exec(wb) {
+                    expand_installed_aliases(wb, &mut known_installed);
+                }
+            }
+            if let Some(nc) = name_cand {
+                expand_installed_aliases(nc, &mut known_installed);
+            }
+        }
         let mut matched_pkgs: Vec<(&'static str, String)> = Vec::new();
         for cand in [Some(sys_app.stem_lower.as_str()), exec_cand, name_cand]
             .into_iter()
             .flatten()
+            .chain(
+                sys_app
+                    .wrapper_bins_lower
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|b| !is_generic_launcher_exec(b)),
+            )
         {
             if let Some(hits) = alias_to_pkgs.get(cand) {
                 for hit in hits {
@@ -1068,7 +1114,7 @@ pub fn scan_apps_sync(
             let is_explicit = batch_by_key
                 .get(&(mgr_name, pkg_lower.clone()))
                 .is_none_or(|b| b.explicit);
-            if is_explicit {
+            if is_explicit && !sys_app.hidden {
                 desktop_app_candidates.insert((mgr_name, pkg_id.clone()));
             }
             for bridge in [
@@ -1079,7 +1125,13 @@ pub fn scan_apps_sync(
             ]
             .into_iter()
             .flatten()
-            {
+            .chain(
+                sys_app
+                    .wrapper_bins_lower
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|b| !is_generic_launcher_exec(b)),
+            ) {
                 if bridge.len() >= 2
                     && !xdg::is_desktop_infra_dir(bridge)
                     && !is_generic_launcher_exec(bridge)
@@ -1138,9 +1190,26 @@ pub fn scan_apps_sync(
                 if lower.starts_with('-') || xdg::is_desktop_infra_dir(&lower) {
                     continue;
                 }
+                let snap_base = if dir.ends_with("snap") {
+                    lower.rsplit_once('_').and_then(|(base, inst)| {
+                        (!base.is_empty() && !inst.is_empty()).then_some(base)
+                    })
+                } else {
+                    None
+                };
                 let lookup_key = reverse_dns_app_token(&lower)
                     .filter(|tok| {
                         !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*tok)
+                    })
+                    .or_else(|| {
+                        snap_base.filter(|base| {
+                            !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*base)
+                        })
+                    })
+                    .or_else(|| {
+                        xdg::strip_companion_dir_suffix(&lower).filter(|stem| {
+                            !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*stem)
+                        })
                     })
                     .unwrap_or(lower.as_str());
                 if let Some(pkg_targets) = alias_to_pkgs.get(lookup_key) {
@@ -1173,8 +1242,16 @@ pub fn scan_apps_sync(
     // Single-pass orphan detection reusing `known_installed` (avoids re-running package managers)
     let path_bins = xdg::collect_path_executables(paths);
     let mut orphan_collector = ScanCollector::new(guard);
-    xdg::scan_orphans(paths, &known_installed, &path_bins, &mut orphan_collector);
-    sandbox::scan_orphans(paths, &known_installed, &mut orphan_collector);
+    if failed_managers.is_empty() {
+        xdg::scan_orphans(paths, &known_installed, &path_bins, &mut orphan_collector);
+    }
+    sandbox::scan_orphans_with_status(
+        paths,
+        &known_installed,
+        flatpak_ok,
+        snap_ok,
+        &mut orphan_collector,
+    );
     for art in orphan_collector.finish().artifacts {
         let app_name = art
             .path

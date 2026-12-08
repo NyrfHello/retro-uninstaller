@@ -4,8 +4,8 @@ use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
     BatchPkgInfo, CommandRunner, InstalledPackage, PackageManager, execute_uninstall_cmd,
-    extract_identifiers_from_filelist, lines_from_cmd, maybe_sudo, parse_human_size,
-    record_filelist_path,
+    extract_identifiers_from_filelist, extract_opt_bundle_rel, lines_from_cmd, maybe_sudo,
+    parse_human_size, record_filelist_path, try_lines_from_cmd,
 };
 use crate::safety::SafetyGuard;
 
@@ -55,6 +55,14 @@ impl PackageManager for PacmanManager {
         _paths: &SystemPaths,
     ) -> Vec<String> {
         lines_from_cmd(runner, "pacman", &["-Qq"])
+    }
+
+    fn list_installed_names_checked(
+        &self,
+        runner: &dyn CommandRunner,
+        _paths: &SystemPaths,
+    ) -> Option<Vec<String>> {
+        try_lines_from_cmd(runner, "pacman", &["-Qq"])
     }
 
     fn list_orphans(&self, runner: &dyn CommandRunner) -> Vec<String> {
@@ -118,6 +126,7 @@ pub(crate) fn list_batch_packages(runner: &dyn CommandRunner) -> Option<Vec<Batc
                 explicit,
                 extra_identifiers: Vec::new(),
                 desktop_stems: Vec::new(),
+                opt_paths: Vec::new(),
             });
         }
     };
@@ -163,20 +172,26 @@ pub(crate) fn list_batch_packages(runner: &dyn CommandRunner) -> Option<Vec<Batc
     {
         let mut extra_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
         let mut desktop_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        let mut opt_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
         for line in ql.stdout.lines() {
             if let Some((pkg_name, path_part)) = line.split_once(' ')
                 && let Some(&idx) = name_to_idx.get(pkg_name.trim())
             {
+                let p_trimmed = path_part.trim();
                 record_filelist_path(
-                    path_part.trim(),
+                    p_trimmed,
                     &mut extra_sets[idx],
                     Some(&mut desktop_sets[idx]),
                 );
+                if let Some(opt_rel) = extract_opt_bundle_rel(p_trimmed) {
+                    opt_sets[idx].insert(opt_rel);
+                }
             }
         }
         for (idx, pkg) in pkgs.iter_mut().enumerate() {
             pkg.extra_identifiers = std::mem::take(&mut extra_sets[idx]).into_iter().collect();
             pkg.desktop_stems = std::mem::take(&mut desktop_sets[idx]).into_iter().collect();
+            pkg.opt_paths = std::mem::take(&mut opt_sets[idx]).into_iter().collect();
         }
     }
 

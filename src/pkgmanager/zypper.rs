@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
     CommandRunner, InstalledPackage, PackageManager, execute_uninstall_cmd, rpm_find_package,
-    rpm_list_installed,
+    rpm_list_installed, rpm_try_list_installed,
 };
 use crate::safety::SafetyGuard;
 
@@ -32,6 +32,14 @@ impl PackageManager for ZypperManager {
         _paths: &SystemPaths,
     ) -> Vec<String> {
         rpm_list_installed(runner)
+    }
+
+    fn list_installed_names_checked(
+        &self,
+        runner: &dyn CommandRunner,
+        _paths: &SystemPaths,
+    ) -> Option<Vec<String>> {
+        rpm_try_list_installed(runner)
     }
 
     fn uninstall(

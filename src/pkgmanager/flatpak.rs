@@ -15,21 +15,25 @@ pub(crate) struct FlatpakAppEntry {
     pub installed_size_bytes: u64,
 }
 
-pub(crate) fn list_installed_apps(runner: &dyn CommandRunner) -> Vec<FlatpakAppEntry> {
+pub(crate) fn try_list_installed_apps(runner: &dyn CommandRunner) -> Option<Vec<FlatpakAppEntry>> {
     if let Ok(out) = runner.run(
         "flatpak",
         &["list", "--app", "--columns=application,name,size"],
     ) && out.status_code == 0
     {
-        return parse_flatpak_rows(&out.stdout, true);
+        return Some(parse_flatpak_rows(&out.stdout, true));
     }
-    let Ok(out) = runner.run("flatpak", &["list", "--app", "--columns=application,name"]) else {
-        return Vec::new();
-    };
+    let out = runner
+        .run("flatpak", &["list", "--app", "--columns=application,name"])
+        .ok()?;
     if out.status_code != 0 {
-        return Vec::new();
+        return None;
     }
-    parse_flatpak_rows(&out.stdout, false)
+    Some(parse_flatpak_rows(&out.stdout, false))
+}
+
+pub(crate) fn list_installed_apps(runner: &dyn CommandRunner) -> Vec<FlatpakAppEntry> {
+    try_list_installed_apps(runner).unwrap_or_default()
 }
 
 fn parse_flatpak_rows(stdout: &str, with_size: bool) -> Vec<FlatpakAppEntry> {
@@ -128,21 +132,28 @@ impl PackageManager for FlatpakManager {
         match_in_list(query, &apps)
     }
 
-    fn list_installed_names(
+    fn list_installed_names(&self, runner: &dyn CommandRunner, paths: &SystemPaths) -> Vec<String> {
+        self.list_installed_names_checked(runner, paths)
+            .unwrap_or_default()
+    }
+
+    fn list_installed_names_checked(
         &self,
         runner: &dyn CommandRunner,
         _paths: &SystemPaths,
-    ) -> Vec<String> {
-        list_installed_apps(runner)
-            .into_iter()
-            .flat_map(|e| {
-                let mut out = vec![e.app_id];
-                if !e.app_name.is_empty() {
-                    out.push(e.app_name);
-                }
-                out
-            })
-            .collect()
+    ) -> Option<Vec<String>> {
+        Some(
+            try_list_installed_apps(runner)?
+                .into_iter()
+                .flat_map(|e| {
+                    let mut out = vec![e.app_id];
+                    if !e.app_name.is_empty() {
+                        out.push(e.app_name);
+                    }
+                    out
+                })
+                .collect(),
+        )
     }
 
     fn uninstall(

@@ -80,7 +80,7 @@ fn extract_exec_start_bases(path: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut bases = Vec::new();
-    for line in raw.lines() {
+    for line in logical_unit_lines(&raw) {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
@@ -143,6 +143,45 @@ pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollec
     }
 }
 
+fn logical_unit_lines(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut continuing = false;
+    for raw_line in raw.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed_start = trimmed_end.trim_start();
+        if trimmed_start.starts_with('#') || trimmed_start.starts_with(';') {
+            continue;
+        }
+        if !continuing && trimmed_start.is_empty() {
+            continue;
+        }
+        let has_cont = trimmed_end.ends_with('\\');
+        let piece = if has_cont {
+            trimmed_end[..trimmed_end.len() - 1].trim_end()
+        } else {
+            trimmed_end
+        };
+        let piece_trimmed = piece.trim_start();
+        if !cur.is_empty() && !piece_trimmed.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(piece_trimmed);
+        if has_cont {
+            continuing = true;
+        } else {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continuing = false;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 pub(crate) fn scan_broken_units(paths: &SystemPaths, collector: &mut ScanCollector<'_>) {
     for dir in [
         paths.config_dir.join("systemd/user"),
@@ -170,7 +209,7 @@ pub(crate) fn scan_broken_units(paths: &SystemPaths, collector: &mut ScanCollect
             let Ok(raw) = std::fs::read_to_string(path) else {
                 continue;
             };
-            for line in raw.lines() {
+            for line in logical_unit_lines(&raw) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                     continue;
