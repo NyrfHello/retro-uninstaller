@@ -20,8 +20,8 @@ use crate::pkgmanager::{
 };
 use crate::safety::SafetyGuard;
 use crate::scanner::{
-    Artifact, ArtifactCategory, ResidualIndex, ScanCollector, ScanQuery, desktop, sandbox,
-    scan_package_residuals_with_index, xdg,
+    Artifact, ArtifactCategory, ResidualIndex, ScanCollector, ScanQuery, SystemHealthScan, desktop,
+    sandbox, scan_package_residuals_with_index, scan_system_health, xdg,
 };
 
 const VIRTUAL_KERNEL_ROOTS: &[&str] = &["/proc", "/sys", "/dev"];
@@ -87,6 +87,13 @@ pub enum AppsScanMessage {
     Progress(AppsScanProgress),
     Finished(Vec<AppFootprint>),
     Cancelled,
+}
+
+#[derive(Debug)]
+pub enum HealthScanMessage {
+    Finished(SystemHealthScan),
+    Cancelled,
+    Error(String),
 }
 
 #[cfg(unix)]
@@ -1364,6 +1371,35 @@ pub fn spawn_apps_scan(
             let _ = tx.send(AppsScanMessage::Cancelled);
         } else {
             let _ = tx.send(AppsScanMessage::Finished(apps));
+        }
+    });
+    rx
+}
+
+pub fn spawn_health_scan(
+    paths: SystemPaths,
+    config: Config,
+    guard: SafetyGuard,
+    cancel: Arc<AtomicBool>,
+) -> Receiver<HealthScanMessage> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(HealthScanMessage::Cancelled);
+            return;
+        }
+        let runner = RealCommandRunner::from_paths(&paths);
+        match scan_system_health(&paths, &config, &guard, &runner, false) {
+            Ok(report) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(HealthScanMessage::Cancelled);
+                } else {
+                    let _ = tx.send(HealthScanMessage::Finished(report));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(HealthScanMessage::Error(err.to_string()));
+            }
         }
     });
     rx

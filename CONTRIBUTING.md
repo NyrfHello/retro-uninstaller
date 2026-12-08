@@ -23,8 +23,9 @@ make build  # build target/release/retro-uninstaller
 | `src/scanner.rs`, `src/scanner/` | Residual and health scanners (`xdg`, `sandbox`, `system`, `desktop`, `systemd`, `references`, `reverse`) |
 | `src/safety.rs` | `SafetyGuard` path validation, root/subtree lockouts, and symlink-safe deletion |
 | `src/backup.rs` | `.tar.gz` rollback archive creation, listing/pruning (`backups`), and Zip-Slip-safe restoration |
+| `src/trash.rs` | FreeDesktop Trash 1.0 backend (`move_to_trash`, `list_trash`, `restore_trash_item`, delete/empty) |
 | `src/commands/` | CLI subcommands (`tui`, `purge`, `tree`, `scan`, `clean`, `restore`, `backups`, `version`) |
-| `src/ui/tui.rs`, `src/ui/tui/` | Interactive `ratatui` TUI (Apps & Files views, key handling, background scanning) |
+| `src/ui/tui.rs`, `src/ui/tui/` | Interactive `ratatui` TUI (Apps, Files, `^h` Health, `^r` Restore, `^t` Trash, background scanning) |
 | `tests/cli.rs`, `tests/purge.rs` | End-to-end integration tests with isolated temp `$HOME` fixtures |
 
 ## Adding a Package Manager Backend

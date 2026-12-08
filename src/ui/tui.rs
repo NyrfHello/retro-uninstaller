@@ -25,15 +25,21 @@ use crate::config::Config;
 use crate::disktree::size::format_bytes;
 use crate::error::Result;
 use crate::paths::SystemPaths;
-use crate::pkgmanager::{RealCommandRunner, find_path_owners, pacman, uninstall_via_manager};
+use crate::pkgmanager::{
+    RealCommandRunner, all_managers, find_path_owners, pacman, uninstall_via_manager,
+};
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
-use crate::scanner::ScanQuery;
 use crate::scanner::references::{ConfigReference, clean_mimeapps_references};
+use crate::scanner::{ScanQuery, clean_broken_mimeapps_for_paths};
+use crate::trash::{self, TrashItem};
 use crate::ui::theme::Palette;
-use crate::ui::tui::model::{Popup, SizeMode, TuiEffect, TuiState, ViewTab};
+use crate::ui::tui::model::{
+    HealthEntry, HealthKind, Popup, SizeMode, TuiEffect, TuiState, ViewTab,
+};
 use crate::ui::tui::scanner_bg::{
-    AppFootprint, AppsScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan,
+    AppFootprint, AppsScanMessage, HealthScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan,
+    spawn_health_scan,
 };
 
 static PANIC_HOOK_INIT: Once = Once::new();
@@ -183,6 +189,9 @@ pub fn run_tui(
 
     let mut action_cancel = Arc::new(AtomicBool::new(false));
     let mut action_rx: Option<Receiver<ActionMessage>> = None;
+    let mut health_cancel = Arc::new(AtomicBool::new(false));
+    let mut health_rx: Option<Receiver<HealthScanMessage>> = None;
+    let mut bg_rxs: Vec<Receiver<BgLoadMessage>> = Vec::new();
 
     let mut pending_app = initial_app_filter;
     let mut needs_redraw = true;
@@ -197,7 +206,7 @@ pub fn run_tui(
                 match msg {
                     ScanMessage::Progress(p) => state.fs_progress = p,
                     ScanMessage::Finished(tree) => {
-                        state.fs_tree = Some(tree);
+                        state.set_fs_tree(tree);
                         state.fs_scanning = false;
                         if let Some(target) = state.pending_fs_target.take() {
                             state.navigate_to_closest_fs_path(&target);
@@ -271,6 +280,115 @@ pub fn run_tui(
             }
         }
 
+        if let Some(ref rx) = health_rx {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                needs_redraw = true;
+                match msg {
+                    HealthScanMessage::Finished(report) => {
+                        state.apply_health_result(report);
+                        finished = true;
+                    }
+                    HealthScanMessage::Cancelled => {
+                        state.health_scanning = false;
+                        state.status_msg = "Health scan cancelled.".into();
+                        finished = true;
+                    }
+                    HealthScanMessage::Error(e) => {
+                        state.health_scanning = false;
+                        state.popup = Popup::Notice {
+                            title: "Health Scan Error".into(),
+                            message: e,
+                            is_error: true,
+                        };
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                health_rx = None;
+            }
+        }
+
+        if !bg_rxs.is_empty() {
+            let mut next_rxs = Vec::with_capacity(bg_rxs.len());
+            for rx in bg_rxs.drain(..) {
+                match rx.try_recv() {
+                    Ok(msg) => {
+                        needs_redraw = true;
+                        match msg {
+                            BgLoadMessage::TrashLoaded(Ok(items)) => {
+                                state.trash_items = items;
+                                state.trash_loaded = true;
+                                let ids: HashSet<String> =
+                                    state.trash_items.iter().map(|i| i.id.clone()).collect();
+                                state.marked_trash.retain(|id| ids.contains(id));
+                                state.clamp_cursor();
+                                if state.status_msg == "Loading Trash..." {
+                                    state.status_msg.clear();
+                                }
+                            }
+                            BgLoadMessage::TrashLoaded(Err(err)) => {
+                                state.popup = Popup::Notice {
+                                    title: "Trash Read Error".into(),
+                                    message: err,
+                                    is_error: true,
+                                };
+                            }
+                            BgLoadMessage::BackupsLoaded(Ok(list)) => {
+                                state.backups = list;
+                                state.backups_loaded = true;
+                                let valid: HashSet<PathBuf> = state
+                                    .backups
+                                    .iter()
+                                    .map(|b| b.archive_path.clone())
+                                    .collect();
+                                state.marked_backups.retain(|p| valid.contains(p));
+                                state.clamp_cursor();
+                                if state.status_msg == "Loading rollback backups..." {
+                                    state.status_msg.clear();
+                                }
+                            }
+                            BgLoadMessage::BackupsLoaded(Err(err)) => {
+                                state.popup = Popup::Notice {
+                                    title: "Backup List Error".into(),
+                                    message: err,
+                                    is_error: true,
+                                };
+                            }
+                            BgLoadMessage::BackupInspected {
+                                summary,
+                                entries: Ok(entries),
+                            } => {
+                                state.popup = Popup::BackupManifest {
+                                    summary,
+                                    entries,
+                                    scroll: 0,
+                                };
+                                if state.status_msg == "Inspecting backup archive..." {
+                                    state.status_msg.clear();
+                                }
+                            }
+                            BgLoadMessage::BackupInspected {
+                                entries: Err(err), ..
+                            } => {
+                                state.popup = Popup::Notice {
+                                    title: "Backup Inspect Failed".into(),
+                                    message: err,
+                                    is_error: true,
+                                };
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        next_rxs.push(rx);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
+            bg_rxs = next_rxs;
+        }
+
         if let Some(ref rx) = action_rx {
             let msgs: Vec<ActionMessage> = rx.try_iter().collect();
             let mut finished_outcomes = Vec::new();
@@ -295,8 +413,9 @@ pub fn run_tui(
             }
             if !finished_outcomes.is_empty() {
                 action_rx = None;
+                let mut needs_fs_rescan = false;
                 for outcome in finished_outcomes {
-                    handle_action_outcome(
+                    if handle_action_outcome(
                         &mut term,
                         &mut state,
                         outcome,
@@ -304,12 +423,18 @@ pub fn run_tui(
                         guard,
                         &mut action_cancel,
                         &mut action_rx,
-                    )?;
+                    )? {
+                        needs_fs_rescan = true;
+                    }
+                }
+                if needs_fs_rescan {
+                    trigger_fs_rescan(&mut state, paths, &mut fs_cancel, &mut fs_rx);
                 }
             }
         }
 
-        if state.fs_scanning || state.apps_scanning || state.action_running {
+        if state.fs_scanning || state.apps_scanning || state.health_scanning || state.action_running
+        {
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
             needs_redraw = true;
         }
@@ -327,7 +452,11 @@ pub fn run_tui(
             needs_redraw = false;
         }
 
-        let poll_wait = if state.fs_scanning || state.apps_scanning || state.action_running {
+        let poll_wait = if state.fs_scanning
+            || state.apps_scanning
+            || state.health_scanning
+            || state.action_running
+        {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(100)
@@ -352,6 +481,7 @@ pub fn run_tui(
                             TuiEffect::Quit => {
                                 fs_cancel.store(true, Ordering::Relaxed);
                                 apps_cancel.store(true, Ordering::Relaxed);
+                                health_cancel.store(true, Ordering::Relaxed);
                                 action_cancel.store(true, Ordering::Relaxed);
                                 running = false;
                                 break;
@@ -360,6 +490,10 @@ pub fn run_tui(
                                 if state.action_running {
                                     action_cancel.store(true, Ordering::Relaxed);
                                     state.status_msg = "Cancelling operation...".into();
+                                } else if health_rx.is_some() && !state.health_scanning {
+                                    health_cancel.store(true, Ordering::Relaxed);
+                                    health_rx = None;
+                                    state.status_msg = "Health scan aborted.".into();
                                 } else {
                                     match state.active_tab {
                                         ViewTab::Files => {
@@ -400,6 +534,104 @@ pub fn run_tui(
                                     state.deep_scan,
                                     Arc::clone(&apps_cancel),
                                 ));
+                            }
+                            TuiEffect::StartHealthScan => {
+                                health_cancel.store(true, Ordering::Relaxed);
+                                health_cancel = Arc::new(AtomicBool::new(false));
+                                state.health_scanning = true;
+                                health_rx = Some(spawn_health_scan(
+                                    paths.clone(),
+                                    active_config.clone(),
+                                    guard.clone(),
+                                    Arc::clone(&health_cancel),
+                                ));
+                            }
+                            TuiEffect::ExecuteHealthClean {
+                                entries,
+                                backup: do_backup,
+                            } => {
+                                start_health_clean_action(
+                                    &mut term,
+                                    &mut state,
+                                    entries,
+                                    do_backup,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                )?;
+                            }
+                            TuiEffect::LoadBackups => {
+                                state.status_msg = "Loading rollback backups...".into();
+                                bg_rxs.push(spawn_bg_backups_load(paths.clone()));
+                            }
+                            TuiEffect::InspectBackupArchive(summary) => {
+                                state.status_msg = "Inspecting backup archive...".into();
+                                bg_rxs.push(spawn_bg_backup_inspect(summary));
+                            }
+                            TuiEffect::ExecuteRestoreBackup(summary) => {
+                                start_restore_backup_action(
+                                    &mut state,
+                                    summary,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                );
+                            }
+                            TuiEffect::ExecuteDeleteBackups(archive_paths) => {
+                                start_delete_backups_action(
+                                    &mut state,
+                                    archive_paths,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                );
+                            }
+                            TuiEffect::LoadTrash => {
+                                state.status_msg = "Loading Trash...".into();
+                                bg_rxs.push(spawn_bg_trash_load(paths.clone()));
+                            }
+                            TuiEffect::ExecuteTrash { targets, label } => {
+                                start_trash_action(
+                                    &mut state,
+                                    targets,
+                                    label,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                );
+                            }
+                            TuiEffect::ExecuteTrashRestore { items } => {
+                                start_trash_restore_action(
+                                    &mut state,
+                                    items,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                );
+                            }
+                            TuiEffect::ExecuteTrashDelete { items } => {
+                                start_trash_delete_action(
+                                    &mut state,
+                                    items,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                );
+                            }
+                            TuiEffect::ExecuteEmptyTrash => {
+                                start_empty_trash_action(
+                                    &mut state,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                );
                             }
                             TuiEffect::InspectPathOwner(target_path) => {
                                 let runner = RealCommandRunner::from_paths(paths);
@@ -545,16 +777,12 @@ pub fn run_tui(
                                         is_error: true,
                                     };
                                 } else if state.active_tab == ViewTab::Files {
-                                    fs_cancel.store(true, Ordering::Relaxed);
-                                    fs_cancel = Arc::new(AtomicBool::new(false));
-                                    state.pending_fs_target = Some(state.current_dir_path());
-                                    state.fs_scanning = true;
-                                    state.fs_progress = Default::default();
-                                    fs_rx = Some(spawn_fs_scan(
-                                        state.scan_root.clone(),
-                                        paths.clone(),
-                                        Arc::clone(&fs_cancel),
-                                    ));
+                                    trigger_fs_rescan(
+                                        &mut state,
+                                        paths,
+                                        &mut fs_cancel,
+                                        &mut fs_rx,
+                                    );
                                 }
                             }
                         }
@@ -649,6 +877,62 @@ fn done_msg(outcome: ActionOutcome) -> ActionMessage {
     ActionMessage::Done(Box::new(outcome))
 }
 
+enum BgLoadMessage {
+    TrashLoaded(std::result::Result<Vec<TrashItem>, String>),
+    BackupsLoaded(std::result::Result<Vec<backup::BackupSummary>, String>),
+    BackupInspected {
+        summary: backup::BackupSummary,
+        entries: std::result::Result<Vec<PathBuf>, String>,
+    },
+}
+
+fn spawn_bg_trash_load(paths: SystemPaths) -> Receiver<BgLoadMessage> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = trash::list_trash(&paths).map_err(|e| e.to_string());
+        let _ = tx.send(BgLoadMessage::TrashLoaded(res));
+    });
+    rx
+}
+
+fn spawn_bg_backups_load(paths: SystemPaths) -> Receiver<BgLoadMessage> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = backup::list_backups(&paths).map_err(|e| e.to_string());
+        let _ = tx.send(BgLoadMessage::BackupsLoaded(res));
+    });
+    rx
+}
+
+fn spawn_bg_backup_inspect(summary: backup::BackupSummary) -> Receiver<BgLoadMessage> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let entries = backup::inspect_backup(&summary.archive_path)
+            .map(|m| m.entries.into_iter().map(|e| e.original_path).collect())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(BgLoadMessage::BackupInspected { summary, entries });
+    });
+    rx
+}
+
+fn trigger_fs_rescan(
+    state: &mut TuiState,
+    paths: &SystemPaths,
+    fs_cancel: &mut Arc<AtomicBool>,
+    fs_rx: &mut Option<Receiver<ScanMessage>>,
+) {
+    fs_cancel.store(true, Ordering::Relaxed);
+    *fs_cancel = Arc::new(AtomicBool::new(false));
+    state.pending_fs_target = Some(state.current_dir_path());
+    state.fs_scanning = true;
+    state.fs_progress = Default::default();
+    *fs_rx = Some(spawn_fs_scan(
+        state.scan_root.clone(),
+        paths.clone(),
+        Arc::clone(fs_cancel),
+    ));
+}
+
 enum ActionOutcome {
     Delete {
         removed: Vec<PathBuf>,
@@ -690,6 +974,46 @@ enum ActionOutcome {
         removed_all: Vec<PathBuf>,
         reclaimed: u64,
         backup_count: usize,
+        error: Option<(String, String)>,
+    },
+    TrashDone {
+        moved: Vec<PathBuf>,
+        reclaimed: u64,
+        trash_list: Option<Vec<TrashItem>>,
+        error: Option<(String, String)>,
+    },
+    TrashRestoreDone {
+        restored: Vec<PathBuf>,
+        trash_list: Option<Vec<TrashItem>>,
+        error: Option<(String, String)>,
+    },
+    TrashDeleteDone {
+        deleted_count: usize,
+        trash_list: Option<Vec<TrashItem>>,
+        error: Option<(String, String)>,
+    },
+    TrashEmptyDone {
+        removed_count: usize,
+        reclaimed: u64,
+        error: Option<(String, String)>,
+    },
+    RestoreDone {
+        target: String,
+        restored: Vec<PathBuf>,
+        error: Option<(String, String)>,
+    },
+    DeleteBackupsDone {
+        deleted_count: usize,
+        deleted_paths: Vec<PathBuf>,
+        backups_list: Option<Vec<backup::BackupSummary>>,
+        error: Option<(String, String)>,
+    },
+    HealthCleanDone {
+        completed_ids: Vec<String>,
+        deleted_paths: Vec<PathBuf>,
+        reclaimed: u64,
+        backup_note: String,
+        updated_mimeapps: Option<Vec<ConfigReference>>,
         error: Option<(String, String)>,
     },
 }
@@ -782,6 +1106,622 @@ fn remove_targets_step(
         }
     }
     (removed, None)
+}
+
+fn execute_trash_targets_step(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    targets: &[PathBuf],
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (Vec<PathBuf>, Option<String>) {
+    let mut moved = Vec::new();
+    let total = targets.len();
+    for (idx, p) in targets.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return (moved, Some("Operation cancelled by user.".into()));
+        }
+        let _ = tx.send(ActionMessage::Progress {
+            title: "Moving to Trash".into(),
+            detail: format!("Trashing {}", paths.display_path(p)),
+            done: idx,
+            total,
+        });
+        match trash::move_to_trash(p, paths, guard) {
+            Ok(_) => moved.push(p.clone()),
+            Err(err) => {
+                return (
+                    moved,
+                    Some(format!("Failed trashing {}: {err}", paths.display_path(p))),
+                );
+            }
+        }
+    }
+    (moved, None)
+}
+
+fn execute_trash_restore_step(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    items: &[TrashItem],
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (Vec<PathBuf>, Option<String>) {
+    let mut restored = Vec::new();
+    let total = items.len();
+    for (idx, item) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return (restored, Some("Operation cancelled by user.".into()));
+        }
+        let _ = tx.send(ActionMessage::Progress {
+            title: "Restoring from Trash".into(),
+            detail: format!("Restoring {}", paths.display_path(&item.original_path)),
+            done: idx,
+            total,
+        });
+        match trash::restore_trash_item(item, paths, guard) {
+            Ok(p) => restored.push(p),
+            Err(err) => {
+                return (
+                    restored,
+                    Some(format!(
+                        "Failed restoring {}: {err}",
+                        paths.display_path(&item.original_path)
+                    )),
+                );
+            }
+        }
+    }
+    (restored, None)
+}
+
+fn execute_trash_delete_step(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    items: &[TrashItem],
+    guard: &SafetyGuard,
+) -> (usize, Option<String>) {
+    let mut deleted = 0usize;
+    let total = items.len();
+    for (idx, item) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return (deleted, Some("Operation cancelled by user.".into()));
+        }
+        let _ = tx.send(ActionMessage::Progress {
+            title: "Deleting from Trash".into(),
+            detail: format!("Removing {}", item.id),
+            done: idx,
+            total,
+        });
+        match trash::delete_trash_item(item, guard) {
+            Ok(()) => deleted += 1,
+            Err(err) => return (deleted, Some(format!("Failed removing {}: {err}", item.id))),
+        }
+    }
+    (deleted, None)
+}
+
+fn execute_empty_trash_step(
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (usize, u64, Option<String>) {
+    match trash::empty_trash(paths, guard) {
+        Ok((cnt, bytes)) => (cnt, bytes, None),
+        Err(err) => (0, 0, Some(format!("Failed emptying Trash: {err}"))),
+    }
+}
+
+fn execute_restore_backup_step(
+    archive_path: &std::path::Path,
+    guard: &SafetyGuard,
+) -> (Option<backup::RestoreReport>, Option<String>) {
+    match backup::restore_backup(archive_path, guard, false) {
+        Ok(report) => (Some(report), None),
+        Err(err) => (None, Some(err.to_string())),
+    }
+}
+
+fn execute_delete_backups_step(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    archive_paths: &[PathBuf],
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (usize, Option<String>) {
+    let mut deleted = 0usize;
+    let total = archive_paths.len();
+    for (idx, p) in archive_paths.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return (deleted, Some("Operation cancelled by user.".into()));
+        }
+        let _ = tx.send(ActionMessage::Progress {
+            title: "Deleting Backups".into(),
+            detail: format!("Removing {}", paths.display_path(p)),
+            done: idx,
+            total,
+        });
+        match guard.safe_remove(p) {
+            Ok(()) => deleted += 1,
+            Err(err) => {
+                return (
+                    deleted,
+                    Some(format!("Failed deleting {}: {err}", paths.display_path(p))),
+                );
+            }
+        }
+    }
+    (deleted, None)
+}
+
+fn start_restore_backup_action(
+    state: &mut TuiState,
+    summary: backup::BackupSummary,
+    _paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    let guard_c = guard.clone();
+    let target_label = summary.target.clone();
+    spawn_action_worker(
+        state,
+        "Restoring Rollback Archive",
+        &format!("Restoring '{}'...", summary.target),
+        summary.entry_count.max(1),
+        action_cancel,
+        action_rx,
+        move |tx, _cancel| {
+            let (report_opt, err_opt) =
+                execute_restore_backup_step(&summary.archive_path, &guard_c);
+            let restored = report_opt.map(|r| r.restored_paths).unwrap_or_default();
+            let _ = tx.send(done_msg(ActionOutcome::RestoreDone {
+                target: target_label,
+                restored,
+                error: err_opt.map(|m| ("Restore Error".into(), m)),
+            }));
+        },
+    );
+}
+
+fn start_delete_backups_action(
+    state: &mut TuiState,
+    archive_paths: Vec<PathBuf>,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    if !validate_targets_deletable(state, &archive_paths, guard) {
+        return;
+    }
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = archive_paths.len();
+    spawn_action_worker(
+        state,
+        "Deleting Backups",
+        "Removing selected .tar.gz archives...",
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let (deleted_count, err_opt) =
+                execute_delete_backups_step(&tx, &cancel, &archive_paths, &paths_c, &guard_c);
+            let backups_list = backup::list_backups(&paths_c).ok();
+            let _ = tx.send(done_msg(ActionOutcome::DeleteBackupsDone {
+                deleted_count,
+                deleted_paths: archive_paths.into_iter().take(deleted_count).collect(),
+                backups_list,
+                error: err_opt.map(|m| ("Backup Delete Error".into(), m)),
+            }));
+        },
+    );
+}
+
+fn execute_health_files_and_mimeapps_step(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    entries: &[HealthEntry],
+    do_backup: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (Vec<String>, Vec<PathBuf>, String, Option<String>) {
+    let mut fs_entries: Vec<(&HealthEntry, PathBuf)> = Vec::new();
+    let mut mime_entries: Vec<(&HealthEntry, usize)> = Vec::new();
+    for entry in entries {
+        match &entry.kind {
+            HealthKind::BrokenDesktop
+            | HealthKind::BrokenSystemd
+            | HealthKind::DeadSymlink
+            | HealthKind::OrphanResidual => {
+                if let Some(ref p) = entry.path {
+                    fs_entries.push((entry, p.clone()));
+                }
+            }
+            HealthKind::BrokenMimeapp { line_number } => {
+                mime_entries.push((entry, *line_number));
+            }
+            HealthKind::ManagerOrphan { .. } => {}
+        }
+    }
+
+    let fs_targets: Vec<PathBuf> = fs_entries.iter().map(|(_, p)| p.clone()).collect();
+    for p in &fs_targets {
+        if let Err(err) = guard.check_deletable(p) {
+            return (Vec::new(), Vec::new(), String::new(), Some(err.to_string()));
+        }
+    }
+    let mime_path = paths.config_dir.join("mimeapps.list");
+    if !mime_entries.is_empty()
+        && let Err(err) = guard.check_restorable(&mime_path)
+    {
+        return (Vec::new(), Vec::new(), String::new(), Some(err.to_string()));
+    }
+
+    let mut backup_note = String::new();
+    if do_backup && (!fs_targets.is_empty() || !mime_entries.is_empty()) {
+        let mut backup_targets = fs_targets.clone();
+        if !mime_entries.is_empty() && mime_path.exists() && !backup_targets.contains(&mime_path) {
+            backup_targets.push(mime_path.clone());
+        }
+        if !backup_targets.is_empty() {
+            let _ = tx.send(ActionMessage::Progress {
+                title: "Health Cleanup".into(),
+                detail: "Creating .tar.gz rollback backup...".into(),
+                done: 0,
+                total: backup_targets.len(),
+            });
+            match run_backup_step("health-cleanup", &backup_targets, paths) {
+                Ok(note) => backup_note = note,
+                Err(err) => {
+                    return (
+                        Vec::new(),
+                        Vec::new(),
+                        String::new(),
+                        Some(format!("Backup failed before health cleanup: {err}")),
+                    );
+                }
+            }
+        }
+    }
+
+    let (removed_paths, err_opt) =
+        remove_targets_step(tx, cancel, "Health Cleanup", &fs_targets, paths, guard);
+    let mut completed_ids: Vec<String> = fs_entries
+        .iter()
+        .filter(|(_, p)| removed_paths.contains(p))
+        .map(|(e, _)| e.id.clone())
+        .collect();
+    if let Some(msg) = err_opt {
+        return (completed_ids, removed_paths, backup_note, Some(msg));
+    }
+
+    if !mime_entries.is_empty() {
+        let line_nums: Vec<usize> = mime_entries.iter().map(|(_, l)| *l).collect();
+        let _ = tx.send(ActionMessage::Progress {
+            title: "Health Cleanup".into(),
+            detail: "Updating mimeapps.list handlers...".into(),
+            done: fs_targets.len(),
+            total: fs_targets.len() + 1,
+        });
+        match clean_broken_mimeapps_for_paths(paths, &line_nums, guard) {
+            Ok(_) => {
+                completed_ids.extend(mime_entries.iter().map(|(e, _)| e.id.clone()));
+            }
+            Err(err) => {
+                return (
+                    completed_ids,
+                    removed_paths,
+                    backup_note,
+                    Some(format!("Failed updating mimeapps.list: {err}")),
+                );
+            }
+        }
+    }
+
+    (completed_ids, removed_paths, backup_note, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_completed_health_items(state: &mut TuiState, completed_ids: &[String]) {
+    if !completed_ids.is_empty() {
+        state
+            .health_items
+            .retain(|h| !completed_ids.contains(&h.id));
+        state.marked_health.retain(|id| !completed_ids.contains(id));
+        state.clamp_cursor();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_health_clean_outcome(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    completed_ids: Vec<String>,
+    pkg_reclaimed: u64,
+    entries: &[HealthEntry],
+    do_backup: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> ActionOutcome {
+    execute_health_clean_outcome_sized(
+        tx,
+        cancel,
+        completed_ids,
+        pkg_reclaimed,
+        entries,
+        do_backup,
+        SizeMode::DiskUsage,
+        paths,
+        guard,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_health_clean_outcome_sized(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    mut completed_ids: Vec<String>,
+    pkg_reclaimed: u64,
+    entries: &[HealthEntry],
+    do_backup: bool,
+    size_mode: SizeMode,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> ActionOutcome {
+    let file_targets: Vec<PathBuf> = entries.iter().filter_map(|e| e.path.clone()).collect();
+    let touched_mime = entries
+        .iter()
+        .any(|e| matches!(e.kind, HealthKind::BrokenMimeapp { .. }));
+    let fs_reclaimed = measure_paths_unique(&file_targets, size_mode);
+    let (file_ids, deleted_paths, backup_note, err_opt) =
+        execute_health_files_and_mimeapps_step(tx, cancel, entries, do_backup, paths, guard);
+    completed_ids.extend(file_ids);
+    let updated_mimeapps = if touched_mime {
+        Some(crate::scanner::scan_broken_mimeapps_for_paths(paths))
+    } else {
+        None
+    };
+    ActionOutcome::HealthCleanDone {
+        completed_ids,
+        deleted_paths,
+        reclaimed: pkg_reclaimed.saturating_add(fs_reclaimed),
+        backup_note,
+        updated_mimeapps,
+        error: err_opt.map(|m| ("Health Cleanup Error".into(), m)),
+    }
+}
+
+fn start_health_clean_action(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    entries: Vec<HealthEntry>,
+    do_backup: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) -> Result<()> {
+    let mut completed_ids = Vec::new();
+    let mut pkg_reclaimed = 0u64;
+    let runner = RealCommandRunner::from_paths(paths);
+    let managers = all_managers();
+
+    for entry in &entries {
+        if let HealthKind::ManagerOrphan { manager, package } = &entry.kind {
+            let Some(mgr) = managers.iter().find(|m| m.name() == manager) else {
+                prune_completed_health_items(state, &completed_ids);
+                state.popup = Popup::Notice {
+                    title: "Health Package Removal Failed".into(),
+                    message: format!("Unknown package manager '{manager}'"),
+                    is_error: true,
+                };
+                return Ok(());
+            };
+            let Some(pkg) = mgr.find_package(package, &runner, paths) else {
+                prune_completed_health_items(state, &completed_ids);
+                state.popup = Popup::Notice {
+                    title: "Health Package Removal Failed".into(),
+                    message: format!("Package '{package}' was not found via '{manager}'"),
+                    is_error: true,
+                };
+                return Ok(());
+            };
+            term.suspend()?;
+            let res = uninstall_via_manager(&pkg, &runner, guard, false);
+            term.resume()?;
+            match res {
+                Ok(_) => {
+                    pkg_reclaimed = pkg_reclaimed.saturating_add(pkg.installed_size_bytes);
+                    completed_ids.push(entry.id.clone());
+                    state.mark_package_uninstalled_by_id(manager, package);
+                }
+                Err(err) => {
+                    prune_completed_health_items(state, &completed_ids);
+                    state.popup = Popup::Notice {
+                        title: "Health Package Removal Failed".into(),
+                        message: format!("[{manager}] {package}: {err}"),
+                        is_error: true,
+                    };
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let size_mode = state.size_mode;
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = entries.len().max(1);
+    spawn_action_worker(
+        state,
+        "Health Cleanup",
+        "Cleaning selected health items...",
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let outcome = match size_mode {
+                SizeMode::DiskUsage => execute_health_clean_outcome(
+                    &tx,
+                    &cancel,
+                    completed_ids,
+                    pkg_reclaimed,
+                    &entries,
+                    do_backup,
+                    &paths_c,
+                    &guard_c,
+                ),
+                SizeMode::Apparent => execute_health_clean_outcome_sized(
+                    &tx,
+                    &cancel,
+                    completed_ids,
+                    pkg_reclaimed,
+                    &entries,
+                    do_backup,
+                    size_mode,
+                    &paths_c,
+                    &guard_c,
+                ),
+            };
+            let _ = tx.send(done_msg(outcome));
+        },
+    );
+    Ok(())
+}
+
+fn start_trash_action(
+    state: &mut TuiState,
+    targets: Vec<PathBuf>,
+    label: String,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    for p in &targets {
+        if let Err(err) = trash::check_trashable(p, paths, guard) {
+            state.popup = Popup::Notice {
+                title: "Safety Guard Blocked Trash".into(),
+                message: err.to_string(),
+                is_error: true,
+            };
+            return;
+        }
+    }
+    let size_mode = state.size_mode;
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = targets.len();
+    spawn_action_worker(
+        state,
+        "Moving to Trash",
+        &format!("Moving {label} to Trash..."),
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let reclaimed = measure_paths_unique(&targets, size_mode);
+            let (moved, err_opt) =
+                execute_trash_targets_step(&tx, &cancel, &targets, &paths_c, &guard_c);
+            let trash_list = trash::list_trash(&paths_c).ok();
+            let _ = tx.send(done_msg(ActionOutcome::TrashDone {
+                moved,
+                reclaimed,
+                trash_list,
+                error: err_opt.map(|m| ("Trash Error".into(), m)),
+            }));
+        },
+    );
+}
+
+fn start_trash_restore_action(
+    state: &mut TuiState,
+    items: Vec<TrashItem>,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = items.len();
+    spawn_action_worker(
+        state,
+        "Restoring from Trash",
+        "Restoring selected items...",
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let (restored, err_opt) =
+                execute_trash_restore_step(&tx, &cancel, &items, &paths_c, &guard_c);
+            let trash_list = trash::list_trash(&paths_c).ok();
+            let _ = tx.send(done_msg(ActionOutcome::TrashRestoreDone {
+                restored,
+                trash_list,
+                error: err_opt.map(|m| ("Trash Restore Error".into(), m)),
+            }));
+        },
+    );
+}
+
+fn start_trash_delete_action(
+    state: &mut TuiState,
+    items: Vec<TrashItem>,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = items.len();
+    spawn_action_worker(
+        state,
+        "Deleting from Trash",
+        "Removing selected items permanently...",
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let (deleted_count, err_opt) =
+                execute_trash_delete_step(&tx, &cancel, &items, &guard_c);
+            let trash_list = trash::list_trash(&paths_c).ok();
+            let _ = tx.send(done_msg(ActionOutcome::TrashDeleteDone {
+                deleted_count,
+                trash_list,
+                error: err_opt.map(|m| ("Trash Delete Error".into(), m)),
+            }));
+        },
+    );
+}
+
+fn start_empty_trash_action(
+    state: &mut TuiState,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    spawn_action_worker(
+        state,
+        "Emptying Trash",
+        "Removing all items in Trash...",
+        1,
+        action_cancel,
+        action_rx,
+        move |tx, _cancel| {
+            let (removed_count, reclaimed, err_opt) = execute_empty_trash_step(&paths_c, &guard_c);
+            let _ = tx.send(done_msg(ActionOutcome::TrashEmptyDone {
+                removed_count,
+                reclaimed,
+                error: err_opt.map(|m| ("Empty Trash Error".into(), m)),
+            }));
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1297,6 +2237,13 @@ fn continue_batch_after_backup(
     Ok(())
 }
 
+fn restored_overlaps_scan_root(state: &TuiState, restored: &[PathBuf]) -> bool {
+    !restored.is_empty()
+        && restored
+            .iter()
+            .any(|p| p.starts_with(&state.scan_root) || state.scan_root.starts_with(p))
+}
+
 fn handle_action_outcome(
     term: &mut TerminalGuard,
     state: &mut TuiState,
@@ -1305,7 +2252,8 @@ fn handle_action_outcome(
     guard: &SafetyGuard,
     action_cancel: &mut Arc<AtomicBool>,
     action_rx: &mut Option<Receiver<ActionMessage>>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut needs_fs_rescan = false;
     match outcome {
         ActionOutcome::Delete {
             removed,
@@ -1381,7 +2329,7 @@ fn handle_action_outcome(
                     message: msg,
                     is_error: true,
                 };
-                return Ok(());
+                return Ok(needs_fs_rescan);
             }
             let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
             if purge_native || !has_non_standalone {
@@ -1420,7 +2368,7 @@ fn handle_action_outcome(
                             message: err.to_string(),
                             is_error: true,
                         };
-                        return Ok(());
+                        return Ok(needs_fs_rescan);
                     }
                 }
             }
@@ -1513,8 +2461,183 @@ fn handle_action_outcome(
                 );
             }
         }
+        ActionOutcome::TrashDone {
+            moved,
+            reclaimed,
+            trash_list,
+            error,
+        } => {
+            if let Some(list) = trash_list {
+                state.trash_items = list;
+                state.trash_loaded = true;
+            }
+            if !moved.is_empty() {
+                state.remove_deleted_paths(&moved);
+            }
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!(
+                    "Moved {} item(s) ({}) to Trash",
+                    moved.len(),
+                    format_bytes(reclaimed)
+                );
+            }
+        }
+        ActionOutcome::TrashRestoreDone {
+            restored,
+            trash_list,
+            error,
+        } => {
+            if let Some(list) = trash_list {
+                state.trash_items = list;
+                state.trash_loaded = true;
+                let ids: HashSet<String> = state.trash_items.iter().map(|i| i.id.clone()).collect();
+                state.marked_trash.retain(|id| ids.contains(id));
+                state.clamp_cursor();
+            }
+            if restored_overlaps_scan_root(state, &restored) {
+                needs_fs_rescan = true;
+            }
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!("Restored {} item(s) from Trash", restored.len());
+            }
+        }
+        ActionOutcome::TrashDeleteDone {
+            deleted_count,
+            trash_list,
+            error,
+        } => {
+            if let Some(list) = trash_list {
+                state.trash_items = list;
+                state.trash_loaded = true;
+                let ids: HashSet<String> = state.trash_items.iter().map(|i| i.id.clone()).collect();
+                state.marked_trash.retain(|id| ids.contains(id));
+                state.clamp_cursor();
+            }
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg =
+                    format!("Deleted {deleted_count} item(s) permanently from Trash");
+            }
+        }
+        ActionOutcome::TrashEmptyDone {
+            removed_count,
+            reclaimed,
+            error,
+        } => {
+            state.trash_items.clear();
+            state.marked_trash.clear();
+            state.trash_loaded = true;
+            state.clamp_cursor();
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!(
+                    "Emptied Trash ({removed_count} item(s), {})",
+                    format_bytes(reclaimed)
+                );
+            }
+        }
+        ActionOutcome::RestoreDone {
+            target,
+            restored,
+            error,
+        } => {
+            if restored_overlaps_scan_root(state, &restored) {
+                needs_fs_rescan = true;
+            }
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!("Restored {} path(s) from '{target}'", restored.len());
+            }
+        }
+        ActionOutcome::DeleteBackupsDone {
+            deleted_count,
+            deleted_paths,
+            backups_list,
+            error,
+        } => {
+            if let Some(list) = backups_list {
+                state.backups = list;
+                state.backups_loaded = true;
+                let valid: HashSet<PathBuf> = state
+                    .backups
+                    .iter()
+                    .map(|b| b.archive_path.clone())
+                    .collect();
+                state.marked_backups.retain(|p| valid.contains(p));
+                state.clamp_cursor();
+            }
+            if !deleted_paths.is_empty() {
+                state.remove_deleted_paths(&deleted_paths);
+            }
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!("Deleted {deleted_count} rollback archive(s)");
+            }
+        }
+        ActionOutcome::HealthCleanDone {
+            completed_ids,
+            deleted_paths,
+            reclaimed,
+            backup_note,
+            updated_mimeapps,
+            error,
+        } => {
+            prune_completed_health_items(state, &completed_ids);
+            if let Some(fresh_mime) = updated_mimeapps {
+                state.replace_broken_mimeapps(fresh_mime);
+            }
+            if !deleted_paths.is_empty() {
+                state.remove_deleted_paths(&deleted_paths);
+            }
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!(
+                    "Cleaned {} health item(s), reclaimed {}{}",
+                    completed_ids.len(),
+                    format_bytes(reclaimed),
+                    backup_note
+                );
+            }
+        }
     }
-    Ok(())
+    Ok(needs_fs_rescan)
 }
 
 #[cfg(test)]
@@ -1688,5 +2811,219 @@ mod tests {
             rx.try_iter()
                 .any(|m| matches!(m, ActionMessage::Progress { .. }))
         );
+    }
+
+    #[test]
+    fn trash_action_steps_move_restore_delete_and_empty_safely() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(&paths.home).unwrap();
+
+        let target_a = paths.home.join("doc-a.txt");
+        let target_b = paths.home.join("doc-b.txt");
+        std::fs::write(&target_a, b"alpha").unwrap();
+        std::fs::write(&target_b, b"beta").unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let (moved, err) = execute_trash_targets_step(
+            &tx,
+            &cancel,
+            &[target_a.clone(), target_b.clone()],
+            &paths,
+            &guard,
+        );
+        assert!(err.is_none());
+        assert_eq!(moved.len(), 2);
+        assert!(!target_a.exists() && !target_b.exists());
+
+        let trash_list = crate::trash::list_trash(&paths).unwrap();
+        assert_eq!(trash_list.len(), 2);
+
+        let item_a = trash_list
+            .iter()
+            .find(|i| i.original_path == target_a)
+            .unwrap()
+            .clone();
+        let (restored, err_r) =
+            execute_trash_restore_step(&tx, &cancel, std::slice::from_ref(&item_a), &paths, &guard);
+        assert!(err_r.is_none());
+        assert_eq!(restored, vec![target_a.clone()]);
+        assert!(target_a.exists());
+
+        // Move target_a again so we have 2 items for delete + empty verification
+        let item_a2 = crate::trash::move_to_trash(&target_a, &paths, &guard).unwrap();
+        let (del_cnt, err_d) = execute_trash_delete_step(&tx, &cancel, &[item_a2], &guard);
+        assert!(err_d.is_none());
+        assert_eq!(del_cnt, 1);
+        assert_eq!(crate::trash::list_trash(&paths).unwrap().len(), 1);
+
+        let (empty_cnt, _, err_e) = execute_empty_trash_step(&paths, &guard);
+        assert!(err_e.is_none());
+        assert_eq!(empty_cnt, 1);
+        assert!(crate::trash::list_trash(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_action_steps_inspect_restore_and_delete_backups() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+
+        let target = paths.config_dir.join("restorable.ini");
+        std::fs::write(&target, b"key=value").unwrap();
+        let archive =
+            backup::create_backup("restorable", std::slice::from_ref(&target), &paths).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        let listed = backup::list_backups(&paths).unwrap();
+        assert_eq!(listed.len(), 1);
+        let (report_opt, err_res) = execute_restore_backup_step(&archive, &guard);
+        assert!(err_res.is_none());
+        assert_eq!(report_opt.unwrap().restored_paths, vec![target.clone()]);
+        assert_eq!(std::fs::read(&target).unwrap(), b"key=value");
+
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let (deleted_cnt, err_del) = execute_delete_backups_step(
+            &tx,
+            &cancel,
+            std::slice::from_ref(&archive),
+            &paths,
+            &guard,
+        );
+        assert!(err_del.is_none());
+        assert_eq!(deleted_cnt, 1);
+        assert!(backup::list_backups(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn health_clean_files_and_mimeapps_step_backs_up_deletes_and_edits_atomically() {
+        use crate::ui::tui::model::{HealthEntry, HealthKind};
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+
+        let valid_desktop = paths.data_dir.join("applications/valid.desktop");
+        std::fs::write(&valid_desktop, "[Desktop Entry]\nName=Valid\nExec=sh\n").unwrap();
+        let dead_desktop = paths.data_dir.join("applications/dead.desktop");
+        std::fs::write(&dead_desktop, "[Desktop Entry]\nName=Dead\nExec=missing\n").unwrap();
+        let mimeapps = paths.config_dir.join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/plain=valid.desktop;dead.desktop;\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            HealthEntry {
+                id: "desktop:dead".into(),
+                kind: HealthKind::BrokenDesktop,
+                label: "dead.desktop".into(),
+                path: Some(dead_desktop.clone()),
+                size_bytes: 50,
+                reason: "missing".into(),
+            },
+            HealthEntry {
+                id: "mime:2".into(),
+                kind: HealthKind::BrokenMimeapp { line_number: 2 },
+                label: "mimeapps.list:2".into(),
+                path: Some(mimeapps.clone()),
+                size_bytes: 0,
+                reason: "broken mime".into(),
+            },
+        ];
+
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let (done_ids, deleted_paths, backup_note, err) =
+            execute_health_files_and_mimeapps_step(&tx, &cancel, &entries, true, &paths, &guard);
+        assert!(err.is_none());
+        assert_eq!(done_ids.len(), 2);
+        assert_eq!(deleted_paths, vec![dead_desktop.clone()]);
+        assert!(backup_note.contains("(backup:"));
+        assert!(!dead_desktop.exists());
+        let updated_mime = std::fs::read_to_string(&mimeapps).unwrap();
+        assert!(updated_mime.contains("valid.desktop"));
+        assert!(!updated_mime.contains("dead.desktop"));
+    }
+
+    #[test]
+    fn final_review_partial_mime_cleanup_refreshes_lines_and_bg_loaders() {
+        use crate::ui::tui::model::{HealthEntry, HealthKind};
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mimeapps = paths.config_dir.join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/plain=gone1.desktop;\ntext/html=gone2.desktop;\n",
+        )
+        .unwrap();
+
+        let only_first = vec![HealthEntry {
+            id: "mime:2".into(),
+            kind: HealthKind::BrokenMimeapp { line_number: 2 },
+            label: "mimeapps.list:2".into(),
+            path: Some(mimeapps.clone()),
+            size_bytes: 0,
+            reason: "broken".into(),
+        }];
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let outcome = execute_health_clean_outcome(
+            &tx,
+            &cancel,
+            Vec::new(),
+            0,
+            &only_first,
+            false,
+            &paths,
+            &guard,
+        );
+        match outcome {
+            ActionOutcome::HealthCleanDone {
+                updated_mimeapps: Some(refreshed),
+                ..
+            } => {
+                assert_eq!(refreshed.len(), 1);
+                assert_eq!(refreshed[0].line_number, 2);
+                assert!(refreshed[0].line_preview.contains("gone2.desktop"));
+            }
+            _ => panic!("expected HealthCleanDone with updated_mimeapps"),
+        }
+
+        // Background loader helpers return trash, backups, and backup manifest without blocking caller thread
+        let src = paths.home.join("file.txt");
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::write(&src, b"hello").unwrap();
+        let arc = backup::create_backup("file", std::slice::from_ref(&src), &paths).unwrap();
+        crate::trash::move_to_trash(&src, &paths, &guard).unwrap();
+
+        let trash_rx = spawn_bg_trash_load(paths.clone());
+        let back_rx = spawn_bg_backups_load(paths.clone());
+        let sum = backup::list_backups(&paths).unwrap().remove(0);
+        let insp_rx = spawn_bg_backup_inspect(sum);
+
+        assert!(matches!(
+            trash_rx.recv().unwrap(),
+            BgLoadMessage::TrashLoaded(Ok(items)) if items.len() == 1
+        ));
+        assert!(matches!(
+            back_rx.recv().unwrap(),
+            BgLoadMessage::BackupsLoaded(Ok(list)) if list.len() == 1 && list[0].archive_path == arc
+        ));
+        assert!(matches!(
+            insp_rx.recv().unwrap(),
+            BgLoadMessage::BackupInspected { entries: Ok(e), .. } if e.len() == 1
+        ));
     }
 }

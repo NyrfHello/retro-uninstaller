@@ -7,11 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
 ### Added
+- Standalone full-pane TUI **System Health (`Ctrl+h`)**, **Rollback Restore (`Ctrl+r`)**, and **FreeDesktop Trash (`Ctrl+t` + `x` Move-to-Trash)** screens with responsive footer shortcuts and compact Help (`?`) layout.
+- FreeDesktop Trash 1.0 backend (`src/trash.rs`) supporting percent-encoded `.trashinfo` metadata, atomic unique slot reservation, cross-device (`EXDEV`) symlink-safe fallback, non-clobbering restore, and Trash/backup self-protection.
+- Detection and cleanup for broken `systemd` user units (`broken_systemd`) and dangling `~/.config/mimeapps.list` handlers (`broken_mimeapps`) in both `retro-uninstaller scan` and TUI `Ctrl+h`.
 - Deep and flat TUI Find modes (`Ctrl+f` toggle, `Ctrl+w`/`Ctrl+u` edit) with size (`>50mb`), `type:` (`dir`, `file`, `symlink`, `cache`, `orphan`), and glob filtering plus tree navigation to matched paths.
 - Background `/` root indexing with parallel subdirectory traversal, cross-subdir hardlink deduplication, virtual mount skipping, and instant tree reuse between `/` and `~`.
-- Non-blocking async TUI action worker (`spawn_action_worker`) with progress spinner for delete, app purge, and multi-app batch purge (`Space` + `p`), dependency preview, `mimeapps.list` cleanup toggle (`r`), and `deep_scan` toggle in `Settings (z)`.
+- Non-blocking async TUI action worker (`spawn_action_worker`) with progress spinner for delete, app purge, multi-app batch purge (`Space` + `p`), health cleanup, restore, and Trash operations, plus `mimeapps.list` cleanup toggle (`r`) and `deep_scan` toggle in `Settings (z)`.
 - Directory entry cache (`DirCache` inside `ResidualIndex`), expanded reverse-DNS prefixes, app aliases (`hypr`, `nvim`, `heroic`, `obs`, `zen`), `/opt/<vendor>/<app>` extraction, expanded `DESKTOP_INFRA_ALLOWLIST`, and fast tar-header backup manifest reads (`inspect_backup_for_listing`).
+
+### Changed
+- `Find` (`f` / `/`) now defaults to instant flat filtering of the current folder/list (`filter_deep = false`), while `Ctrl+f` toggles scoped `[deep]` subtree search with basename-first matching, a 2-character minimum trigger, deterministic top-500 ranking (`(top 500 of N hits)`), and snapshot query caching.
 
 ## [0.1.1] - 2026-12-07
 

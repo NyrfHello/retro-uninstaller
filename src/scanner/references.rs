@@ -56,12 +56,15 @@ pub fn scan_config_references(query: &ScanQuery, paths: &SystemPaths) -> Vec<Con
     out
 }
 
-/// Splits a `mimeapps.list` RHS value list into (kept_tokens, removed_count).
-fn partition_mimeapps_tokens<'a>(rhs: &'a str, query: &ScanQuery) -> (Vec<&'a str>, usize) {
+/// Splits a `mimeapps.list` RHS value list into (kept_tokens, removed_count) using a predicate.
+fn partition_by<F>(rhs: &str, mut should_remove: F) -> (Vec<&str>, usize)
+where
+    F: FnMut(&str) -> bool,
+{
     let mut kept = Vec::new();
     let mut removed = 0usize;
     for tok in rhs.split(';').map(str::trim).filter(|t| !t.is_empty()) {
-        if query.matches_name(tok) {
+        if should_remove(tok) {
             removed += 1;
         } else {
             kept.push(tok);
@@ -70,14 +73,18 @@ fn partition_mimeapps_tokens<'a>(rhs: &'a str, query: &ScanQuery) -> (Vec<&'a st
     (kept, removed)
 }
 
-/// Safely removes matching app `.desktop` handler entries from `mimeapps.list`,
-/// validating the destination with `SafetyGuard`, preserving unrelated handlers on shared lines,
-/// refusing symlinked dotfile-managed files, and writing atomically.
-pub fn clean_mimeapps_references(
+fn partition_mimeapps_tokens<'a>(rhs: &'a str, query: &ScanQuery) -> (Vec<&'a str>, usize) {
+    partition_by(rhs, |tok| query.matches_name(tok))
+}
+
+fn rewrite_mimeapps_filtered<F>(
     mimeapps_path: &Path,
-    query: &ScanQuery,
     guard: &SafetyGuard,
-) -> Result<usize> {
+    mut should_remove: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, &str) -> bool,
+{
     guard.check_restorable(mimeapps_path)?;
     let Ok(meta) = std::fs::symlink_metadata(mimeapps_path) else {
         return Ok(0);
@@ -95,7 +102,8 @@ pub fn clean_mimeapps_references(
     let mut new_lines = Vec::new();
     let mut removed_entries = 0usize;
 
-    for line in raw.lines() {
+    for (idx, line) in raw.lines().enumerate() {
+        let line_number = idx + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
             new_lines.push(line.to_string());
@@ -108,7 +116,7 @@ pub fn clean_mimeapps_references(
 
         let rhs_trimmed = rhs.trim();
         let had_trailing_semi = rhs_trimmed.ends_with(';');
-        let (kept, line_removed) = partition_mimeapps_tokens(rhs_trimmed, query);
+        let (kept, line_removed) = partition_by(rhs_trimmed, |tok| should_remove(line_number, tok));
 
         if line_removed == 0 {
             new_lines.push(line.to_string());
@@ -143,6 +151,82 @@ pub fn clean_mimeapps_references(
     }
 
     Ok(removed_entries)
+}
+
+/// Safely removes matching app `.desktop` handler entries from `mimeapps.list`,
+/// validating the destination with `SafetyGuard`, preserving unrelated handlers on shared lines,
+/// refusing symlinked dotfile-managed files, and writing atomically.
+pub fn clean_mimeapps_references(
+    mimeapps_path: &Path,
+    query: &ScanQuery,
+    guard: &SafetyGuard,
+) -> Result<usize> {
+    rewrite_mimeapps_filtered(mimeapps_path, guard, |_, tok| query.matches_name(tok))
+}
+
+/// Scans `~/.config/mimeapps.list` for default/added MIME handlers whose `.desktop` file is missing.
+pub fn scan_broken_mimeapps(
+    paths: &SystemPaths,
+    known_desktop_ids: &std::collections::BTreeSet<String>,
+) -> Vec<ConfigReference> {
+    let mimeapps = paths.config_dir.join("mimeapps.list");
+    let Ok(bytes) = std::fs::read(&mimeapps) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = Vec::new();
+    let mut active_section = true;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            active_section = !trimmed.eq_ignore_ascii_case("[Removed Associations]");
+            continue;
+        }
+        if !active_section {
+            continue;
+        }
+        let Some((_, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let has_missing = rhs
+            .split(';')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .any(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                lower.ends_with(".desktop") && !known_desktop_ids.contains(&lower)
+            });
+        if has_missing {
+            out.push(ConfigReference {
+                path: mimeapps.clone(),
+                line_number: idx + 1,
+                line_preview: trimmed.to_string(),
+                is_mimeapps: true,
+            });
+        }
+    }
+    out
+}
+
+/// Strips missing `.desktop` handler tokens from targeted lines in `mimeapps.list`.
+pub fn clean_broken_mimeapps_lines(
+    mimeapps_path: &Path,
+    broken_lines: &[usize],
+    known_desktop_ids: &std::collections::BTreeSet<String>,
+    guard: &SafetyGuard,
+) -> Result<usize> {
+    let line_set: std::collections::BTreeSet<usize> = broken_lines.iter().copied().collect();
+    rewrite_mimeapps_filtered(mimeapps_path, guard, |line_num, tok| {
+        if !line_set.contains(&line_num) {
+            return false;
+        }
+        let lower = tok.to_ascii_lowercase();
+        lower.ends_with(".desktop") && !known_desktop_ids.contains(&lower)
+    })
 }
 
 fn scan_file_lines(

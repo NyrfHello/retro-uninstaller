@@ -157,6 +157,8 @@ pub struct ScanResult {
 pub struct SystemHealthScan {
     pub orphan_residuals: Vec<Artifact>,
     pub broken_desktops: Vec<Artifact>,
+    pub broken_systemd: Vec<Artifact>,
+    pub broken_mimeapps: Vec<references::ConfigReference>,
     pub dead_symlinks: Vec<Artifact>,
     pub manager_orphans: Vec<(String, String)>,
 }
@@ -377,6 +379,8 @@ pub fn scan_system_health(
         return Ok(SystemHealthScan {
             orphan_residuals,
             broken_desktops: Vec::new(),
+            broken_systemd: Vec::new(),
+            broken_mimeapps: Vec::new(),
             dead_symlinks: Vec::new(),
             manager_orphans,
         });
@@ -385,12 +389,20 @@ pub fn scan_system_health(
     let mut desktop_collector = ScanCollector::new(guard);
     desktop::scan_broken(paths, &installed_ids, &mut desktop_collector);
 
+    let mut systemd_collector = ScanCollector::new(guard);
+    systemd::scan_broken_units(paths, &mut systemd_collector);
+
+    let known_desktops = desktop::collect_known_desktop_ids(paths);
+    let broken_mimeapps = references::scan_broken_mimeapps(paths, &known_desktops);
+
     let mut link_collector = ScanCollector::new(guard);
     systemd::scan_dead_symlinks(paths, &mut link_collector);
 
     Ok(SystemHealthScan {
         orphan_residuals,
         broken_desktops: desktop_collector.finish().artifacts,
+        broken_systemd: systemd_collector.finish().artifacts,
+        broken_mimeapps,
         dead_symlinks: link_collector.finish().artifacts,
         manager_orphans,
     })
@@ -404,6 +416,23 @@ pub fn scan_cleanable_caches(
     let mut collector = ScanCollector::new(guard);
     xdg::scan_caches(target, paths, &mut collector);
     Ok(collector.finish())
+}
+
+/// Scans `~/.config/mimeapps.list` for broken `.desktop` handler references.
+pub fn scan_broken_mimeapps_for_paths(paths: &SystemPaths) -> Vec<references::ConfigReference> {
+    let known = desktop::collect_known_desktop_ids(paths);
+    references::scan_broken_mimeapps(paths, &known)
+}
+
+/// Removes dangling `.desktop` handlers on the specified 1-based lines of `~/.config/mimeapps.list`.
+pub fn clean_broken_mimeapps_for_paths(
+    paths: &SystemPaths,
+    broken_lines: &[usize],
+    guard: &SafetyGuard,
+) -> Result<usize> {
+    let mimeapps = paths.config_dir.join("mimeapps.list");
+    let known = desktop::collect_known_desktop_ids(paths);
+    references::clean_broken_mimeapps_lines(&mimeapps, broken_lines, &known, guard)
 }
 
 #[cfg(test)]
@@ -818,5 +847,144 @@ mod tests {
         let paths_b: BTreeSet<_> = without_idx.artifacts.iter().map(|a| &a.path).collect();
         assert_eq!(paths_a, paths_b);
         assert!(paths_a.contains(&paths.config_dir.join("telegram-desktop")));
+    }
+
+    #[test]
+    fn scan_system_health_detects_broken_systemd_units_and_dangling_mimeapps() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // Create a real binary in paths.path_dirs[0] and a valid NoDisplay .desktop handler
+        std::fs::create_dir_all(&paths.path_dirs[0]).unwrap();
+        std::fs::write(paths.path_dirs[0].join("valid-bin"), b"ok").unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/valid.desktop"),
+            "[Desktop Entry]\nName=Valid\nExec=valid-bin\nNoDisplay=true\n",
+        )
+        .unwrap();
+
+        // Systemd user units: valid, optional (- prefix), and genuinely broken
+        let unit_dir = paths.config_dir.join("systemd/user");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("ok.service"),
+            "[Service]\nExecStart=valid-bin --fg\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("opt.service"),
+            "[Service]\nExecStart=-/nonexistent/opt-bin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("dead.service"),
+            "[Service]\nExecStart=/nonexistent/dead-daemon --serve\n",
+        )
+        .unwrap();
+
+        // mimeapps.list with shared line (valid + gone), pure broken line, and Removed Associations
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mimeapps = paths.config_dir.join("mimeapps.list");
+        std::fs::write(
+            &mimeapps,
+            "[Default Applications]\ntext/plain=valid.desktop;gone.desktop;\nx-scheme-handler/foo=deleted-app.desktop;\n[Removed Associations]\ntext/html=gone.desktop;\n",
+        )
+        .unwrap();
+
+        let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, false).unwrap();
+        assert_eq!(health.broken_systemd.len(), 1);
+        assert!(health.broken_systemd[0].path.ends_with("dead.service"));
+
+        assert_eq!(health.broken_mimeapps.len(), 2);
+        assert!(health.broken_mimeapps.iter().all(|r| r.is_mimeapps));
+        assert!(
+            health
+                .broken_mimeapps
+                .iter()
+                .any(|r| r.line_preview.contains("gone.desktop"))
+        );
+        assert!(
+            health
+                .broken_mimeapps
+                .iter()
+                .any(|r| r.line_preview.contains("deleted-app.desktop"))
+        );
+
+        let lines: Vec<usize> = health
+            .broken_mimeapps
+            .iter()
+            .map(|r| r.line_number)
+            .collect();
+        let known = desktop::collect_known_desktop_ids(&paths);
+        let removed =
+            references::clean_broken_mimeapps_lines(&mimeapps, &lines, &known, &guard).unwrap();
+        assert_eq!(removed, 2);
+        let updated = std::fs::read_to_string(&mimeapps).unwrap();
+        let default_sec = updated.split("[Removed Associations]").next().unwrap();
+        assert!(default_sec.contains("text/plain=valid.desktop;"));
+        assert!(!default_sec.contains("gone.desktop"));
+        assert!(!updated.contains("deleted-app.desktop"));
+        assert!(updated.contains("[Removed Associations]\ntext/html=gone.desktop;"));
+    }
+
+    #[test]
+    fn final_review_systemd_combined_prefix_percent_home_and_flatpak_mime() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // Install a real binary under ~/.local/bin/my-daemon for %h/ expansion
+        std::fs::create_dir_all(paths.home.join(".local/bin")).unwrap();
+        std::fs::write(paths.home.join(".local/bin/my-daemon"), b"ok").unwrap();
+
+        let unit_dir = paths.config_dir.join("systemd/user");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("combo.service"),
+            "[Service]\nExecStart=@-/nonexistent/optional-helper\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("spec.service"),
+            "[Service]\nExecStart=%h/.local/bin/my-daemon --fg\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("runtime.service"),
+            "[Service]\nExecStart=%t/custom/socket-helper\n",
+        )
+        .unwrap();
+
+        // Flatpak desktop entry referenced in mimeapps.list must NOT be flagged
+        std::fs::create_dir_all(paths.data_dir.join("flatpak/exports/share/applications")).unwrap();
+        std::fs::write(
+            paths
+                .data_dir
+                .join("flatpak/exports/share/applications/org.example.App.desktop"),
+            "[Desktop Entry]\nName=Ex\nExec=flatpak run org.example.App\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_dir.join("mimeapps.list"),
+            "[Default Applications]\ntext/plain=org.example.App.desktop;\n",
+        )
+        .unwrap();
+
+        let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, false).unwrap();
+        assert!(
+            health.broken_systemd.is_empty(),
+            "unexpected broken systemd: {:?}",
+            health.broken_systemd
+        );
+        assert!(
+            health.broken_mimeapps.is_empty(),
+            "unexpected broken mimeapps: {:?}",
+            health.broken_mimeapps
+        );
     }
 }
