@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::backup;
@@ -25,14 +25,16 @@ use crate::config::Config;
 use crate::disktree::size::format_bytes;
 use crate::error::Result;
 use crate::paths::SystemPaths;
-use crate::pkgmanager::{RealCommandRunner, find_path_owners, uninstall_via_manager};
+use crate::pkgmanager::{RealCommandRunner, find_path_owners, pacman, uninstall_via_manager};
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
 use crate::scanner::ScanQuery;
-use crate::scanner::references::ConfigReference;
+use crate::scanner::references::{ConfigReference, clean_mimeapps_references};
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{Popup, SizeMode, TuiEffect, TuiState, ViewTab};
-use crate::ui::tui::scanner_bg::{AppsScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan};
+use crate::ui::tui::scanner_bg::{
+    AppFootprint, AppsScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan,
+};
 
 static PANIC_HOOK_INIT: Once = Once::new();
 static RAW_PANIC_GUARD: AtomicBool = AtomicBool::new(false);
@@ -117,6 +119,17 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn initial_fs_scan_root(start_dir: &std::path::Path) -> PathBuf {
+    if ["/mnt", "/media", "/run/media"]
+        .iter()
+        .any(|m| start_dir.starts_with(m))
+    {
+        start_dir.to_path_buf()
+    } else {
+        PathBuf::from("/")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     scan_root: PathBuf,
@@ -132,7 +145,16 @@ pub fn run_tui(
     let mut term = TerminalGuard::enter()?;
     let mut active_config = config.clone();
     let mut active_palette = palette;
-    let mut state = TuiState::new(scan_root.clone(), initial_tab, auto_backup, paths.clone());
+    let fs_scan_root = initial_fs_scan_root(&scan_root);
+    let mut state = TuiState::new(
+        fs_scan_root.clone(),
+        initial_tab,
+        auto_backup,
+        paths.clone(),
+    );
+    state.deep_scan = deep;
+    state.pending_fs_target = Some(scan_root);
+    state.fs_scanning = true;
     state.apply_config(&active_config, active_palette);
     if let Some(ref f) = initial_app_filter {
         state.filter_query = f.clone();
@@ -140,28 +162,27 @@ pub fn run_tui(
 
     let mut list_state = ListState::default();
     let mut fs_cancel = Arc::new(AtomicBool::new(false));
-    let mut fs_rx: Option<Receiver<ScanMessage>> = if initial_tab == ViewTab::Files {
-        Some(spawn_fs_scan(
-            scan_root,
-            paths.clone(),
-            Arc::clone(&fs_cancel),
-        ))
-    } else {
-        None
-    };
+    let mut fs_rx: Option<Receiver<ScanMessage>> = Some(spawn_fs_scan(
+        fs_scan_root,
+        paths.clone(),
+        Arc::clone(&fs_cancel),
+    ));
 
     let mut apps_cancel = Arc::new(AtomicBool::new(false));
     let mut apps_rx: Option<Receiver<AppsScanMessage>> = if initial_tab == ViewTab::Apps {
         Some(spawn_apps_scan(
             paths.clone(),
-            config.clone(),
+            active_config.clone(),
             guard.clone(),
-            deep,
+            state.deep_scan,
             Arc::clone(&apps_cancel),
         ))
     } else {
         None
     };
+
+    let mut action_cancel = Arc::new(AtomicBool::new(false));
+    let mut action_rx: Option<Receiver<ActionMessage>> = None;
 
     let mut pending_app = initial_app_filter;
     let mut needs_redraw = true;
@@ -178,16 +199,26 @@ pub fn run_tui(
                     ScanMessage::Finished(tree) => {
                         state.fs_tree = Some(tree);
                         state.fs_scanning = false;
-                        state.clamp_cursor();
+                        if let Some(target) = state.pending_fs_target.take() {
+                            state.navigate_to_closest_fs_path(&target);
+                        } else {
+                            state.prune_missing_fs_trail();
+                        }
+                        state.refresh_path_mtimes();
+                        if state.active_tab == ViewTab::Files {
+                            state.clamp_cursor();
+                        }
                         finished = true;
                     }
                     ScanMessage::Cancelled => {
                         state.fs_scanning = false;
+                        state.pending_fs_target = None;
                         state.status_msg = "Scan cancelled.".into();
                         finished = true;
                     }
                     ScanMessage::Error(e) => {
                         state.fs_scanning = false;
+                        state.pending_fs_target = None;
                         state.popup = Popup::Notice {
                             title: "Scan Error".into(),
                             message: e,
@@ -212,6 +243,7 @@ pub fn run_tui(
                         state.apps = apps;
                         state.apps_scanning = false;
                         state.apps_loaded = true;
+                        state.refresh_path_mtimes();
                         if let Some(target_app) = pending_app.take() {
                             let lower = target_app.to_ascii_lowercase();
                             if let Some(found) = state.apps.iter().find(|a| {
@@ -222,7 +254,9 @@ pub fn run_tui(
                                 state.filter_query.clear();
                             }
                         }
-                        state.clamp_cursor();
+                        if state.active_tab == ViewTab::Apps {
+                            state.clamp_cursor();
+                        }
                         finished = true;
                     }
                     AppsScanMessage::Cancelled => {
@@ -237,7 +271,45 @@ pub fn run_tui(
             }
         }
 
-        if state.fs_scanning || state.apps_scanning {
+        if let Some(ref rx) = action_rx {
+            let msgs: Vec<ActionMessage> = rx.try_iter().collect();
+            let mut finished_outcomes = Vec::new();
+            for msg in msgs {
+                needs_redraw = true;
+                match msg {
+                    ActionMessage::Progress {
+                        title,
+                        detail,
+                        done,
+                        total,
+                    } => {
+                        state.action_title = title;
+                        state.action_detail = detail;
+                        state.action_progress = (done, total);
+                    }
+                    ActionMessage::Done(outcome) => {
+                        state.action_running = false;
+                        finished_outcomes.push(*outcome);
+                    }
+                }
+            }
+            if !finished_outcomes.is_empty() {
+                action_rx = None;
+                for outcome in finished_outcomes {
+                    handle_action_outcome(
+                        &mut term,
+                        &mut state,
+                        outcome,
+                        paths,
+                        guard,
+                        &mut action_cancel,
+                        &mut action_rx,
+                    )?;
+                }
+            }
+        }
+
+        if state.fs_scanning || state.apps_scanning || state.action_running {
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
             needs_redraw = true;
         }
@@ -248,12 +320,14 @@ pub fn run_tui(
         }
 
         if needs_redraw {
+            let sz = term.terminal.size()?;
+            state.page_size = render::visible_list_height(sz.width, sz.height);
             term.terminal
                 .draw(|frame| render::draw(frame, &state, &mut list_state, &active_palette))?;
             needs_redraw = false;
         }
 
-        let poll_wait = if state.fs_scanning || state.apps_scanning {
+        let poll_wait = if state.fs_scanning || state.apps_scanning || state.action_running {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(100)
@@ -278,17 +352,30 @@ pub fn run_tui(
                             TuiEffect::Quit => {
                                 fs_cancel.store(true, Ordering::Relaxed);
                                 apps_cancel.store(true, Ordering::Relaxed);
+                                action_cancel.store(true, Ordering::Relaxed);
                                 running = false;
                                 break;
                             }
                             TuiEffect::CancelScan => {
-                                fs_cancel.store(true, Ordering::Relaxed);
-                                apps_cancel.store(true, Ordering::Relaxed);
-                                state.fs_scanning = false;
-                                state.apps_scanning = false;
-                                fs_rx = None;
-                                apps_rx = None;
-                                state.status_msg = "Scan aborted.".into();
+                                if state.action_running {
+                                    action_cancel.store(true, Ordering::Relaxed);
+                                    state.status_msg = "Cancelling operation...".into();
+                                } else {
+                                    match state.active_tab {
+                                        ViewTab::Files => {
+                                            fs_cancel.store(true, Ordering::Relaxed);
+                                            state.fs_scanning = false;
+                                            state.pending_fs_target = None;
+                                            fs_rx = None;
+                                        }
+                                        ViewTab::Apps => {
+                                            apps_cancel.store(true, Ordering::Relaxed);
+                                            state.apps_scanning = false;
+                                            apps_rx = None;
+                                        }
+                                    }
+                                    state.status_msg = "Scan aborted.".into();
+                                }
                             }
                             TuiEffect::StartFsScan(new_root) => {
                                 fs_cancel.store(true, Ordering::Relaxed);
@@ -308,9 +395,9 @@ pub fn run_tui(
                                 state.apps_progress = Default::default();
                                 apps_rx = Some(spawn_apps_scan(
                                     paths.clone(),
-                                    config.clone(),
+                                    active_config.clone(),
                                     guard.clone(),
-                                    deep,
+                                    state.deep_scan,
                                     Arc::clone(&apps_cancel),
                                 ));
                             }
@@ -325,22 +412,57 @@ pub fn run_tui(
                             }
                             TuiEffect::PreparePurgeApp { app_name } => {
                                 let runner = RealCommandRunner::from_paths(paths);
-                                let terms = state
+                                let (terms, pacman_ids) = state
                                     .apps
                                     .iter()
                                     .find(|a| a.name == app_name)
-                                    .map(|a| ScanQuery::from_packages(&a.name, &a.packages).terms)
-                                    .unwrap_or_else(|| vec![app_name.clone()]);
+                                    .map(|a| {
+                                        let q = ScanQuery::from_packages(&a.name, &a.packages);
+                                        let pac: Vec<String> = a
+                                            .packages
+                                            .iter()
+                                            .filter(|p| p.manager == "pacman")
+                                            .map(|p| p.canonical_id.clone())
+                                            .collect();
+                                        (q.terms, pac)
+                                    })
+                                    .unwrap_or_else(|| (vec![app_name.clone()], Vec::new()));
                                 let procs = find_running_processes(&terms, &runner);
-                                state.open_confirm_purge_app(&app_name, procs);
+                                let mut required_by = Vec::new();
+                                let mut removal_preview = Vec::new();
+                                for pac_id in &pacman_ids {
+                                    for req in pacman::query_required_by(pac_id, &runner) {
+                                        if !required_by.contains(&req) {
+                                            required_by.push(req);
+                                        }
+                                    }
+                                    for item in pacman::preview_remove(pac_id, &runner) {
+                                        if !removal_preview.contains(&item) {
+                                            removal_preview.push(item);
+                                        }
+                                    }
+                                }
+                                state.open_confirm_purge_app_with_deps(
+                                    &app_name,
+                                    procs,
+                                    required_by,
+                                    removal_preview,
+                                );
                             }
                             TuiEffect::ExecuteDelete {
                                 targets,
                                 label,
                                 backup: do_backup,
                             } => {
-                                handle_delete_effect(
-                                    &mut state, &targets, &label, do_backup, paths, guard,
+                                start_delete_action(
+                                    &mut state,
+                                    targets,
+                                    label,
+                                    do_backup,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
                                 );
                             }
                             TuiEffect::ExecutePurgeApp {
@@ -349,17 +471,38 @@ pub fn run_tui(
                                 purge_native,
                                 stop_procs,
                                 references,
+                                clean_mimeapps,
                             } => {
-                                handle_purge_app_effect(
+                                start_purge_app_action(
                                     &mut term,
                                     &mut state,
-                                    &app,
+                                    app,
                                     do_backup,
                                     purge_native,
-                                    &stop_procs,
-                                    &references,
+                                    stop_procs,
+                                    references,
+                                    clean_mimeapps,
                                     paths,
                                     guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
+                                )?;
+                            }
+                            TuiEffect::ExecutePurgeBatch {
+                                apps,
+                                backup: do_backup,
+                                purge_native,
+                            } => {
+                                start_batch_purge_action(
+                                    &mut term,
+                                    &mut state,
+                                    apps,
+                                    do_backup,
+                                    purge_native,
+                                    paths,
+                                    guard,
+                                    &mut action_cancel,
+                                    &mut action_rx,
                                 )?;
                             }
                             TuiEffect::SaveConfigSettings {
@@ -404,6 +547,7 @@ pub fn run_tui(
                                 } else if state.active_tab == ViewTab::Files {
                                     fs_cancel.store(true, Ordering::Relaxed);
                                     fs_cancel = Arc::new(AtomicBool::new(false));
+                                    state.pending_fs_target = Some(state.current_dir_path());
                                     state.fs_scanning = true;
                                     state.fs_progress = Default::default();
                                     fs_rx = Some(spawn_fs_scan(
@@ -491,14 +635,70 @@ fn measure_paths_unique(paths: &[PathBuf], mode: SizeMode) -> u64 {
     total
 }
 
-fn handle_delete_effect(
+enum ActionMessage {
+    Progress {
+        title: String,
+        detail: String,
+        done: usize,
+        total: usize,
+    },
+    Done(Box<ActionOutcome>),
+}
+
+fn done_msg(outcome: ActionOutcome) -> ActionMessage {
+    ActionMessage::Done(Box::new(outcome))
+}
+
+enum ActionOutcome {
+    Delete {
+        removed: Vec<PathBuf>,
+        reclaimed: u64,
+        backup_note: String,
+        error: Option<(String, String)>,
+    },
+    PurgeBackupReady {
+        app: AppFootprint,
+        all_paths: Vec<PathBuf>,
+        reclaimed: u64,
+        backup_note: String,
+        purge_native: bool,
+        references: Vec<ConfigReference>,
+        clean_mimeapps: bool,
+        error: Option<(String, String)>,
+    },
+    PurgeRemoveDone {
+        app: AppFootprint,
+        removed: Vec<PathBuf>,
+        reclaimed: u64,
+        uninstalled_pkg_bytes: u64,
+        backup_note: String,
+        purge_native: bool,
+        references: Vec<ConfigReference>,
+        clean_mimeapps: bool,
+        error: Option<(String, String)>,
+    },
+    BatchBackupReady {
+        apps: Vec<AppFootprint>,
+        app_paths: Vec<Vec<PathBuf>>,
+        reclaimed: u64,
+        backup_notes: Vec<String>,
+        purge_native: bool,
+        error: Option<(String, String)>,
+    },
+    BatchRemoveDone {
+        purged_apps: Vec<(String, Vec<PathBuf>, bool)>,
+        removed_all: Vec<PathBuf>,
+        reclaimed: u64,
+        backup_count: usize,
+        error: Option<(String, String)>,
+    },
+}
+
+fn validate_targets_deletable(
     state: &mut TuiState,
     targets: &[PathBuf],
-    label: &str,
-    do_backup: bool,
-    paths: &SystemPaths,
     guard: &SafetyGuard,
-) {
+) -> bool {
     for p in targets {
         if let Err(err) = guard.check_deletable(p) {
             state.popup = Popup::Notice {
@@ -506,60 +706,165 @@ fn handle_delete_effect(
                 message: err.to_string(),
                 is_error: true,
             };
-            return;
+            return false;
         }
     }
+    true
+}
 
-    let mut backup_note = String::new();
-    if do_backup {
-        match backup::create_backup_checked(label, targets, paths) {
-            Ok(backup::BackupOutcome::Created(arc)) => {
-                backup_note = format!(" (backup: {})", paths.display_path(&arc));
-            }
-            Ok(backup::BackupOutcome::SkippedSelfContained) => {
-                backup_note = " (backup skipped: target includes backup dir)".into();
-            }
-            Err(err) => {
-                state.popup = Popup::Notice {
-                    title: "Backup Failed".into(),
-                    message: format!("Aborted deletion because backup failed: {err}"),
-                    is_error: true,
-                };
-                return;
-            }
+fn spawn_action_worker<F>(
+    state: &mut TuiState,
+    title: &str,
+    detail: &str,
+    total: usize,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+    work: F,
+) where
+    F: FnOnce(mpsc::Sender<ActionMessage>, Arc<AtomicBool>) + Send + 'static,
+{
+    action_cancel.store(true, Ordering::Relaxed);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *action_cancel = Arc::clone(&cancel);
+    state.action_running = true;
+    state.action_title = title.to_string();
+    state.action_detail = detail.to_string();
+    state.action_progress = (0, total);
+    let (tx, rx) = mpsc::channel();
+    *action_rx = Some(rx);
+    std::thread::spawn(move || work(tx, cancel));
+}
+
+fn run_backup_step(
+    label: &str,
+    targets: &[PathBuf],
+    paths: &SystemPaths,
+) -> std::result::Result<String, String> {
+    match backup::create_backup_checked(label, targets, paths) {
+        Ok(backup::BackupOutcome::Created(arc)) => {
+            Ok(format!(" (backup: {})", paths.display_path(&arc)))
         }
+        Ok(backup::BackupOutcome::SkippedSelfContained) => {
+            Ok(" (backup skipped: target includes backup dir)".into())
+        }
+        Err(err) => Err(err.to_string()),
     }
+}
 
-    let reclaimed = measure_paths_unique(targets, state.size_mode);
+fn remove_targets_step(
+    tx: &mpsc::Sender<ActionMessage>,
+    cancel: &AtomicBool,
+    title: &str,
+    targets: &[PathBuf],
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (Vec<PathBuf>, Option<String>) {
     let mut removed = Vec::new();
-    for p in targets {
+    let total = targets.len();
+    for (idx, p) in targets.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return (removed, Some("Operation cancelled by user.".into()));
+        }
+        let _ = tx.send(ActionMessage::Progress {
+            title: title.to_string(),
+            detail: format!("Removing {}", paths.display_path(p)),
+            done: idx,
+            total,
+        });
         match guard.safe_remove(p) {
             Ok(()) => removed.push(p.clone()),
             Err(err) => {
-                state.remove_deleted_paths(&removed);
-                state.popup = Popup::Notice {
-                    title: "Deletion Error".into(),
-                    message: format!("Failed removing {}: {err}", paths.display_path(p)),
-                    is_error: true,
-                };
-                return;
+                return (
+                    removed,
+                    Some(format!("Failed removing {}: {err}", paths.display_path(p))),
+                );
             }
         }
     }
+    (removed, None)
+}
 
-    state.remove_deleted_paths(&removed);
-    state.status_msg = format!(
-        "Removed {} item(s), reclaimed {}{}",
-        removed.len(),
-        format_bytes(reclaimed),
-        backup_note
+#[allow(clippy::too_many_arguments)]
+fn start_delete_action(
+    state: &mut TuiState,
+    targets: Vec<PathBuf>,
+    label: String,
+    do_backup: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) {
+    if !validate_targets_deletable(state, &targets, guard) {
+        return;
+    }
+    let size_mode = state.size_mode;
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = targets.len();
+    let init_detail = if do_backup {
+        format!("Backing up {label}...")
+    } else {
+        format!("Deleting {label}...")
+    };
+    spawn_action_worker(
+        state,
+        "Deleting Files",
+        &init_detail,
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let reclaimed = measure_paths_unique(&targets, size_mode);
+            let mut backup_note = String::new();
+            if do_backup && !targets.is_empty() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(done_msg(ActionOutcome::Delete {
+                        removed: Vec::new(),
+                        reclaimed: 0,
+                        backup_note,
+                        error: Some((
+                            "Cancelled".into(),
+                            "Deletion cancelled before start.".into(),
+                        )),
+                    }));
+                    return;
+                }
+                let _ = tx.send(ActionMessage::Progress {
+                    title: "Deleting Files".into(),
+                    detail: format!("Creating .tar.gz rollback backup for {label}..."),
+                    done: 0,
+                    total,
+                });
+                match run_backup_step(&label, &targets, &paths_c) {
+                    Ok(note) => backup_note = note,
+                    Err(err) => {
+                        let _ = tx.send(done_msg(ActionOutcome::Delete {
+                            removed: Vec::new(),
+                            reclaimed: 0,
+                            backup_note,
+                            error: Some((
+                                "Backup Failed".into(),
+                                format!("Aborted deletion because backup failed: {err}"),
+                            )),
+                        }));
+                        return;
+                    }
+                }
+            }
+            let (removed, err_opt) =
+                remove_targets_step(&tx, &cancel, "Deleting Files", &targets, &paths_c, &guard_c);
+            let _ = tx.send(done_msg(ActionOutcome::Delete {
+                removed,
+                reclaimed,
+                backup_note,
+                error: err_opt.map(|m| ("Deletion Error".into(), m)),
+            }));
+        },
     );
 }
 
-fn collect_purge_paths(
-    app: &crate::ui::tui::scanner_bg::AppFootprint,
-    purge_native: bool,
-) -> Vec<PathBuf> {
+fn collect_purge_paths(app: &AppFootprint, purge_native: bool) -> Vec<PathBuf> {
     let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
     let include_standalone = purge_native || !has_non_standalone;
 
@@ -592,61 +897,134 @@ fn collect_purge_paths(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_purge_app_effect(
+fn start_purge_app_action(
     term: &mut TerminalGuard,
     state: &mut TuiState,
-    app: &crate::ui::tui::scanner_bg::AppFootprint,
+    app: AppFootprint,
     do_backup: bool,
     purge_native: bool,
-    stop_procs: &[RunningProcess],
-    references: &[ConfigReference],
+    stop_procs: Vec<RunningProcess>,
+    references: Vec<ConfigReference>,
+    clean_mimeapps: bool,
     paths: &SystemPaths,
     guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
 ) -> Result<()> {
-    let all_paths = collect_purge_paths(app, purge_native);
-
-    for p in &all_paths {
-        if let Err(err) = guard.check_deletable(p) {
-            state.popup = Popup::Notice {
-                title: "Safety Guardrail Blocked".into(),
-                message: err.to_string(),
-                is_error: true,
-            };
-            return Ok(());
-        }
+    let all_paths = collect_purge_paths(&app, purge_native);
+    if !validate_targets_deletable(state, &all_paths, guard) {
+        return Ok(());
     }
 
     let runner = RealCommandRunner::from_paths(paths);
     if !stop_procs.is_empty() {
         let terms = ScanQuery::from_packages(&app.name, &app.packages).terms;
-        let stopped = stop_processes(stop_procs, &terms, &runner)?;
+        let stopped = stop_processes(&stop_procs, &terms, &runner)?;
         if !stopped.is_empty() {
             std::thread::sleep(Duration::from_millis(150));
         }
     }
 
-    let reclaimed = measure_paths_unique(&all_paths, state.size_mode);
-
-    let mut backup_note = String::new();
+    let size_mode = state.size_mode;
     if do_backup && !all_paths.is_empty() {
-        match backup::create_backup_checked(&app.name, &all_paths, paths) {
-            Ok(backup::BackupOutcome::Created(arc)) => {
-                backup_note = format!(" (backup: {})", paths.display_path(&arc));
-            }
-            Ok(backup::BackupOutcome::SkippedSelfContained) => {
-                backup_note = " (backup skipped: target includes backup dir)".into();
-            }
-            Err(err) => {
-                state.popup = Popup::Notice {
-                    title: "Backup Failed".into(),
-                    message: format!("Aborted purge because backup failed: {err}"),
-                    is_error: true,
-                };
-                return Ok(());
-            }
-        }
+        let paths_c = paths.clone();
+        let app_name = app.name.clone();
+        spawn_action_worker(
+            state,
+            "Backing Up Before Purge",
+            &format!("Creating .tar.gz rollback backup for '{app_name}'..."),
+            all_paths.len(),
+            action_cancel,
+            action_rx,
+            move |tx, cancel| {
+                let reclaimed = measure_paths_unique(&all_paths, size_mode);
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(done_msg(ActionOutcome::PurgeBackupReady {
+                        app,
+                        all_paths,
+                        reclaimed: 0,
+                        backup_note: String::new(),
+                        purge_native,
+                        references,
+                        clean_mimeapps,
+                        error: Some(("Cancelled".into(), "Purge cancelled before start.".into())),
+                    }));
+                    return;
+                }
+                match run_backup_step(&app.name, &all_paths, &paths_c) {
+                    Ok(backup_note) => {
+                        let error = if cancel.load(Ordering::Relaxed) {
+                            Some(("Cancelled".into(), "Purge cancelled by user.".into()))
+                        } else {
+                            None
+                        };
+                        let _ = tx.send(done_msg(ActionOutcome::PurgeBackupReady {
+                            app,
+                            all_paths,
+                            reclaimed,
+                            backup_note,
+                            purge_native,
+                            references,
+                            clean_mimeapps,
+                            error,
+                        }));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(done_msg(ActionOutcome::PurgeBackupReady {
+                            app,
+                            all_paths,
+                            reclaimed: 0,
+                            backup_note: String::new(),
+                            purge_native,
+                            references,
+                            clean_mimeapps,
+                            error: Some((
+                                "Backup Failed".into(),
+                                format!("Aborted purge because backup failed: {err}"),
+                            )),
+                        }));
+                    }
+                }
+            },
+        );
+        return Ok(());
     }
 
+    let reclaimed = measure_paths_unique(&all_paths, size_mode);
+    continue_purge_after_backup(
+        term,
+        state,
+        app,
+        all_paths,
+        reclaimed,
+        String::new(),
+        purge_native,
+        references,
+        clean_mimeapps,
+        paths,
+        guard,
+        action_cancel,
+        action_rx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_purge_after_backup(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    app: AppFootprint,
+    all_paths: Vec<PathBuf>,
+    reclaimed: u64,
+    backup_note: String,
+    purge_native: bool,
+    references: Vec<ConfigReference>,
+    clean_mimeapps: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) -> Result<()> {
+    let runner = RealCommandRunner::from_paths(paths);
     let mut uninstalled_pkg_bytes = 0u64;
     if purge_native {
         for pkg in &app.packages {
@@ -674,62 +1052,467 @@ fn handle_purge_app_effect(
         }
     }
 
-    let mut removed = Vec::new();
-    for p in &all_paths {
-        match guard.safe_remove(p) {
-            Ok(()) => removed.push(p.clone()),
-            Err(err) => {
-                state.remove_deleted_paths(&removed);
-                state.popup = Popup::Notice {
-                    title: "Purge Error".into(),
-                    message: format!("Failed removing {}: {err}", paths.display_path(p)),
-                    is_error: true,
-                };
-                return Ok(());
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let total = all_paths.len();
+    let app_name = app.name.clone();
+    spawn_action_worker(
+        state,
+        "Purging Residuals",
+        &format!("Removing '{app_name}' files..."),
+        total,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let (removed, err_opt) = remove_targets_step(
+                &tx,
+                &cancel,
+                "Purging Residuals",
+                &all_paths,
+                &paths_c,
+                &guard_c,
+            );
+            let _ = tx.send(done_msg(ActionOutcome::PurgeRemoveDone {
+                app,
+                removed,
+                reclaimed,
+                uninstalled_pkg_bytes,
+                backup_note,
+                purge_native,
+                references,
+                clean_mimeapps,
+                error: err_opt.map(|m| ("Purge Error".into(), m)),
+            }));
+        },
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_batch_purge_action(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    apps: Vec<AppFootprint>,
+    do_backup: bool,
+    purge_native: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) -> Result<()> {
+    let mut app_paths = Vec::with_capacity(apps.len());
+    for app in &apps {
+        let p = collect_purge_paths(app, purge_native);
+        if !validate_targets_deletable(state, &p, guard) {
+            return Ok(());
+        }
+        app_paths.push(p);
+    }
+    let size_mode = state.size_mode;
+    if do_backup && app_paths.iter().any(|p| !p.is_empty()) {
+        let paths_c = paths.clone();
+        let total = apps.len();
+        spawn_action_worker(
+            state,
+            "Backing Up Batch Purge",
+            "Creating .tar.gz backups...",
+            total,
+            action_cancel,
+            action_rx,
+            move |tx, cancel| {
+                let flat: Vec<PathBuf> = app_paths.iter().flatten().cloned().collect();
+                let reclaimed = measure_paths_unique(&flat, size_mode);
+                let mut backup_notes = Vec::with_capacity(apps.len());
+                for (idx, (app, targets)) in apps.iter().zip(&app_paths).enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(done_msg(ActionOutcome::BatchBackupReady {
+                            apps,
+                            app_paths,
+                            reclaimed: 0,
+                            backup_notes,
+                            purge_native,
+                            error: Some(("Cancelled".into(), "Batch purge cancelled.".into())),
+                        }));
+                        return;
+                    }
+                    if targets.is_empty() {
+                        backup_notes.push(String::new());
+                        continue;
+                    }
+                    let _ = tx.send(ActionMessage::Progress {
+                        title: "Backing Up Batch Purge".into(),
+                        detail: format!("Backing up {}...", app.name),
+                        done: idx,
+                        total,
+                    });
+                    match run_backup_step(&app.name, targets, &paths_c) {
+                        Ok(note) => backup_notes.push(note),
+                        Err(err) => {
+                            let err_msg = format!("Aborted batch purge ({}): {err}", app.name);
+                            let _ = tx.send(done_msg(ActionOutcome::BatchBackupReady {
+                                apps,
+                                app_paths,
+                                reclaimed: 0,
+                                backup_notes,
+                                purge_native,
+                                error: Some(("Backup Failed".into(), err_msg)),
+                            }));
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(done_msg(ActionOutcome::BatchBackupReady {
+                    apps,
+                    app_paths,
+                    reclaimed,
+                    backup_notes,
+                    purge_native,
+                    error: None,
+                }));
+            },
+        );
+        return Ok(());
+    }
+
+    let flat: Vec<PathBuf> = app_paths.iter().flatten().cloned().collect();
+    let reclaimed = measure_paths_unique(&flat, size_mode);
+    let backup_notes = vec![String::new(); apps.len()];
+    continue_batch_after_backup(
+        term,
+        state,
+        apps,
+        app_paths,
+        reclaimed,
+        backup_notes,
+        purge_native,
+        paths,
+        guard,
+        action_cancel,
+        action_rx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continue_batch_after_backup(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    apps: Vec<AppFootprint>,
+    app_paths: Vec<Vec<PathBuf>>,
+    reclaimed: u64,
+    backup_notes: Vec<String>,
+    purge_native: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) -> Result<()> {
+    let runner = RealCommandRunner::from_paths(paths);
+    let mut uninstalled_bytes = 0u64;
+    if purge_native {
+        for app in &apps {
+            for pkg in &app.packages {
+                if pkg.manager == "standalone" {
+                    continue;
+                }
+                term.suspend()?;
+                let res = uninstall_via_manager(pkg, &runner, guard, false);
+                term.resume()?;
+                match res {
+                    Ok(_) => {
+                        uninstalled_bytes =
+                            uninstalled_bytes.saturating_add(pkg.installed_size_bytes);
+                        state.mark_package_uninstalled(&app.name, pkg.manager, &pkg.canonical_id);
+                    }
+                    Err(err) => {
+                        state.popup = Popup::Notice {
+                            title: "Package Removal Failed".into(),
+                            message: format!("{}: {err}", app.name),
+                            is_error: true,
+                        };
+                        return Ok(());
+                    }
+                }
             }
         }
     }
 
-    let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
-    if purge_native || !has_non_standalone {
-        let total_reclaimed = reclaimed.saturating_add(uninstalled_pkg_bytes);
-        state.remove_purged_app(&app.name, &removed);
-        state.status_msg = format!(
-            "Purged '{}', reclaimed {}{}",
-            app.name,
-            format_bytes(total_reclaimed),
-            backup_note
-        );
-    } else {
-        state.remove_deleted_paths(&removed);
-        state.status_msg = format!(
-            "Cleaned '{}' residuals, reclaimed {} (package kept){}",
-            app.name,
-            format_bytes(reclaimed),
-            backup_note
-        );
-    }
-    if !references.is_empty() {
-        let mut lines: Vec<String> = references
-            .iter()
-            .take(6)
-            .map(|r| {
-                format!(
-                    "{}:{} -> {}",
-                    paths.display_path(&r.path),
-                    r.line_number,
-                    r.line_preview
-                )
-            })
-            .collect();
-        if references.len() > 6 {
-            lines.push(format!("... and {} more", references.len() - 6));
+    let paths_c = paths.clone();
+    let guard_c = guard.clone();
+    let backup_count = backup_notes.iter().filter(|s| !s.is_empty()).count();
+    let total_apps = apps.len();
+    spawn_action_worker(
+        state,
+        "Purging Selected Apps",
+        "Removing residual paths...",
+        total_apps,
+        action_cancel,
+        action_rx,
+        move |tx, cancel| {
+            let mut purged_apps = Vec::with_capacity(apps.len());
+            let mut removed_all = Vec::new();
+            for (app, targets) in apps.into_iter().zip(app_paths) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
+                        purged_apps,
+                        removed_all,
+                        reclaimed: reclaimed.saturating_add(uninstalled_bytes),
+                        backup_count,
+                        error: Some(("Cancelled".into(), "Batch purge cancelled.".into())),
+                    }));
+                    return;
+                }
+                let (removed, err_opt) = remove_targets_step(
+                    &tx,
+                    &cancel,
+                    &format!("Purging {}", app.name),
+                    &targets,
+                    &paths_c,
+                    &guard_c,
+                );
+                removed_all.extend(removed.iter().cloned());
+                let full_purge =
+                    purge_native || !app.packages.iter().any(|p| p.manager != "standalone");
+                let had_err = err_opt.is_some();
+                purged_apps.push((app.name, removed, full_purge && !had_err));
+                if let Some(msg) = err_opt {
+                    let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
+                        purged_apps,
+                        removed_all,
+                        reclaimed: reclaimed.saturating_add(uninstalled_bytes),
+                        backup_count,
+                        error: Some(("Batch Purge Error".into(), msg)),
+                    }));
+                    return;
+                }
+            }
+            let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
+                purged_apps,
+                removed_all,
+                reclaimed: reclaimed.saturating_add(uninstalled_bytes),
+                backup_count,
+                error: None,
+            }));
+        },
+    );
+    Ok(())
+}
+
+fn handle_action_outcome(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    outcome: ActionOutcome,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    action_cancel: &mut Arc<AtomicBool>,
+    action_rx: &mut Option<Receiver<ActionMessage>>,
+) -> Result<()> {
+    match outcome {
+        ActionOutcome::Delete {
+            removed,
+            reclaimed,
+            backup_note,
+            error,
+        } => {
+            state.remove_deleted_paths(&removed);
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                state.status_msg = format!(
+                    "Removed {} item(s), reclaimed {}{}",
+                    removed.len(),
+                    format_bytes(reclaimed),
+                    backup_note
+                );
+            }
         }
-        state.popup = Popup::Notice {
-            title: "Purge Complete: Remaining Config Refs".into(),
-            message: lines.join("\n"),
-            is_error: false,
-        };
+        ActionOutcome::PurgeBackupReady {
+            app,
+            all_paths,
+            reclaimed,
+            backup_note,
+            purge_native,
+            references,
+            clean_mimeapps,
+            error,
+        } => {
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                continue_purge_after_backup(
+                    term,
+                    state,
+                    app,
+                    all_paths,
+                    reclaimed,
+                    backup_note,
+                    purge_native,
+                    references,
+                    clean_mimeapps,
+                    paths,
+                    guard,
+                    action_cancel,
+                    action_rx,
+                )?;
+            }
+        }
+        ActionOutcome::PurgeRemoveDone {
+            app,
+            removed,
+            reclaimed,
+            uninstalled_pkg_bytes,
+            backup_note,
+            purge_native,
+            references,
+            clean_mimeapps,
+            error,
+        } => {
+            if let Some((title, msg)) = error {
+                state.remove_deleted_paths(&removed);
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+                return Ok(());
+            }
+            let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
+            if purge_native || !has_non_standalone {
+                let total_reclaimed = reclaimed.saturating_add(uninstalled_pkg_bytes);
+                state.remove_purged_app(&app.name, &removed);
+                state.status_msg = format!(
+                    "Purged '{}', reclaimed {}{}",
+                    app.name,
+                    format_bytes(total_reclaimed),
+                    backup_note
+                );
+            } else {
+                state.remove_deleted_paths(&removed);
+                state.status_msg = format!(
+                    "Cleaned '{}' residuals, reclaimed {} (package kept){}",
+                    app.name,
+                    format_bytes(reclaimed),
+                    backup_note
+                );
+            }
+            let mut remaining_refs = references;
+            if clean_mimeapps {
+                let mimeapps_path = paths.config_dir.join("mimeapps.list");
+                let scan_query = ScanQuery::from_packages(&app.name, &app.packages);
+                match clean_mimeapps_references(&mimeapps_path, &scan_query, guard) {
+                    Ok(cnt) if cnt > 0 => {
+                        remaining_refs.retain(|r| !r.is_mimeapps);
+                        state
+                            .status_msg
+                            .push_str(&format!(" ({cnt} mimeapps cleaned)"));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        state.popup = Popup::Notice {
+                            title: "Mimeapps Cleanup Error".into(),
+                            message: err.to_string(),
+                            is_error: true,
+                        };
+                        return Ok(());
+                    }
+                }
+            }
+            if !remaining_refs.is_empty() {
+                let mut lines: Vec<String> = remaining_refs
+                    .iter()
+                    .take(6)
+                    .map(|r| {
+                        format!(
+                            "{}:{} -> {}",
+                            paths.display_path(&r.path),
+                            r.line_number,
+                            r.line_preview
+                        )
+                    })
+                    .collect();
+                if remaining_refs.len() > 6 {
+                    lines.push(format!("... and {} more", remaining_refs.len() - 6));
+                }
+                state.popup = Popup::Notice {
+                    title: "Purge Complete: Remaining Config Refs".into(),
+                    message: lines.join("\n"),
+                    is_error: false,
+                };
+            }
+        }
+        ActionOutcome::BatchBackupReady {
+            apps,
+            app_paths,
+            reclaimed,
+            backup_notes,
+            purge_native,
+            error,
+        } => {
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                continue_batch_after_backup(
+                    term,
+                    state,
+                    apps,
+                    app_paths,
+                    reclaimed,
+                    backup_notes,
+                    purge_native,
+                    paths,
+                    guard,
+                    action_cancel,
+                    action_rx,
+                )?;
+            }
+        }
+        ActionOutcome::BatchRemoveDone {
+            purged_apps,
+            removed_all,
+            reclaimed,
+            backup_count,
+            error,
+        } => {
+            let count = purged_apps.len();
+            for (app_name, deleted, full_purge) in purged_apps {
+                if full_purge {
+                    state.remove_purged_app(&app_name, &deleted);
+                } else {
+                    state.remove_deleted_paths(&deleted);
+                }
+            }
+            state.remove_deleted_paths(&removed_all);
+            state.marked_apps.clear();
+            if let Some((title, msg)) = error {
+                state.popup = Popup::Notice {
+                    title,
+                    message: msg,
+                    is_error: true,
+                };
+            } else {
+                let b_note = if backup_count > 0 {
+                    format!(" ({backup_count} backup(s))")
+                } else {
+                    String::new()
+                };
+                state.status_msg = format!(
+                    "Processed {count} app(s), reclaimed {}{}",
+                    format_bytes(reclaimed),
+                    b_note
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -838,6 +1621,72 @@ mod tests {
         assert_eq!(
             collect_purge_paths(&pure_standalone, false),
             vec![bin, opt_dir, cfg]
+        );
+    }
+
+    #[test]
+    fn initial_fs_scan_root_and_action_steps_handle_backup_remove_and_cancel() {
+        use std::path::Path;
+        assert_eq!(
+            initial_fs_scan_root(Path::new("/home/alice/projects")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            initial_fs_scan_root(Path::new("/mnt/usb/data")),
+            PathBuf::from("/mnt/usb/data")
+        );
+        assert_eq!(
+            initial_fs_scan_root(Path::new("/media/cdrom")),
+            PathBuf::from("/media/cdrom")
+        );
+        assert_eq!(
+            initial_fs_scan_root(Path::new("/run/media/alice/drive")),
+            PathBuf::from("/run/media/alice/drive")
+        );
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let doomed_a = paths.cache_dir.join("temp-a");
+        let doomed_b = paths.cache_dir.join("temp-b");
+        std::fs::create_dir_all(&doomed_a).unwrap();
+        std::fs::create_dir_all(&doomed_b).unwrap();
+        std::fs::write(doomed_a.join("f.bin"), b"abc").unwrap();
+
+        let backup_note = run_backup_step("temp", std::slice::from_ref(&doomed_a), &paths).unwrap();
+        assert!(backup_note.contains("(backup:"));
+
+        // Cancellation stops remove_targets_step before removing targets
+        let (tx, rx) = mpsc::channel();
+        let cancel_on = AtomicBool::new(true);
+        let (removed_cancel, err_cancel) = remove_targets_step(
+            &tx,
+            &cancel_on,
+            "Delete",
+            std::slice::from_ref(&doomed_b),
+            &paths,
+            &guard,
+        );
+        assert!(removed_cancel.is_empty());
+        assert_eq!(err_cancel.as_deref(), Some("Operation cancelled by user."));
+        assert!(doomed_b.exists());
+
+        // Normal removal deletes all targets and emits ActionMessage::Progress
+        let cancel_off = AtomicBool::new(false);
+        let (removed_ok, err_ok) = remove_targets_step(
+            &tx,
+            &cancel_off,
+            "Delete",
+            &[doomed_a.clone(), doomed_b.clone()],
+            &paths,
+            &guard,
+        );
+        assert!(err_ok.is_none());
+        assert_eq!(removed_ok, vec![doomed_a.clone(), doomed_b.clone()]);
+        assert!(!doomed_a.exists() && !doomed_b.exists());
+        assert!(
+            rx.try_iter()
+                .any(|m| matches!(m, ActionMessage::Progress { .. }))
         );
     }
 }

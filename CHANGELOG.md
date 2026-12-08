@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Deep and flat TUI Find modes (`Ctrl+f` toggle, `Ctrl+w`/`Ctrl+u` edit) with size (`>50mb`), `type:` (`dir`, `file`, `symlink`, `cache`, `orphan`), and glob filtering plus tree navigation to matched paths.
+- Background `/` root indexing with parallel subdirectory traversal, cross-subdir hardlink deduplication, virtual mount skipping, and instant tree reuse between `/` and `~`.
+- Non-blocking async TUI action worker (`spawn_action_worker`) with progress spinner for delete, app purge, and multi-app batch purge (`Space` + `p`), dependency preview, `mimeapps.list` cleanup toggle (`r`), and `deep_scan` toggle in `Settings (z)`.
+- Directory entry cache (`DirCache` inside `ResidualIndex`), expanded reverse-DNS prefixes, app aliases (`hypr`, `nvim`, `heroic`, `obs`, `zen`), `/opt/<vendor>/<app>` extraction, expanded `DESKTOP_INFRA_ALLOWLIST`, and fast tar-header backup manifest reads (`inspect_backup_for_listing`).
+
 ## [0.1.1] - 2026-12-07
 
 ### Added

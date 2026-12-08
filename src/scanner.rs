@@ -6,9 +6,9 @@ pub mod system;
 pub mod systemd;
 pub mod xdg;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::Config;
 use crate::disktree::size::path_size;
@@ -112,13 +112,33 @@ impl ScanQuery {
         }
 
         let rdns_tok = reverse_dns_app_token(&norm);
+        let norm_collapsed: String = norm.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         for term in &self.terms {
             if norm == *term || rdns_tok == Some(term.as_str()) {
                 return true;
             }
-            for sep in ['-', '_', '.'] {
-                if norm.starts_with(&format!("{term}{sep}")) {
+            if term.contains([' ', '-', '_']) {
+                let term_collapsed: String =
+                    term.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                if term_collapsed.len() >= 4 && norm_collapsed == term_collapsed {
                     return true;
+                }
+            }
+            if term.len() >= 4 {
+                for tail in ["desktop", "app", "client", "gui", "linux"] {
+                    if norm.len() == term.len() + tail.len()
+                        && norm.starts_with(term.as_str())
+                        && norm.ends_with(tail)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if term.len() >= 3 {
+                for sep in ['-', '_', '.'] {
+                    if norm.starts_with(&format!("{term}{sep}")) {
+                        return true;
+                    }
                 }
             }
         }
@@ -201,13 +221,24 @@ impl<'a> ScanCollector<'a> {
     }
 }
 
+pub(crate) type DirCache = HashMap<PathBuf, Vec<(String, PathBuf)>>;
+
 pub(crate) fn scan_dir_matches(
     dir: &Path,
     category: ArtifactCategory,
     query: &ScanQuery,
     collector: &mut ScanCollector<'_>,
     reason: &str,
+    dir_cache: Option<&DirCache>,
 ) {
+    if let Some(cached) = dir_cache.and_then(|c| c.get(dir)) {
+        for (name, path) in cached {
+            if query.matches_name(name) {
+                collector.push(category, path.clone(), reason);
+            }
+        }
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -222,13 +253,62 @@ pub(crate) fn scan_dir_matches(
 pub(crate) struct ResidualIndex {
     desktop: desktop::DesktopIndex,
     systemd: systemd::SystemdIndex,
+    dir_cache: DirCache,
 }
 
 impl ResidualIndex {
-    pub(crate) fn build(paths: &SystemPaths, cancel: &AtomicBool) -> Self {
+    pub(crate) fn build(
+        paths: &SystemPaths,
+        config: &Config,
+        deep: bool,
+        cancel: &AtomicBool,
+    ) -> Self {
+        let mut dirs = vec![
+            paths.config_dir.clone(),
+            paths.data_dir.clone(),
+            paths.cache_dir.clone(),
+            paths.cache_dir.join("yay"),
+            paths.cache_dir.join("paru/clone"),
+            paths.cache_dir.join("fish/generated_completions"),
+            paths.state_dir.clone(),
+            paths.home.join(".var/app"),
+            paths.home.join("snap"),
+            paths.system_etc.clone(),
+            paths.system_opt.clone(),
+            paths.system_var.join("log"),
+            paths.system_var.join("cache"),
+            paths.system_var.join("lib"),
+        ];
+        if deep {
+            dirs.push(paths.home.clone());
+        }
+        for raw in &config.paths.custom_scan_dirs {
+            let expanded = paths.expand_tilde(raw);
+            if !dirs.contains(&expanded) {
+                dirs.push(expanded);
+            }
+        }
+        let mut dir_cache = HashMap::new();
+        for dir in dirs {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if dir_cache.contains_key(&dir) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let list: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .collect();
+            dir_cache.insert(dir, list);
+        }
         Self {
             desktop: desktop::DesktopIndex::build(paths, cancel),
             systemd: systemd::SystemdIndex::build(paths, cancel),
+            dir_cache,
         }
     }
 }
@@ -243,9 +323,16 @@ pub(crate) fn scan_package_residuals_with_index(
 ) -> Result<ScanResult> {
     let mut collector = ScanCollector::new(guard);
 
-    xdg::scan_residuals(query, paths, config, deep, &mut collector);
-    sandbox::scan_residuals(query, paths, &mut collector);
-    system::scan_residuals(query, paths, &mut collector);
+    xdg::scan_residuals(
+        query,
+        paths,
+        config,
+        deep,
+        Some(&index.dir_cache),
+        &mut collector,
+    );
+    sandbox::scan_residuals(query, paths, Some(&index.dir_cache), &mut collector);
+    system::scan_residuals(query, paths, Some(&index.dir_cache), &mut collector);
     index.desktop.scan(query, &mut collector);
     index.systemd.scan(query, &mut collector);
 
@@ -261,9 +348,9 @@ pub fn scan_package_residuals(
 ) -> Result<ScanResult> {
     let mut collector = ScanCollector::new(guard);
 
-    xdg::scan_residuals(query, paths, config, deep, &mut collector);
-    sandbox::scan_residuals(query, paths, &mut collector);
-    system::scan_residuals(query, paths, &mut collector);
+    xdg::scan_residuals(query, paths, config, deep, None, &mut collector);
+    sandbox::scan_residuals(query, paths, None, &mut collector);
+    system::scan_residuals(query, paths, None, &mut collector);
     desktop::scan_residuals(query, paths, &mut collector);
     systemd::scan_residuals(query, paths, &mut collector);
 
@@ -683,5 +770,53 @@ mod tests {
                 .iter()
                 .any(|a| a.path.ends_with("custom.service"))
         );
+    }
+
+    #[test]
+    fn scan_query_matches_camelcase_avoids_short_prefix_and_residual_index_matches_uncached() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // CamelCase / collapsed matching ('telegram-desktop' -> 'TelegramDesktop')
+        let tg = ScanQuery::from_packages("telegram-desktop", &[]);
+        assert!(tg.matches_name("TelegramDesktop"));
+
+        // Short <3-char terms do not match separator-prefixed longer names ('go' -> 'google-chrome')
+        let go = ScanQuery::from_packages("go", &[]);
+        assert!(go.matches_name("go"));
+        assert!(!go.matches_name("google-chrome"));
+        assert!(!go.matches_name("go-task"));
+
+        // Nested system .desktop directory + XDG/sandbox/system artifacts via ResidualIndex
+        std::fs::create_dir_all(paths.system_usr_share.join("applications/extra")).unwrap();
+        std::fs::write(
+            paths
+                .system_usr_share
+                .join("applications/extra/nested-app.desktop"),
+            "[Desktop Entry]\nName=NestedApp\nExec=nested-app\n",
+        )
+        .unwrap();
+        let desktop_apps = desktop::list_system_desktop_apps(&paths);
+        assert!(
+            desktop_apps
+                .iter()
+                .any(|a| a.exec_bin_lower.as_deref() == Some("nested-app"))
+        );
+
+        std::fs::create_dir_all(paths.config_dir.join("telegram-desktop")).unwrap();
+        std::fs::write(paths.config_dir.join("telegram-desktop/s.ini"), b"1").unwrap();
+        std::fs::create_dir_all(paths.home.join(".var/app/org.telegram.desktop")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let idx = ResidualIndex::build(&paths, &cfg, false, &cancel);
+        let with_idx =
+            scan_package_residuals_with_index(&tg, &idx, &paths, &cfg, &guard, false).unwrap();
+        let without_idx = scan_package_residuals(&tg, &paths, &cfg, &guard, false).unwrap();
+        let paths_a: BTreeSet<_> = with_idx.artifacts.iter().map(|a| &a.path).collect();
+        let paths_b: BTreeSet<_> = without_idx.artifacts.iter().map(|a| &a.path).collect();
+        assert_eq!(paths_a, paths_b);
+        assert!(paths_a.contains(&paths.config_dir.join("telegram-desktop")));
     }
 }

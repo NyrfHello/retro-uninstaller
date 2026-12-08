@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
 
 use crate::paths::SystemPaths;
+use crate::scanner::desktop::extract_exec_cmd_and_args;
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
 const IGNORED_LOCK_SYMLINKS: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket"];
@@ -81,17 +82,29 @@ fn extract_exec_start_bases(path: &Path) -> Vec<String> {
     let mut bases = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(exec) = trimmed.strip_prefix("ExecStart=")
-            && let Some(bin) = exec.split_whitespace().next()
-        {
-            let clean = bin.trim_start_matches(['-', '@', '+', '!', ':']);
-            let base = Path::new(clean)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(clean);
-            if !base.is_empty() && !bases.iter().any(|b| b == base) {
-                bases.push(base.to_string());
-            }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !matches!(
+            key.trim(),
+            "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecReload"
+        ) {
+            continue;
+        }
+        let cleaned_val = val.trim().trim_start_matches(['-', '@', '+', '!', ':']);
+        let Some((cmd, _)) = extract_exec_cmd_and_args(cleaned_val) else {
+            continue;
+        };
+        let clean = cmd.trim_start_matches(['-', '@', '+', '!', ':']);
+        let base = Path::new(clean)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(clean);
+        if !base.is_empty() && !bases.iter().any(|b| b == base) {
+            bases.push(base.to_string());
         }
     }
     bases

@@ -62,16 +62,32 @@ pub(crate) fn parse_desktop_file(path: &Path) -> Option<DesktopMeta> {
 }
 
 pub(crate) fn list_system_desktop_apps(paths: &SystemPaths) -> Vec<SystemDesktopApp> {
-    let mut dirs = vec![paths.system_usr_share.join("applications")];
+    let mut dirs = vec![
+        paths.system_usr_share.join("applications"),
+        paths.data_dir.join("applications"),
+        paths
+            .system_var
+            .join("lib/flatpak/exports/share/applications"),
+        paths.data_dir.join("flatpak/exports/share/applications"),
+        paths.system_var.join("lib/snapd/desktop/applications"),
+    ];
     if paths.system_usr_share == Path::new("/usr/share") {
         dirs.push(PathBuf::from("/usr/local/share/applications"));
     }
     let mut out = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        if !dir.is_dir() {
             continue;
-        };
-        for entry in entries.flatten() {
+        }
+        for entry in WalkDir::new(&dir)
+            .max_depth(2)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
@@ -83,7 +99,7 @@ pub(crate) fn list_system_desktop_apps(paths: &SystemPaths) -> Vec<SystemDesktop
             else {
                 continue;
             };
-            let Some(meta) = parse_desktop_file(&path) else {
+            let Some(meta) = parse_desktop_file(path) else {
                 continue;
             };
             if meta.no_display || meta.hidden {

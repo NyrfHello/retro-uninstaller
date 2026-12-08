@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::config::{Config, ThemeName};
 use crate::disktree::size::path_size;
@@ -14,6 +15,9 @@ use crate::scanner::{Artifact, ArtifactCategory, ScanQuery};
 use crate::ui::theme::Palette;
 use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
 
+const MAX_DEEP_FIND_MATCHES: usize = 2_000;
+const MAX_DEEP_FIND_SCAN_COLLECT: usize = 10_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingItem {
     AutoBackup,
@@ -25,9 +29,10 @@ pub enum SettingItem {
     ShowCounts,
     ShowMtime,
     GraphMode,
+    DeepScan,
 }
 
-pub const SETTING_ITEMS: [SettingItem; 9] = [
+pub const SETTING_ITEMS: [SettingItem; 10] = [
     SettingItem::AutoBackup,
     SettingItem::Theme,
     SettingItem::ConfirmPrompt,
@@ -37,6 +42,7 @@ pub const SETTING_ITEMS: [SettingItem; 9] = [
     SettingItem::ShowCounts,
     SettingItem::ShowMtime,
     SettingItem::GraphMode,
+    SettingItem::DeepScan,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +171,7 @@ pub enum Popup {
         targets: Vec<PathBuf>,
         total_bytes: u64,
         confirm_yes: bool,
+        scroll: usize,
     },
     ConfirmPurgeApp {
         app: AppFootprint,
@@ -173,6 +180,16 @@ pub enum Popup {
         running_procs: Vec<RunningProcess>,
         stop_running: bool,
         references: Vec<ConfigReference>,
+        required_by: Vec<String>,
+        removal_preview: Vec<String>,
+        clean_mimeapps: bool,
+        scroll: usize,
+    },
+    ConfirmPurgeBatch {
+        apps: Vec<AppFootprint>,
+        confirm_yes: bool,
+        purge_native: bool,
+        scroll: usize,
     },
     Notice {
         title: String,
@@ -206,6 +223,12 @@ pub enum TuiEffect {
         purge_native: bool,
         stop_procs: Vec<RunningProcess>,
         references: Vec<ConfigReference>,
+        clean_mimeapps: bool,
+    },
+    ExecutePurgeBatch {
+        apps: Vec<AppFootprint>,
+        backup: bool,
+        purge_native: bool,
     },
     SaveConfigSettings {
         auto_backup: bool,
@@ -218,6 +241,7 @@ pub enum TuiEffect {
 pub struct TuiState {
     pub active_tab: ViewTab,
     pub scan_root: PathBuf,
+    pub pending_fs_target: Option<PathBuf>,
     pub fs_tree: Option<FsNode>,
     pub fs_trail: Vec<PathBuf>,
     pub fs_cursor_history: Vec<usize>,
@@ -227,11 +251,17 @@ pub struct TuiState {
     pub selected_app_name: Option<String>,
     pub apps_cursor_saved: usize,
     pub apps_artifact_cursor_saved: usize,
+    pub files_cursor_saved: usize,
     pub apps_return_root: Option<PathBuf>,
     pub apps_scanning: bool,
     pub apps_loaded: bool,
     pub apps_progress: AppsScanProgress,
+    pub action_running: bool,
+    pub action_title: String,
+    pub action_detail: String,
+    pub action_progress: (usize, usize),
     pub cursor: usize,
+    pub page_size: usize,
     pub sort_field: SortField,
     pub sort_order: SortOrder,
     pub size_mode: SizeMode,
@@ -240,11 +270,15 @@ pub struct TuiState {
     pub show_counts: bool,
     pub show_mtime: bool,
     pub show_hidden: bool,
+    pub deep_scan: bool,
     pub auto_backup: bool,
     pub theme: ThemeName,
     pub confirm_prompt: bool,
     pub marked: BTreeSet<PathBuf>,
+    pub marked_apps: BTreeSet<String>,
+    pub path_mtimes: HashMap<PathBuf, u64>,
     pub filter_active: bool,
+    pub filter_deep: bool,
     pub filter_query: String,
     pub search_cursor_on: bool,
     pub popup: Popup,
@@ -263,6 +297,7 @@ impl TuiState {
         Self {
             active_tab: initial_tab,
             scan_root,
+            pending_fs_target: None,
             fs_tree: None,
             fs_trail: Vec::new(),
             fs_cursor_history: Vec::new(),
@@ -272,11 +307,17 @@ impl TuiState {
             selected_app_name: None,
             apps_cursor_saved: 0,
             apps_artifact_cursor_saved: 0,
+            files_cursor_saved: 0,
             apps_return_root: None,
             apps_scanning: initial_tab == ViewTab::Apps,
             apps_loaded: false,
             apps_progress: AppsScanProgress::default(),
+            action_running: false,
+            action_title: String::new(),
+            action_detail: String::new(),
+            action_progress: (0, 0),
             cursor: 0,
+            page_size: 10,
             sort_field: SortField::Size,
             sort_order: SortOrder::Desc,
             size_mode: SizeMode::DiskUsage,
@@ -285,11 +326,15 @@ impl TuiState {
             show_counts: true,
             show_mtime: false,
             show_hidden: true,
+            deep_scan: false,
             auto_backup,
             theme: ThemeName::RetroGreen,
             confirm_prompt: true,
             marked: BTreeSet::new(),
+            marked_apps: BTreeSet::new(),
+            path_mtimes: HashMap::new(),
             filter_active: false,
+            filter_deep: true,
             filter_query: String::new(),
             search_cursor_on: true,
             popup: Popup::None,
@@ -348,6 +393,7 @@ impl TuiState {
                 graph_mode_label(self.graph_mode).to_string(),
                 false,
             ),
+            SettingItem::DeepScan => ("Deep home dotfile scan", bool_label(self.deep_scan), false),
         }
     }
 
@@ -395,6 +441,16 @@ impl TuiState {
                 self.graph_mode = cycle_graph_mode(self.graph_mode, forward);
                 TuiEffect::None
             }
+            SettingItem::DeepScan => {
+                self.deep_scan = !self.deep_scan;
+                self.apps_loaded = false;
+                if self.active_tab == ViewTab::Apps && !self.apps_scanning {
+                    self.apps_scanning = true;
+                    TuiEffect::StartAppsScan
+                } else {
+                    TuiEffect::None
+                }
+            }
         }
     }
 
@@ -413,8 +469,8 @@ impl TuiState {
         }
     }
 
-    fn lookup_fs_node<'a>(node: &'a FsNode, target: &PathBuf) -> Option<&'a FsNode> {
-        if &node.path == target {
+    fn lookup_fs_node<'a>(node: &'a FsNode, target: &Path) -> Option<&'a FsNode> {
+        if node.path == target {
             return Some(node);
         }
         if target.starts_with(&node.path) {
@@ -425,6 +481,187 @@ impl TuiState {
             }
         }
         None
+    }
+
+    fn lookup_fs_chain<'a>(node: &'a FsNode, target: &Path, chain: &mut Vec<&'a FsNode>) -> bool {
+        if node.path == target {
+            return true;
+        }
+        if target.starts_with(&node.path) {
+            for child in &node.children {
+                if target == child.path || target.starts_with(&child.path) {
+                    chain.push(child);
+                    if Self::lookup_fs_chain(child, target, chain) {
+                        return true;
+                    }
+                    chain.pop();
+                }
+            }
+        }
+        false
+    }
+
+    fn resolve_target_in_tree(&self, target: &Path) -> Option<PathBuf> {
+        let tree = self.fs_tree.as_ref()?;
+        if Self::lookup_fs_node(tree, target).is_some() {
+            return Some(target.to_path_buf());
+        }
+        if let Ok(canon) = std::fs::canonicalize(target)
+            && Self::lookup_fs_node(tree, &canon).is_some()
+        {
+            return Some(canon);
+        }
+        None
+    }
+
+    /// Navigates `fs_trail` and `fs_cursor_history` to `target` inside the already-loaded `fs_tree`.
+    pub fn navigate_to_fs_path(&mut self, target: &Path) -> bool {
+        let Some(resolved) = self.resolve_target_in_tree(target) else {
+            return false;
+        };
+        let Some(tree) = self.fs_tree.as_ref() else {
+            return false;
+        };
+        if tree.path == resolved {
+            self.fs_trail.clear();
+            self.fs_cursor_history.clear();
+            if self.active_tab == ViewTab::Files {
+                self.cursor = 0;
+            } else {
+                self.files_cursor_saved = 0;
+            }
+            return true;
+        }
+        let mut chain = Vec::new();
+        if !Self::lookup_fs_chain(tree, &resolved, &mut chain) {
+            return false;
+        }
+        let mut new_trail = Vec::with_capacity(chain.len());
+        let mut new_history = Vec::with_capacity(chain.len());
+        let mut parent = tree;
+        for (depth, node) in chain.iter().enumerate() {
+            let child_idx = self
+                .sorted_fs_children_for(parent)
+                .iter()
+                .position(|c| c.path == node.path)
+                .unwrap_or(0);
+            let row_offset = usize::from(depth > 0);
+            new_history.push(child_idx + row_offset);
+            new_trail.push(node.path.clone());
+            parent = node;
+        }
+        self.fs_trail = new_trail;
+        self.fs_cursor_history = new_history;
+        if self.active_tab == ViewTab::Files {
+            self.cursor = 0;
+            self.clamp_cursor();
+        } else {
+            self.files_cursor_saved = 0;
+        }
+        true
+    }
+
+    /// Navigates to `target` or its nearest surviving ancestor inside `fs_tree`.
+    pub fn navigate_to_closest_fs_path(&mut self, target: &Path) -> bool {
+        let mut cur = Some(target);
+        while let Some(p) = cur {
+            if self.navigate_to_fs_path(p) {
+                return true;
+            }
+            cur = p.parent();
+        }
+        false
+    }
+
+    /// Trims `fs_trail` back to the deepest surviving node in `fs_tree` (e.g. after `r` rescan).
+    pub fn prune_missing_fs_trail(&mut self) {
+        while !self.fs_trail.is_empty() && self.current_fs_node().is_none() {
+            self.fs_trail.pop();
+            self.fs_cursor_history.pop();
+        }
+        if self.active_tab == ViewTab::Files {
+            self.clamp_cursor();
+        }
+    }
+
+    fn select_fs_item(&mut self, target: &Path) {
+        let rows = self.visible_rows();
+        if let Some(pos) = rows
+            .iter()
+            .position(|r| matches!(r, DisplayRow::FsChild { path, .. } if path == target))
+        {
+            self.cursor = pos;
+        }
+    }
+
+    pub fn refresh_path_mtimes(&mut self) {
+        for app in &self.apps {
+            for art in &app.artifacts {
+                let mtime = if let Some(tree) = self.fs_tree.as_ref()
+                    && let Some(node) = Self::lookup_fs_node(tree, &art.path)
+                {
+                    node.mtime_secs
+                } else {
+                    std::fs::symlink_metadata(&art.path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                };
+                self.path_mtimes.insert(art.path.clone(), mtime);
+            }
+        }
+    }
+
+    fn mtime_for_path(&self, path: &Path) -> u64 {
+        if let Some(&m) = self.path_mtimes.get(path)
+            && m > 0
+        {
+            return m;
+        }
+        if let Some(tree) = self.fs_tree.as_ref()
+            && let Some(node) = Self::lookup_fs_node(tree, path)
+        {
+            return node.mtime_secs;
+        }
+        0
+    }
+
+    fn app_mtime_secs(&self, app: &AppFootprint) -> u64 {
+        app.artifacts
+            .iter()
+            .map(|a| self.mtime_for_path(&a.path))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn sorted_fs_children_for<'a>(&self, node: &'a FsNode) -> Vec<&'a FsNode> {
+        let mut children: Vec<&FsNode> = node
+            .children
+            .iter()
+            .filter(|c| self.show_hidden || !c.is_hidden)
+            .collect();
+        children.sort_by(|a, b| {
+            if self.dirs_first && a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            let primary = match self.sort_field {
+                SortField::Size => self.node_size(a).cmp(&self.node_size(b)),
+                SortField::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+                SortField::Items => a.item_count.cmp(&b.item_count),
+                SortField::Mtime => a.mtime_secs.cmp(&b.mtime_secs),
+            };
+            let ordered = match self.sort_order {
+                SortOrder::Asc => primary,
+                SortOrder::Desc => primary.reverse(),
+            };
+            ordered.then_with(|| a.name.cmp(&b.name))
+        });
+        children
     }
 
     fn size_for_path(&self, path: &PathBuf) -> u64 {
@@ -499,54 +736,146 @@ impl TuiState {
         }
     }
 
-    fn filtered_fs_children<'a>(
+    fn collect_fs_matches<'a>(
+        &self,
         node: &'a FsNode,
-        show_hidden: bool,
-        filter_lower: &'a str,
-    ) -> impl Iterator<Item = &'a FsNode> {
-        node.children
-            .iter()
-            .filter(move |c| show_hidden || !c.is_hidden)
-            .filter(move |c| {
-                filter_lower.is_empty() || c.name.to_ascii_lowercase().contains(filter_lower)
-            })
+        filter: &ParsedFilter,
+    ) -> Vec<(&'a FsNode, String)> {
+        if filter.is_empty() || !self.filter_deep {
+            return node
+                .children
+                .iter()
+                .filter(|c| self.show_hidden || !c.is_hidden)
+                .filter(|c| filter.matches_fs(c, self.node_size(c), &c.name))
+                .map(|c| (c, c.name.clone()))
+                .collect();
+        }
+        let mut matches = Vec::new();
+        let mut rel_buf = String::new();
+        self.collect_fs_matches_rec(node, filter, &mut rel_buf, &mut matches);
+        matches
+    }
+
+    fn collect_fs_matches_rec<'a>(
+        &self,
+        node: &'a FsNode,
+        filter: &ParsedFilter,
+        rel_buf: &mut String,
+        out: &mut Vec<(&'a FsNode, String)>,
+    ) {
+        for child in &node.children {
+            if out.len() >= MAX_DEEP_FIND_SCAN_COLLECT {
+                return;
+            }
+            if !self.show_hidden && child.is_hidden {
+                continue;
+            }
+            let prev_len = rel_buf.len();
+            if !rel_buf.is_empty() {
+                rel_buf.push('/');
+            }
+            rel_buf.push_str(&child.name);
+            if filter.matches_fs(child, self.node_size(child), rel_buf) {
+                out.push((child, rel_buf.clone()));
+            }
+            if child.is_dir && !child.children.is_empty() && out.len() < MAX_DEEP_FIND_SCAN_COLLECT
+            {
+                self.collect_fs_matches_rec(child, filter, rel_buf, out);
+            }
+            rel_buf.truncate(prev_len);
+        }
+    }
+
+    fn count_fs_matches_rec(
+        &self,
+        node: &FsNode,
+        filter: &ParsedFilter,
+        rel_buf: &mut String,
+        count: &mut usize,
+    ) {
+        for child in &node.children {
+            if *count >= MAX_DEEP_FIND_SCAN_COLLECT {
+                return;
+            }
+            if !self.show_hidden && child.is_hidden {
+                continue;
+            }
+            let prev_len = rel_buf.len();
+            if !rel_buf.is_empty() {
+                rel_buf.push('/');
+            }
+            rel_buf.push_str(&child.name);
+            if filter.matches_fs(child, self.node_size(child), rel_buf) {
+                *count += 1;
+            }
+            if child.is_dir && !child.children.is_empty() && *count < MAX_DEEP_FIND_SCAN_COLLECT {
+                self.count_fs_matches_rec(child, filter, rel_buf, count);
+            }
+            rel_buf.truncate(prev_len);
+        }
+    }
+
+    fn sort_fs_matches(&self, matches: &mut [(&FsNode, String)]) {
+        matches.sort_by(|(a, a_name), (b, b_name)| {
+            if self.dirs_first && a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            let primary = match self.sort_field {
+                SortField::Size => self.node_size(a).cmp(&self.node_size(b)),
+                SortField::Name => a_name
+                    .to_ascii_lowercase()
+                    .cmp(&b_name.to_ascii_lowercase()),
+                SortField::Items => a.item_count.cmp(&b.item_count),
+                SortField::Mtime => a.mtime_secs.cmp(&b.mtime_secs),
+            };
+            let ordered = match self.sort_order {
+                SortOrder::Asc => primary,
+                SortOrder::Desc => primary.reverse(),
+            };
+            ordered.then_with(|| a_name.cmp(b_name))
+        });
     }
 
     fn filtered_app_artifacts<'a>(
+        &'a self,
         app: &'a AppFootprint,
-        filter_lower: &'a str,
+        filter: &'a ParsedFilter,
     ) -> impl Iterator<Item = &'a Artifact> {
-        app.artifacts.iter().filter(move |a| {
-            filter_lower.is_empty()
-                || a.path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(filter_lower)
-        })
+        app.artifacts
+            .iter()
+            .filter(move |a| filter.matches_artifact(a, self.fs_tree.as_ref(), self.filter_deep))
     }
 
     fn filtered_apps<'a>(
         apps: &'a [AppFootprint],
-        filter_lower: &'a str,
+        filter: &'a ParsedFilter,
     ) -> impl Iterator<Item = &'a AppFootprint> {
-        apps.iter().filter(move |a| {
-            filter_lower.is_empty()
-                || a.name.to_ascii_lowercase().contains(filter_lower)
-                || a.manager.to_ascii_lowercase().contains(filter_lower)
-                || (a.is_orphan && filter_lower.len() >= 3 && "orphan".starts_with(filter_lower))
-        })
+        apps.iter().filter(move |a| filter.matches_app(a))
     }
 
-    /// Counts currently visible rows without allocating or sorting.
+    /// Counts currently visible rows consistently with `visible_rows()`.
     pub fn visible_row_count(&self) -> usize {
-        let filter_lower = self.filter_query.trim().to_ascii_lowercase();
+        let filter = ParsedFilter::parse(&self.filter_query);
         match self.active_tab {
             ViewTab::Files => {
                 let parent = usize::from(!self.fs_trail.is_empty());
                 let Some(node) = self.current_fs_node() else {
                     return parent;
                 };
-                parent + Self::filtered_fs_children(node, self.show_hidden, &filter_lower).count()
+                if filter.is_empty() || !self.filter_deep {
+                    let direct = node
+                        .children
+                        .iter()
+                        .filter(|c| self.show_hidden || !c.is_hidden)
+                        .filter(|c| filter.matches_fs(c, self.node_size(c), &c.name))
+                        .count();
+                    parent + direct
+                } else {
+                    let mut count = 0usize;
+                    let mut rel_buf = String::new();
+                    self.count_fs_matches_rec(node, &filter, &mut rel_buf, &mut count);
+                    parent + count.min(MAX_DEEP_FIND_MATCHES)
+                }
             }
             ViewTab::Apps => {
                 if let Some(ref app_name) = self.selected_app_name {
@@ -554,18 +883,18 @@ impl TuiState {
                         .apps
                         .iter()
                         .find(|a| &a.name == app_name)
-                        .map(|app| Self::filtered_app_artifacts(app, &filter_lower).count())
+                        .map(|app| self.filtered_app_artifacts(app, &filter).count())
                         .unwrap_or(0);
                     1 + count
                 } else {
-                    Self::filtered_apps(&self.apps, &filter_lower).count()
+                    Self::filtered_apps(&self.apps, &filter).count()
                 }
             }
         }
     }
 
     pub fn visible_rows(&self) -> Vec<DisplayRow> {
-        let filter_lower = self.filter_query.trim().to_ascii_lowercase();
+        let filter = ParsedFilter::parse(&self.filter_query);
         let mut rows = Vec::new();
 
         match self.active_tab {
@@ -576,32 +905,15 @@ impl TuiState {
                 let Some(node) = self.current_fs_node() else {
                     return rows;
                 };
-                let mut children: Vec<&FsNode> =
-                    Self::filtered_fs_children(node, self.show_hidden, &filter_lower).collect();
+                let mut matches = self.collect_fs_matches(node, &filter);
+                self.sort_fs_matches(&mut matches);
+                if self.filter_deep && !filter.is_empty() && matches.len() > MAX_DEEP_FIND_MATCHES {
+                    matches.truncate(MAX_DEEP_FIND_MATCHES);
+                }
 
-                children.sort_by(|a, b| {
-                    if self.dirs_first && a.is_dir != b.is_dir {
-                        return b.is_dir.cmp(&a.is_dir);
-                    }
-                    let primary = match self.sort_field {
-                        SortField::Size => self.node_size(a).cmp(&self.node_size(b)),
-                        SortField::Name => a
-                            .name
-                            .to_ascii_lowercase()
-                            .cmp(&b.name.to_ascii_lowercase()),
-                        SortField::Items => a.item_count.cmp(&b.item_count),
-                        SortField::Mtime => a.mtime_secs.cmp(&b.mtime_secs),
-                    };
-                    let ordered = match self.sort_order {
-                        SortOrder::Asc => primary,
-                        SortOrder::Desc => primary.reverse(),
-                    };
-                    ordered.then_with(|| a.name.cmp(&b.name))
-                });
-
-                for c in children {
+                for (c, display_name) in matches {
                     rows.push(DisplayRow::FsChild {
-                        name: c.name.clone(),
+                        name: display_name,
                         path: c.path.clone(),
                         size_bytes: self.node_size(c),
                         item_count: c.item_count,
@@ -619,8 +931,7 @@ impl TuiState {
                 if let Some(ref app_name) = self.selected_app_name {
                     rows.push(DisplayRow::Parent);
                     if let Some(app) = self.apps.iter().find(|a| &a.name == app_name) {
-                        let mut arts: Vec<_> =
-                            Self::filtered_app_artifacts(app, &filter_lower).collect();
+                        let mut arts: Vec<_> = self.filtered_app_artifacts(app, &filter).collect();
                         arts.sort_by(|a, b| {
                             let ord = match self.sort_field {
                                 SortField::Name => a
@@ -628,6 +939,9 @@ impl TuiState {
                                     .to_string_lossy()
                                     .to_ascii_lowercase()
                                     .cmp(&b.path.to_string_lossy().to_ascii_lowercase()),
+                                SortField::Mtime => self
+                                    .mtime_for_path(&a.path)
+                                    .cmp(&self.mtime_for_path(&b.path)),
                                 _ => a.size_bytes.cmp(&b.size_bytes),
                             };
                             let directed = match self.sort_order {
@@ -647,7 +961,7 @@ impl TuiState {
                     }
                 } else {
                     let mut list: Vec<&AppFootprint> =
-                        Self::filtered_apps(&self.apps, &filter_lower).collect();
+                        Self::filtered_apps(&self.apps, &filter).collect();
                     list.sort_by(|a, b| {
                         let ord = match self.sort_field {
                             SortField::Name => a
@@ -655,6 +969,7 @@ impl TuiState {
                                 .to_ascii_lowercase()
                                 .cmp(&b.name.to_ascii_lowercase()),
                             SortField::Items => a.artifacts.len().cmp(&b.artifacts.len()),
+                            SortField::Mtime => self.app_mtime_secs(a).cmp(&self.app_mtime_secs(b)),
                             _ => a.total_bytes.cmp(&b.total_bytes),
                         };
                         let directed = match self.sort_order {
@@ -671,7 +986,7 @@ impl TuiState {
                             pkg_bytes: a.pkg_bytes,
                             total_bytes: a.total_bytes,
                             artifact_count: a.artifacts.len(),
-                            marked: false,
+                            marked: self.marked_apps.contains(&a.name),
                         });
                     }
                 }
@@ -704,9 +1019,7 @@ impl TuiState {
         } else if let Some(ref mut tree) = self.fs_tree {
             prune_fs_node(tree, deleted);
         }
-        while !self.fs_trail.is_empty() && self.current_fs_node().is_none() {
-            self.fs_trail.pop();
-        }
+        self.prune_missing_fs_trail();
         for app in &mut self.apps {
             app.artifacts
                 .retain(|a| !deleted.iter().any(|d| a.path.starts_with(d)));
@@ -723,6 +1036,9 @@ impl TuiState {
                     .iter()
                     .any(|p| p.manager == "flatpak" || p.manager == "snap")
         });
+        let remaining_names: BTreeSet<&str> = self.apps.iter().map(|a| a.name.as_str()).collect();
+        self.marked_apps
+            .retain(|name| remaining_names.contains(name.as_str()));
         if let Some(ref sel) = self.selected_app_name
             && !self.apps.iter().any(|a| &a.name == sel)
         {
@@ -773,6 +1089,7 @@ impl TuiState {
 
     pub fn remove_purged_app(&mut self, app_name: &str, deleted_paths: &[PathBuf]) {
         self.remove_deleted_paths(deleted_paths);
+        self.marked_apps.remove(app_name);
         self.apps.retain(|a| a.name != app_name);
         if self.selected_app_name.as_deref() == Some(app_name) {
             self.selected_app_name = None;
@@ -785,7 +1102,19 @@ impl TuiState {
             return TuiEffect::Quit;
         }
 
-        if self.fs_scanning || self.apps_scanning {
+        if self.action_running {
+            return match key.code {
+                KeyCode::Esc => TuiEffect::CancelScan,
+                KeyCode::Char('q') => TuiEffect::Quit,
+                _ => TuiEffect::None,
+            };
+        }
+
+        let active_tab_scanning = match self.active_tab {
+            ViewTab::Files => self.fs_scanning,
+            ViewTab::Apps => self.apps_scanning,
+        };
+        if active_tab_scanning {
             return match key.code {
                 KeyCode::Esc => TuiEffect::CancelScan,
                 KeyCode::Char('q') => TuiEffect::Quit,
@@ -801,17 +1130,23 @@ impl TuiState {
             return self.handle_filter_key(key);
         }
 
+        let page = self.page_size.max(1);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
                 KeyCode::Char('u') => {
-                    self.cursor = self.cursor.saturating_sub(10);
+                    self.cursor = self.cursor.saturating_sub(page);
                     TuiEffect::None
                 }
                 KeyCode::Char('d') => {
                     let row_count = self.visible_row_count();
                     if row_count > 0 {
-                        self.cursor = (self.cursor + 10).min(row_count - 1);
+                        self.cursor = (self.cursor + page).min(row_count - 1);
                     }
+                    TuiEffect::None
+                }
+                KeyCode::Char('f') => {
+                    self.filter_deep = !self.filter_deep;
+                    self.clamp_cursor();
                     TuiEffect::None
                 }
                 _ => TuiEffect::None,
@@ -837,13 +1172,13 @@ impl TuiState {
                 TuiEffect::None
             }
             KeyCode::PageUp => {
-                self.cursor = self.cursor.saturating_sub(10);
+                self.cursor = self.cursor.saturating_sub(page);
                 TuiEffect::None
             }
             KeyCode::PageDown => {
                 let row_count = self.visible_row_count();
                 if row_count > 0 {
-                    self.cursor = (self.cursor + 10).min(row_count - 1);
+                    self.cursor = (self.cursor + page).min(row_count - 1);
                 }
                 TuiEffect::None
             }
@@ -877,13 +1212,22 @@ impl TuiState {
             KeyCode::Char('~') => {
                 self.apps_return_root = None;
                 self.active_tab = ViewTab::Files;
-                self.fs_trail.clear();
-                self.fs_cursor_history.clear();
                 self.marked.clear();
                 self.filter_query.clear();
                 self.filter_active = false;
                 self.cursor = 0;
-                self.scan_root = self.paths.home.clone();
+                let home = self.paths.home.clone();
+                if self.navigate_to_fs_path(&home) {
+                    return TuiEffect::None;
+                }
+                if self.fs_scanning && home.starts_with(&self.scan_root) {
+                    self.pending_fs_target = Some(home);
+                    return TuiEffect::None;
+                }
+                self.fs_trail.clear();
+                self.fs_cursor_history.clear();
+                self.scan_root = home.clone();
+                self.pending_fs_target = Some(home);
                 self.fs_scanning = true;
                 TuiEffect::StartFsScan(self.scan_root.clone())
             }
@@ -955,19 +1299,24 @@ impl TuiState {
                 let rows = self.visible_rows();
                 let row_count = rows.len();
                 if let Some(row) = rows.get(self.cursor) {
-                    let path_opt = match row {
+                    let mut toggled = false;
+                    match row {
                         DisplayRow::FsChild { path, .. } | DisplayRow::AppArtifact { path, .. } => {
-                            Some(path.clone())
+                            if !self.marked.remove(path) {
+                                self.marked.insert(path.clone());
+                            }
+                            toggled = true;
                         }
-                        _ => None,
-                    };
-                    if let Some(p) = path_opt {
-                        if !self.marked.remove(&p) {
-                            self.marked.insert(p);
+                        DisplayRow::App { name, .. } => {
+                            if !self.marked_apps.remove(name) {
+                                self.marked_apps.insert(name.clone());
+                            }
+                            toggled = true;
                         }
-                        if self.cursor + 1 < row_count {
-                            self.cursor += 1;
-                        }
+                        DisplayRow::Parent => {}
+                    }
+                    if toggled && self.cursor + 1 < row_count {
+                        self.cursor += 1;
                     }
                 }
                 TuiEffect::None
@@ -1049,10 +1398,22 @@ impl TuiState {
                 title,
                 targets,
                 confirm_yes,
+                scroll,
                 ..
             } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
                     self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                    TuiEffect::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max_scroll = targets.len().saturating_sub(5);
+                    if *scroll < max_scroll {
+                        *scroll += 1;
+                    }
                     TuiEffect::None
                 }
                 KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1067,7 +1428,11 @@ impl TuiState {
                     *confirm_yes = !*confirm_yes;
                     TuiEffect::None
                 }
-                KeyCode::Char('y') => {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    if key.code == KeyCode::Enter && !*confirm_yes {
+                        self.popup = Popup::None;
+                        return TuiEffect::None;
+                    }
                     let eff = TuiEffect::ExecuteDelete {
                         targets: targets.clone(),
                         label: title.clone(),
@@ -1075,20 +1440,6 @@ impl TuiState {
                     };
                     self.popup = Popup::None;
                     eff
-                }
-                KeyCode::Enter => {
-                    if *confirm_yes {
-                        let eff = TuiEffect::ExecuteDelete {
-                            targets: targets.clone(),
-                            label: title.clone(),
-                            backup: self.auto_backup,
-                        };
-                        self.popup = Popup::None;
-                        eff
-                    } else {
-                        self.popup = Popup::None;
-                        TuiEffect::None
-                    }
                 }
                 _ => TuiEffect::None,
             },
@@ -1099,9 +1450,23 @@ impl TuiState {
                 running_procs,
                 stop_running,
                 references,
+                clean_mimeapps,
+                scroll,
+                ..
             } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
                     self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                KeyCode::Up | KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(1);
+                    TuiEffect::None
+                }
+                KeyCode::Down | KeyCode::PageDown => {
+                    let max_scroll = app.artifacts.len().saturating_sub(4);
+                    if *scroll < max_scroll {
+                        *scroll += 1;
+                    }
                     TuiEffect::None
                 }
                 KeyCode::Char('b') | KeyCode::Char('B') => {
@@ -1120,6 +1485,12 @@ impl TuiState {
                     }
                     TuiEffect::None
                 }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if references.iter().any(|r| r.is_mimeapps) {
+                        *clean_mimeapps = !*clean_mimeapps;
+                    }
+                    TuiEffect::None
+                }
                 KeyCode::Left
                 | KeyCode::Right
                 | KeyCode::Tab
@@ -1128,7 +1499,11 @@ impl TuiState {
                     *confirm_yes = !*confirm_yes;
                     TuiEffect::None
                 }
-                KeyCode::Char('y') => {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    if key.code == KeyCode::Enter && !*confirm_yes {
+                        self.popup = Popup::None;
+                        return TuiEffect::None;
+                    }
                     let eff = TuiEffect::ExecutePurgeApp {
                         app: app.clone(),
                         backup: self.auto_backup,
@@ -1139,29 +1514,67 @@ impl TuiState {
                             Vec::new()
                         },
                         references: references.clone(),
+                        clean_mimeapps: *clean_mimeapps,
                     };
                     self.popup = Popup::None;
                     eff
                 }
-                KeyCode::Enter => {
-                    if *confirm_yes {
-                        let eff = TuiEffect::ExecutePurgeApp {
-                            app: app.clone(),
-                            backup: self.auto_backup,
-                            purge_native: *purge_native,
-                            stop_procs: if *stop_running {
-                                running_procs.clone()
-                            } else {
-                                Vec::new()
-                            },
-                            references: references.clone(),
-                        };
-                        self.popup = Popup::None;
-                        eff
-                    } else {
-                        self.popup = Popup::None;
-                        TuiEffect::None
+                _ => TuiEffect::None,
+            },
+            Popup::ConfirmPurgeBatch {
+                apps,
+                confirm_yes,
+                purge_native,
+                scroll,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                    self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(1);
+                    TuiEffect::None
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+                    let max_scroll = apps.len().saturating_sub(5);
+                    if *scroll < max_scroll {
+                        *scroll += 1;
                     }
+                    TuiEffect::None
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    self.auto_backup = !self.auto_backup;
+                    TuiEffect::None
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    if apps
+                        .iter()
+                        .any(|a| a.packages.iter().any(|p| p.manager != "standalone"))
+                    {
+                        *purge_native = !*purge_native;
+                    }
+                    TuiEffect::None
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *confirm_yes = !*confirm_yes;
+                    TuiEffect::None
+                }
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    if key.code == KeyCode::Enter && !*confirm_yes {
+                        self.popup = Popup::None;
+                        return TuiEffect::None;
+                    }
+                    let eff = TuiEffect::ExecutePurgeBatch {
+                        apps: apps.clone(),
+                        backup: self.auto_backup,
+                        purge_native: *purge_native,
+                    };
+                    self.popup = Popup::None;
+                    eff
                 }
                 _ => TuiEffect::None,
             },
@@ -1170,6 +1583,7 @@ impl TuiState {
 
     fn handle_filter_key(&mut self, key: KeyEvent) -> TuiEffect {
         self.search_cursor_on = true;
+        let page = self.page_size.max(1);
         match key.code {
             KeyCode::Esc => {
                 self.filter_query.clear();
@@ -1182,6 +1596,46 @@ impl TuiState {
             }
             KeyCode::Backspace => {
                 self.filter_query.pop();
+                self.clamp_cursor();
+            }
+            KeyCode::Up => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let row_count = self.visible_row_count();
+                if row_count > 0 && self.cursor + 1 < row_count {
+                    self.cursor += 1;
+                }
+            }
+            KeyCode::PageUp => {
+                self.cursor = self.cursor.saturating_sub(page);
+            }
+            KeyCode::PageDown => {
+                let row_count = self.visible_row_count();
+                if row_count > 0 {
+                    self.cursor = (self.cursor + page).min(row_count - 1);
+                }
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.filter_deep = !self.filter_deep;
+                self.clamp_cursor();
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                while self.filter_query.ends_with(char::is_whitespace) {
+                    self.filter_query.pop();
+                }
+                while self
+                    .filter_query
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace())
+                {
+                    self.filter_query.pop();
+                }
+                self.clamp_cursor();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.filter_query.clear();
                 self.clamp_cursor();
             }
             KeyCode::Char(ch)
@@ -1200,19 +1654,33 @@ impl TuiState {
     fn toggle_tab(&mut self) -> TuiEffect {
         self.apps_return_root = None;
         self.marked.clear();
+        self.marked_apps.clear();
         self.filter_query.clear();
         self.filter_active = false;
-        self.cursor = 0;
         match self.active_tab {
             ViewTab::Files => {
+                self.files_cursor_saved = self.cursor;
                 self.active_tab = ViewTab::Apps;
+                self.cursor = if self.selected_app_name.is_some() {
+                    self.apps_artifact_cursor_saved
+                } else {
+                    self.apps_cursor_saved
+                };
+                self.clamp_cursor();
                 if !self.apps_loaded && !self.apps_scanning {
                     self.apps_scanning = true;
                     return TuiEffect::StartAppsScan;
                 }
             }
             ViewTab::Apps => {
+                if self.selected_app_name.is_some() {
+                    self.apps_artifact_cursor_saved = self.cursor;
+                } else {
+                    self.apps_cursor_saved = self.cursor;
+                }
                 self.active_tab = ViewTab::Files;
+                self.cursor = self.files_cursor_saved;
+                self.clamp_cursor();
                 if self.fs_tree.is_none() && !self.fs_scanning {
                     self.fs_scanning = true;
                     return TuiEffect::StartFsScan(self.scan_root.clone());
@@ -1240,11 +1708,25 @@ impl TuiState {
             DisplayRow::Parent => self.go_up(),
             DisplayRow::FsChild { path, is_dir, .. } => {
                 if *is_dir {
-                    self.fs_cursor_history.push(self.cursor);
-                    self.fs_trail.push(path.clone());
+                    let cur_dir = self.current_dir_path();
+                    if path.parent() == Some(cur_dir.as_path()) {
+                        self.fs_cursor_history.push(self.cursor);
+                        self.fs_trail.push(path.clone());
+                        self.cursor = 0;
+                    } else {
+                        self.navigate_to_fs_path(path);
+                    }
                     self.filter_query.clear();
                     self.filter_active = false;
-                    self.cursor = 0;
+                } else if let Some(parent) = path.parent()
+                    && parent != self.current_dir_path().as_path()
+                {
+                    let file_path = path.clone();
+                    if self.navigate_to_fs_path(parent) {
+                        self.filter_query.clear();
+                        self.filter_active = false;
+                        self.select_fs_item(&file_path);
+                    }
                 }
                 TuiEffect::None
             }
@@ -1262,13 +1744,21 @@ impl TuiState {
                     self.apps_artifact_cursor_saved = self.cursor;
                     self.apps_return_root = Some(path.clone());
                     self.active_tab = ViewTab::Files;
-                    self.fs_trail.clear();
-                    self.fs_cursor_history.clear();
                     self.marked.clear();
                     self.filter_query.clear();
                     self.filter_active = false;
                     self.cursor = 0;
+                    if self.fs_tree.is_some() && self.navigate_to_fs_path(path) {
+                        return TuiEffect::None;
+                    }
+                    if self.fs_scanning && path.starts_with(&self.scan_root) {
+                        self.pending_fs_target = Some(path.clone());
+                        return TuiEffect::None;
+                    }
+                    self.fs_trail.clear();
+                    self.fs_cursor_history.clear();
                     self.scan_root = path.clone();
+                    self.pending_fs_target = None;
                     self.fs_scanning = true;
                     return TuiEffect::StartFsScan(path.clone());
                 }
@@ -1282,29 +1772,19 @@ impl TuiState {
         self.filter_active = false;
         match self.active_tab {
             ViewTab::Files => {
-                if self.fs_trail.pop().is_some() {
-                    self.cursor = self.fs_cursor_history.pop().unwrap_or(0);
-                    self.clamp_cursor();
-                } else if self
-                    .apps_return_root
-                    .as_ref()
-                    .is_some_and(|root| root == &self.scan_root)
+                if let Some(ref ret) = self.apps_return_root
+                    && ret == &self.current_dir_path()
                 {
                     self.apps_return_root = None;
                     self.active_tab = ViewTab::Apps;
                     self.marked.clear();
                     self.cursor = self.apps_artifact_cursor_saved;
                     self.clamp_cursor();
-                } else if let Some(parent) = self.scan_root.parent().map(|p| p.to_path_buf())
-                    && parent != self.scan_root
-                {
-                    self.scan_root = parent;
-                    self.fs_trail.clear();
-                    self.fs_cursor_history.clear();
-                    self.marked.clear();
-                    self.cursor = 0;
-                    self.fs_scanning = true;
-                    return TuiEffect::StartFsScan(self.scan_root.clone());
+                    return TuiEffect::None;
+                }
+                if self.fs_trail.pop().is_some() {
+                    self.cursor = self.fs_cursor_history.pop().unwrap_or(0);
+                    self.clamp_cursor();
                 }
             }
             ViewTab::Apps => {
@@ -1321,6 +1801,8 @@ impl TuiState {
     fn refresh_current(&mut self) -> TuiEffect {
         match self.active_tab {
             ViewTab::Files => {
+                let cur = self.current_dir_path();
+                self.pending_fs_target = Some(cur);
                 self.fs_scanning = true;
                 TuiEffect::StartFsScan(self.scan_root.clone())
             }
@@ -1363,7 +1845,7 @@ impl TuiState {
             DisplayRow::FsChild { path, .. } => {
                 if let Some(node) = self
                     .current_fs_node()
-                    .and_then(|cur| cur.children.iter().find(|c| &c.path == path))
+                    .and_then(|cur| Self::lookup_fs_node(cur, path))
                 {
                     let target_path = node.path.clone();
                     let info = ItemInfo {
@@ -1395,13 +1877,19 @@ impl TuiState {
                 artifact_count,
                 ..
             } => {
+                let mtime_secs = self
+                    .apps
+                    .iter()
+                    .find(|a| &a.name == name)
+                    .map(|a| self.app_mtime_secs(a))
+                    .unwrap_or(0);
                 self.popup = Popup::Info(ItemInfo {
                     title: name.clone(),
                     path: format!("Manager: {manager}"),
                     apparent_size: *total_bytes,
                     disk_usage: *total_bytes,
                     item_count: *artifact_count as u64,
-                    mtime_secs: 0,
+                    mtime_secs,
                     kind: if *is_orphan {
                         "Orphaned Residual".into()
                     } else {
@@ -1418,6 +1906,7 @@ impl TuiState {
                 ..
             } => {
                 let target_path = path.clone();
+                let mtime_secs = self.mtime_for_path(&target_path);
                 let info = ItemInfo {
                     title: target_path
                         .file_name()
@@ -1427,7 +1916,7 @@ impl TuiState {
                     apparent_size: *size_bytes,
                     disk_usage: *size_bytes,
                     item_count: 1,
-                    mtime_secs: 0,
+                    mtime_secs,
                     kind: category.label().to_string(),
                     safelist_status: String::new(),
                     relations: None,
@@ -1440,6 +1929,13 @@ impl TuiState {
     }
 
     fn prepare_delete(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
+        if self.active_tab == ViewTab::Apps
+            && self.selected_app_name.is_none()
+            && !self.marked_apps.is_empty()
+        {
+            return self.prepare_purge_app(rows);
+        }
+
         if !self.marked.is_empty() {
             let mut targets = Vec::new();
             let mut total_bytes = 0u64;
@@ -1460,6 +1956,7 @@ impl TuiState {
                 targets,
                 total_bytes,
                 confirm_yes: false,
+                scroll: 0,
             };
             return TuiEffect::None;
         }
@@ -1487,6 +1984,7 @@ impl TuiState {
                     targets: vec![path.clone()],
                     total_bytes: *size_bytes,
                     confirm_yes: false,
+                    scroll: 0,
                 };
                 TuiEffect::None
             }
@@ -1506,6 +2004,7 @@ impl TuiState {
                     targets: vec![path.clone()],
                     total_bytes: *size_bytes,
                     confirm_yes: false,
+                    scroll: 0,
                 };
                 TuiEffect::None
             }
@@ -1523,7 +2022,14 @@ impl TuiState {
                 let Some(node) = self.current_fs_node() else {
                     return;
                 };
-                collect_cache_fs_nodes(node, self.size_mode, guard, &mut caches, &mut total);
+                collect_cache_fs_nodes(
+                    node,
+                    self.size_mode,
+                    &self.paths,
+                    guard,
+                    &mut caches,
+                    &mut total,
+                );
             }
             ViewTab::Apps => {
                 if let Some(ref sel) = self.selected_app_name
@@ -1554,6 +2060,7 @@ impl TuiState {
             targets: caches,
             total_bytes: total,
             confirm_yes: false,
+            scroll: 0,
         };
     }
 
@@ -1561,8 +2068,27 @@ impl TuiState {
         if self.active_tab != ViewTab::Apps {
             return TuiEffect::None;
         }
+        if self.selected_app_name.is_none() && self.marked_apps.len() > 1 {
+            let apps: Vec<AppFootprint> = self
+                .apps
+                .iter()
+                .filter(|a| self.marked_apps.contains(&a.name))
+                .cloned()
+                .collect();
+            if !apps.is_empty() {
+                self.popup = Popup::ConfirmPurgeBatch {
+                    apps,
+                    confirm_yes: false,
+                    purge_native: false,
+                    scroll: 0,
+                };
+            }
+            return TuiEffect::None;
+        }
         let app_name_opt = if let Some(ref selected) = self.selected_app_name {
             Some(selected.clone())
+        } else if self.marked_apps.len() == 1 {
+            self.marked_apps.iter().next().cloned()
         } else if let Some(DisplayRow::App { name, .. }) = rows.get(self.cursor) {
             Some(name.clone())
         } else {
@@ -1579,6 +2105,16 @@ impl TuiState {
     }
 
     pub fn open_confirm_purge_app(&mut self, app_name: &str, running_procs: Vec<RunningProcess>) {
+        self.open_confirm_purge_app_with_deps(app_name, running_procs, Vec::new(), Vec::new());
+    }
+
+    pub fn open_confirm_purge_app_with_deps(
+        &mut self,
+        app_name: &str,
+        running_procs: Vec<RunningProcess>,
+        required_by: Vec<String>,
+        removal_preview: Vec<String>,
+    ) {
         if let Some(app) = self.apps.iter().find(|a| a.name == app_name) {
             let query = ScanQuery::from_packages(&app.name, &app.packages);
             let references = scan_config_references(&query, &self.paths);
@@ -1593,9 +2129,349 @@ impl TuiState {
                 running_procs: direct_procs,
                 stop_running: false,
                 references,
+                required_by,
+                removal_preview,
+                clean_mimeapps: false,
+                scroll: 0,
             };
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeCmp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+impl SizeCmp {
+    fn check(self, value: u64, threshold: u64) -> bool {
+        match self {
+            Self::Gt => value > threshold,
+            Self::Ge => value >= threshold,
+            Self::Lt => value < threshold,
+            Self::Le => value <= threshold,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypeFilter {
+    Dir,
+    File,
+    Cache,
+    Symlink,
+    Orphan,
+    Installed,
+    Category(ArtifactCategory),
+    Manager(String),
+}
+
+#[derive(Debug, Clone)]
+enum TextMatcher {
+    Substring(String),
+    Glob(String),
+}
+
+impl TextMatcher {
+    fn from_lower(token: String) -> Self {
+        if token.contains('*') || token.contains('?') {
+            Self::Glob(token)
+        } else {
+            Self::Substring(token)
+        }
+    }
+
+    fn matches(&self, haystack_lower: &str) -> bool {
+        match self {
+            Self::Substring(sub) => haystack_lower.contains(sub),
+            Self::Glob(pat) => glob_matches(pat, haystack_lower),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedFilter {
+    terms: Vec<TextMatcher>,
+    raw_terms: Vec<String>,
+    size_filters: Vec<(SizeCmp, u64)>,
+    type_filters: Vec<TypeFilter>,
+}
+
+impl ParsedFilter {
+    fn parse(raw: &str) -> Self {
+        let mut parsed = Self::default();
+        for tok in raw.split_whitespace() {
+            let lower = tok.to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
+            }
+            if let Some(kind) = lower.strip_prefix("type:")
+                && let Some(tf) = parse_type_filter(kind)
+            {
+                parsed.type_filters.push(tf);
+                continue;
+            }
+            if (lower.starts_with('>') || lower.starts_with('<'))
+                && let Some(sf) = parse_size_filter(&lower)
+            {
+                parsed.size_filters.push(sf);
+                continue;
+            }
+            parsed.raw_terms.push(lower.clone());
+            parsed.terms.push(TextMatcher::from_lower(lower));
+        }
+        parsed
+    }
+
+    fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.size_filters.is_empty() && self.type_filters.is_empty()
+    }
+
+    fn matches_fs(&self, node: &FsNode, size_bytes: u64, rel_path: &str) -> bool {
+        if !self
+            .size_filters
+            .iter()
+            .all(|(c, t)| c.check(size_bytes, *t))
+        {
+            return false;
+        }
+        for tf in &self.type_filters {
+            let ok = match tf {
+                TypeFilter::Dir => node.is_dir,
+                TypeFilter::File => !node.is_dir && !node.is_symlink,
+                TypeFilter::Cache => node.is_cache,
+                TypeFilter::Symlink => node.is_symlink,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if self.terms.is_empty() {
+            return true;
+        }
+        let rel_lower = rel_path.to_ascii_lowercase();
+        self.terms.iter().all(|m| m.matches(&rel_lower))
+    }
+
+    fn matches_app(&self, app: &AppFootprint) -> bool {
+        if !self
+            .size_filters
+            .iter()
+            .all(|(c, t)| c.check(app.total_bytes, *t))
+        {
+            return false;
+        }
+        for tf in &self.type_filters {
+            let ok = match tf {
+                TypeFilter::Orphan => app.is_orphan,
+                TypeFilter::Installed => !app.is_orphan,
+                TypeFilter::Cache => app
+                    .artifacts
+                    .iter()
+                    .any(|a| a.category == ArtifactCategory::Cache),
+                TypeFilter::Manager(mgr) => app
+                    .manager
+                    .split(',')
+                    .any(|m| m.trim().eq_ignore_ascii_case(mgr)),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if self.terms.is_empty() {
+            return true;
+        }
+        let name_lower = app.name.to_ascii_lowercase();
+        let mgr_lower = app.manager.to_ascii_lowercase();
+        self.terms
+            .iter()
+            .zip(&self.raw_terms)
+            .all(|(matcher, raw)| {
+                matcher.matches(&name_lower)
+                    || matcher.matches(&mgr_lower)
+                    || (app.is_orphan && raw.len() >= 3 && "orphan".starts_with(raw.as_str()))
+                    || app.packages.iter().any(|p| {
+                        matcher.matches(&p.canonical_id.to_ascii_lowercase())
+                            || matcher.matches(&p.display_name.to_ascii_lowercase())
+                            || p.extra_identifiers
+                                .iter()
+                                .any(|id| matcher.matches(&id.to_ascii_lowercase()))
+                    })
+                    || app.artifacts.iter().any(|a| {
+                        if raw.contains('/') {
+                            matcher.matches(&a.path.to_string_lossy().to_ascii_lowercase())
+                        } else {
+                            a.path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                                .is_some_and(|fname| matcher.matches(&fname))
+                        }
+                    })
+            })
+    }
+
+    fn matches_artifact(&self, art: &Artifact, fs_tree: Option<&FsNode>, deep: bool) -> bool {
+        if !self
+            .size_filters
+            .iter()
+            .all(|(c, t)| c.check(art.size_bytes, *t))
+        {
+            return false;
+        }
+        for tf in &self.type_filters {
+            let ok = match tf {
+                TypeFilter::Cache => art.category == ArtifactCategory::Cache,
+                TypeFilter::Category(cat) => art.category == *cat,
+                TypeFilter::Dir => art.path.is_dir(),
+                TypeFilter::File => art.path.is_file(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if self.terms.is_empty() {
+            return true;
+        }
+        let path_lower = art.path.to_string_lossy().to_ascii_lowercase();
+        let cat_lower = art.category.label().to_ascii_lowercase();
+        let reason_lower = art.reason.to_ascii_lowercase();
+        if self
+            .terms
+            .iter()
+            .all(|m| m.matches(&path_lower) || m.matches(&cat_lower) || m.matches(&reason_lower))
+        {
+            return true;
+        }
+        if deep
+            && let Some(tree) = fs_tree
+            && let Some(node) = TuiState::lookup_fs_node(tree, &art.path)
+        {
+            return subtree_matches_all_terms(node, &self.terms);
+        }
+        false
+    }
+}
+
+fn subtree_matches_all_terms(node: &FsNode, terms: &[TextMatcher]) -> bool {
+    let mut stack: Vec<&FsNode> = node.children.iter().collect();
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 5_000 {
+            return false;
+        }
+        let path_lower = cur.path.to_string_lossy().to_ascii_lowercase();
+        if terms.iter().all(|m| m.matches(&path_lower)) {
+            return true;
+        }
+        if cur.is_dir {
+            for c in &cur.children {
+                stack.push(c);
+            }
+        }
+    }
+    false
+}
+
+fn parse_type_filter(kind: &str) -> Option<TypeFilter> {
+    match kind {
+        "dir" | "d" | "folder" => Some(TypeFilter::Dir),
+        "file" | "f" => Some(TypeFilter::File),
+        "cache" | "c" => Some(TypeFilter::Cache),
+        "link" | "symlink" | "l" => Some(TypeFilter::Symlink),
+        "orphan" | "orphans" => Some(TypeFilter::Orphan),
+        "pkg" | "installed" => Some(TypeFilter::Installed),
+        "config" => Some(TypeFilter::Category(ArtifactCategory::Config)),
+        "data" => Some(TypeFilter::Category(ArtifactCategory::Data)),
+        "sandbox" => Some(TypeFilter::Category(ArtifactCategory::Sandbox)),
+        "desktop" => Some(TypeFilter::Category(ArtifactCategory::Desktop)),
+        "systemd" => Some(TypeFilter::Category(ArtifactCategory::Systemd)),
+        "system" => Some(TypeFilter::Category(ArtifactCategory::System)),
+        "dotfile" => Some(TypeFilter::Category(ArtifactCategory::Dotfile)),
+        "binary" | "bin" => Some(TypeFilter::Category(ArtifactCategory::Binary)),
+        "pacman" | "apt" | "dnf" | "zypper" | "flatpak" | "snap" | "standalone" => {
+            Some(TypeFilter::Manager(kind.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn parse_size_filter(token_lower: &str) -> Option<(SizeCmp, u64)> {
+    let (cmp, rest) = if let Some(r) = token_lower.strip_prefix(">=") {
+        (SizeCmp::Ge, r)
+    } else if let Some(r) = token_lower.strip_prefix("<=") {
+        (SizeCmp::Le, r)
+    } else if let Some(r) = token_lower.strip_prefix('>') {
+        (SizeCmp::Gt, r)
+    } else {
+        let r = token_lower.strip_prefix('<')?;
+        (SizeCmp::Lt, r)
+    };
+    let mut num_end = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return None;
+    }
+    let val: f64 = rest[..num_end].parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let unit = rest[num_end..].trim();
+    let mult: f64 = match unit {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = val * mult;
+    let clamped = if bytes >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        bytes.round() as u64
+    };
+    Some((cmp, clamped))
+}
+
+fn glob_matches(pattern_lower: &str, text_lower: &str) -> bool {
+    let pat: Vec<char> = pattern_lower.chars().collect();
+    let txt: Vec<char> = text_lower.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn theme_label(theme: ThemeName) -> &'static str {
@@ -1652,13 +2528,55 @@ fn cycle_graph_mode(mode: GraphMode, forward: bool) -> GraphMode {
     )
 }
 
+fn is_preserved_toolchain_cache(path: &Path, paths: &SystemPaths) -> bool {
+    if path.parent() != Some(paths.cache_dir.as_path()) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "huggingface"
+            | "torch"
+            | "yay"
+            | "paru"
+            | "cargo"
+            | "rustup"
+            | "uv"
+            | "go-build"
+            | "pip"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "ccache"
+            | "bazel"
+    )
+}
+
 fn collect_cache_fs_nodes(
     node: &FsNode,
     size_mode: SizeMode,
+    paths: &SystemPaths,
     guard: &SafetyGuard,
     out: &mut Vec<PathBuf>,
     total: &mut u64,
 ) {
+    collect_cache_fs_nodes_inner(node, size_mode, paths, guard, true, out, total);
+}
+
+fn collect_cache_fs_nodes_inner(
+    node: &FsNode,
+    size_mode: SizeMode,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    is_root: bool,
+    out: &mut Vec<PathBuf>,
+    total: &mut u64,
+) {
+    if !is_root && is_preserved_toolchain_cache(&node.path, paths) {
+        return;
+    }
     if node.is_dir && node.is_cache && guard.check_deletable(&node.path).is_ok() {
         out.push(node.path.clone());
         let sz = match size_mode {
@@ -1669,7 +2587,7 @@ fn collect_cache_fs_nodes(
         return;
     }
     for c in &node.children {
-        collect_cache_fs_nodes(c, size_mode, guard, out, total);
+        collect_cache_fs_nodes_inner(c, size_mode, paths, guard, false, out, total);
     }
 }
 
@@ -2687,5 +3605,436 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn deep_find_searches_nested_subdirs_supports_filters_live_nav_and_dives_in() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        let root = paths.home.join("work");
+
+        let mut tree = sample_tree(&root);
+        // Inject a deeper directory inside `sub` plus a hidden nested dir `.secret/hidden-target.txt`
+        tree.children[1].children.push(FsNode {
+            name: "deep".into(),
+            path: root.join("sub/deep"),
+            apparent_size: 2048,
+            disk_usage: 2048,
+            item_count: 2,
+            mtime_secs: 450,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![FsNode {
+                name: "target.txt".into(),
+                path: root.join("sub/deep/target.txt"),
+                apparent_size: 2048,
+                disk_usage: 2048,
+                item_count: 1,
+                mtime_secs: 450,
+                is_dir: false,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: false,
+                read_error: false,
+                children: vec![],
+            }],
+        });
+        tree.children[2].children.push(FsNode {
+            name: "hidden-target.txt".into(),
+            path: root.join(".cache/hidden-target.txt"),
+            apparent_size: 4096,
+            disk_usage: 4096,
+            item_count: 1,
+            mtime_secs: 450,
+            is_dir: false,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![],
+        });
+
+        let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+        st.fs_scanning = false;
+        st.show_hidden = false;
+        st.fs_tree = Some(tree);
+
+        // From root, deep find locates sub/deep/target.txt and skips .cache/hidden-target.txt when show_hidden=false
+        st.handle_key(key(KeyCode::Char('f')), &guard);
+        for ch in "target".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert!(st.filter_deep);
+        let rows = st.visible_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            &rows[0],
+            DisplayRow::FsChild { name, path, .. }
+                if name == "sub/deep/target.txt" && path == &root.join("sub/deep/target.txt")
+        ));
+
+        // Info ('i') works on nested search results by committing query or pressing Esc? Test 'i' after Enter commits query!
+        st.handle_key(key(KeyCode::Enter), &guard); // commits search bar while staying filtered
+        assert!(!st.filter_active);
+        st.handle_key(key(KeyCode::Char('i')), &guard);
+        match st.popup {
+            Popup::Info(ref info) => {
+                assert_eq!(info.apparent_size, 2048);
+                assert_eq!(info.kind, "Regular File");
+            }
+            ref other => panic!("expected Popup::Info for nested file, got {other:?}"),
+        }
+        st.handle_key(key(KeyCode::Esc), &guard);
+
+        // Enter on nested file jumps into its parent directory (sub/deep), clears filter, and selects target.txt
+        st.handle_key(key(KeyCode::Enter), &guard);
+        assert_eq!(st.fs_trail, vec![root.join("sub"), root.join("sub/deep")]);
+        assert!(st.filter_query.is_empty());
+        let rows_after_jump = st.visible_rows();
+        assert!(matches!(
+            rows_after_jump.get(st.cursor),
+            Some(DisplayRow::FsChild { path, .. }) if path == &root.join("sub/deep/target.txt")
+        ));
+
+        // Go back to root, open search, test Ctrl+f toggles flat mode and Ctrl+w / Ctrl+u + Up/Down work live
+        st.handle_key(key(KeyCode::Esc), &guard);
+        st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(st.fs_trail.is_empty());
+
+        st.handle_key(key(KeyCode::Char('f')), &guard);
+        for ch in "*.txt >1k".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert_eq!(st.visible_row_count(), 1); // target.txt (2048 > 1k), excludes small.txt (512 <= 1k)
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &guard,
+        );
+        assert!(!st.filter_deep);
+        assert_eq!(st.visible_row_count(), 0); // flat mode only checks immediate children (small.txt is <= 1k)
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &guard,
+        );
+        assert!(st.filter_deep);
+
+        // Ctrl+w pops ">1k", exposing both target.txt (2048) and small.txt (500); Down moves cursor live while typing
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &guard,
+        );
+        assert_eq!(st.filter_query, "*.txt ");
+        assert_eq!(st.visible_row_count(), 2);
+        assert_eq!(st.cursor, 0);
+        st.handle_key(key(KeyCode::Down), &guard);
+        assert_eq!(st.cursor, 1);
+        st.handle_key(key(KeyCode::Up), &guard);
+        assert_eq!(st.cursor, 0);
+
+        // Ctrl+u clears query cleanly while keeping filter active, and type:dir filters directories
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &guard,
+        );
+        assert!(st.filter_query.is_empty());
+        assert!(st.filter_active);
+        for ch in "type:dir deep".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert_eq!(st.visible_row_count(), 1);
+        st.handle_key(key(KeyCode::Enter), &guard); // commit search
+        st.handle_key(key(KeyCode::Enter), &guard); // dive directly into nested `sub/deep` dir
+        assert_eq!(st.fs_trail, vec![root.join("sub"), root.join("sub/deep")]);
+    }
+
+    #[test]
+    fn root_scan_esc_climbs_to_slash_without_rescan_and_tilde_or_artifact_reuses_tree() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+
+        // Construct a mock `/` tree containing `/home/tester/work` and `/var/log/mytool`
+        let fs_root = PathBuf::from("/");
+        let home_dir = paths.home.clone();
+        let work_dir = home_dir.join("work");
+        let app_cfg = paths.config_dir.join("mytool");
+        std::fs::create_dir_all(&app_cfg).unwrap();
+
+        let tree = FsNode {
+            name: "/".into(),
+            path: fs_root.clone(),
+            apparent_size: 9000,
+            disk_usage: 9216,
+            item_count: 5,
+            mtime_secs: 100,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![FsNode {
+                name: "sandbox".into(),
+                path: dir.path().to_path_buf(),
+                apparent_size: 9000,
+                disk_usage: 9216,
+                item_count: 4,
+                mtime_secs: 100,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: false,
+                read_error: false,
+                children: vec![
+                    FsNode {
+                        name: "home".into(),
+                        path: home_dir.clone(),
+                        apparent_size: 5000,
+                        disk_usage: 5120,
+                        item_count: 2,
+                        mtime_secs: 100,
+                        is_dir: true,
+                        is_symlink: false,
+                        is_hidden: false,
+                        is_cache: false,
+                        read_error: false,
+                        children: vec![FsNode {
+                            name: "work".into(),
+                            path: work_dir.clone(),
+                            apparent_size: 5000,
+                            disk_usage: 5120,
+                            item_count: 1,
+                            mtime_secs: 100,
+                            is_dir: true,
+                            is_symlink: false,
+                            is_hidden: false,
+                            is_cache: false,
+                            read_error: false,
+                            children: vec![],
+                        }],
+                    },
+                    FsNode {
+                        name: "config".into(),
+                        path: paths.config_dir.clone(),
+                        apparent_size: 4000,
+                        disk_usage: 4096,
+                        item_count: 2,
+                        mtime_secs: 100,
+                        is_dir: true,
+                        is_symlink: false,
+                        is_hidden: false,
+                        is_cache: false,
+                        read_error: false,
+                        children: vec![FsNode {
+                            name: "mytool".into(),
+                            path: app_cfg.clone(),
+                            apparent_size: 4000,
+                            disk_usage: 4096,
+                            item_count: 1,
+                            mtime_secs: 100,
+                            is_dir: true,
+                            is_symlink: false,
+                            is_hidden: false,
+                            is_cache: false,
+                            read_error: false,
+                            children: vec![],
+                        }],
+                    },
+                ],
+            }],
+        };
+
+        let mut st = TuiState::new(fs_root.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.fs_tree = Some(tree);
+        assert!(st.navigate_to_fs_path(&work_dir));
+        assert_eq!(st.current_dir_path(), work_dir);
+
+        // Esc climbs up step-by-step all the way to `/` with zero TuiEffect::StartFsScan
+        while !st.fs_trail.is_empty() {
+            let eff = st.handle_key(key(KeyCode::Esc), &guard);
+            assert!(matches!(eff, TuiEffect::None));
+        }
+        assert_eq!(st.current_dir_path(), fs_root);
+        assert!(matches!(
+            st.handle_key(key(KeyCode::Esc), &guard),
+            TuiEffect::None
+        ));
+
+        // '~' jumps directly to home in the loaded '/' tree without rescanning
+        let tilde_eff = st.handle_key(key(KeyCode::Char('~')), &guard);
+        assert!(matches!(tilde_eff, TuiEffect::None));
+        assert_eq!(st.current_dir_path(), home_dir);
+
+        // Enter on AppArtifact dir reuses `fs_tree` cleanly and Esc returns to Apps
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::AppFootprint;
+        st.apps_loaded = true;
+        st.apps = vec![AppFootprint {
+            name: "mytool".into(),
+            manager: "pacman".into(),
+            is_orphan: false,
+            packages: vec![],
+            artifacts: vec![Artifact {
+                category: ArtifactCategory::Config,
+                path: app_cfg.clone(),
+                size_bytes: 4096,
+                reason: "cfg".into(),
+            }],
+            pkg_bytes: 0,
+            residual_bytes: 4096,
+            total_bytes: 4096,
+        }];
+        st.handle_key(key(KeyCode::Tab), &guard);
+        st.handle_key(key(KeyCode::Enter), &guard); // enter mytool
+        let art_row = st
+            .visible_rows()
+            .iter()
+            .position(|r| matches!(r, DisplayRow::AppArtifact { .. }))
+            .unwrap();
+        st.cursor = art_row;
+        let dive_eff = st.handle_key(key(KeyCode::Enter), &guard);
+        assert!(matches!(dive_eff, TuiEffect::None));
+        assert_eq!(st.active_tab, ViewTab::Files);
+        assert_eq!(st.current_dir_path(), app_cfg);
+        assert_eq!(st.scan_root, fs_root);
+        let back_eff = st.handle_key(key(KeyCode::Esc), &guard);
+        assert!(matches!(back_eff, TuiEffect::None));
+        assert_eq!(st.active_tab, ViewTab::Apps);
+    }
+
+    #[test]
+    fn apps_multi_mark_batch_purge_mimeapps_toggle_deep_scan_and_toolchain_cache_trim() {
+        use crate::pkgmanager::InstalledPackage;
+        use crate::scanner::references::ConfigReference;
+        use crate::scanner::{Artifact, ArtifactCategory};
+        use crate::ui::tui::scanner_bg::{AppFootprint, scan_fs_sync};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+
+        // Background fs_scanning=true while on ViewTab::Apps must NOT block Apps navigation/keys
+        let mut st = TuiState::new(PathBuf::from("/"), ViewTab::Apps, true, paths.clone());
+        st.fs_scanning = true;
+        st.apps_scanning = false;
+        st.apps_loaded = true;
+        st.apps = vec![
+            AppFootprint {
+                name: "alpha".into(),
+                manager: "pacman".into(),
+                is_orphan: false,
+                packages: vec![InstalledPackage {
+                    manager: "pacman",
+                    canonical_id: "alpha-bin".into(),
+                    display_name: "Alpha Player".into(),
+                    extra_identifiers: vec!["alpha-media".into()],
+                    uninstall_cmd: vec![],
+                    standalone_paths: vec![],
+                    installed_size_bytes: 100,
+                }],
+                artifacts: vec![Artifact {
+                    category: ArtifactCategory::Config,
+                    path: paths.config_dir.join("alpha"),
+                    size_bytes: 50,
+                    reason: "cfg".into(),
+                }],
+                pkg_bytes: 100,
+                residual_bytes: 50,
+                total_bytes: 150,
+            },
+            AppFootprint {
+                name: "beta".into(),
+                manager: "flatpak".into(),
+                is_orphan: false,
+                packages: vec![],
+                artifacts: vec![],
+                pkg_bytes: 200,
+                residual_bytes: 0,
+                total_bytes: 200,
+            },
+        ];
+
+        // Richer Apps search matches extra_identifiers + display_name + type:filter
+        st.handle_key(key(KeyCode::Char('f')), &guard);
+        for ch in "alpha-media".chars() {
+            st.handle_key(key(KeyCode::Char(ch)), &guard);
+        }
+        assert_eq!(st.visible_row_count(), 1);
+        st.handle_key(key(KeyCode::Esc), &guard);
+
+        // Space marks multiple apps and 'd' opens ConfirmPurgeBatch
+        st.handle_key(key(KeyCode::Char(' ')), &guard);
+        assert_eq!(st.cursor, 1);
+        st.handle_key(key(KeyCode::Char(' ')), &guard);
+        assert_eq!(st.marked_apps.len(), 2);
+        st.handle_key(key(KeyCode::Char('d')), &guard);
+        match st.popup {
+            Popup::ConfirmPurgeBatch { ref apps, .. } => assert_eq!(apps.len(), 2),
+            ref other => panic!("expected ConfirmPurgeBatch, got {other:?}"),
+        }
+        st.handle_key(key(KeyCode::Esc), &guard);
+
+        // ConfirmPurgeApp 'r' toggles clean_mimeapps when mimeapps reference is present
+        st.popup = Popup::ConfirmPurgeApp {
+            app: st.apps[0].clone(),
+            confirm_yes: false,
+            purge_native: true,
+            running_procs: vec![],
+            stop_running: false,
+            references: vec![ConfigReference {
+                path: paths.config_dir.join("mimeapps.list"),
+                line_number: 3,
+                line_preview: "text/plain=alpha.desktop".into(),
+                is_mimeapps: true,
+            }],
+            required_by: vec!["meta-pkg".into()],
+            removal_preview: vec!["alpha-bin (100 B)".into()],
+            clean_mimeapps: false,
+            scroll: 0,
+        };
+        st.handle_key(key(KeyCode::Char('r')), &guard);
+        match st.popup {
+            Popup::ConfirmPurgeApp { clean_mimeapps, .. } => assert!(clean_mimeapps),
+            _ => unreachable!(),
+        }
+        st.handle_key(key(KeyCode::Esc), &guard);
+
+        // SettingItem::DeepScan toggles deep_scan and emits StartAppsScan when on Apps
+        st.handle_key(key(KeyCode::Char('z')), &guard);
+        let deep_idx = SETTING_ITEMS
+            .iter()
+            .position(|item| *item == SettingItem::DeepScan)
+            .unwrap();
+        st.popup = Popup::Settings { cursor: deep_idx };
+        let eff = st.handle_key(key(KeyCode::Char(' ')), &guard);
+        assert!(st.deep_scan);
+        assert!(matches!(eff, TuiEffect::StartAppsScan));
+        st.popup = Popup::None;
+
+        // T (Trim Cache) preserves huggingface/yay/torch caches while still targeting mesa cache
+        std::fs::create_dir_all(paths.cache_dir.join("mesa")).unwrap();
+        std::fs::write(paths.cache_dir.join("mesa/shader.bin"), b"123").unwrap();
+        std::fs::create_dir_all(paths.cache_dir.join("huggingface/hub")).unwrap();
+        std::fs::write(paths.cache_dir.join("huggingface/hub/weights.bin"), b"456").unwrap();
+        std::fs::create_dir_all(paths.cache_dir.join("yay/pkg")).unwrap();
+        std::fs::write(paths.cache_dir.join("yay/pkg/a.zst"), b"789").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let cache_tree = scan_fs_sync(&paths.home, &paths, &cancel, &mut |_| {}).unwrap();
+        st.active_tab = ViewTab::Files;
+        st.fs_scanning = false;
+        st.fs_tree = Some(cache_tree);
+        st.handle_key(key(KeyCode::Char('T')), &guard);
+        match st.popup {
+            Popup::ConfirmDelete { ref targets, .. } => {
+                assert_eq!(targets, &vec![paths.cache_dir.join("mesa")]);
+            }
+            ref other => panic!("expected ConfirmDelete for mesa only, got {other:?}"),
+        }
     }
 }
