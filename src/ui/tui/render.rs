@@ -7,6 +7,8 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use crate::backup::backup_storage_summary;
 use crate::config::ThemeName;
 use crate::disktree::size::{format_bytes, format_unix_timestamp};
+use crate::process::RunningProcess;
+use crate::scanner::references::ConfigReference;
 use crate::scanner::reverse::format_owners_summary;
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{
@@ -80,6 +82,8 @@ impl TuiTheme {
 
 fn footer_height_for_width(area_width: u16) -> u16 {
     if area_width < 56 {
+        7
+    } else if area_width < 77 {
         6
     } else if area_width < 88 {
         5
@@ -168,7 +172,10 @@ fn draw_header(
         Style::default().fg(Color::White)
     };
     let backup_flag = if state.auto_backup { "ON" } else { "OFF" };
-    let bg_fs_note = if state.fs_scanning && state.active_tab == ViewTab::Apps {
+    let bg_fs_note = if state.active_screen.is_none()
+        && state.fs_scanning
+        && state.active_tab == ViewTab::Apps
+    {
         " | Indexing /..."
     } else {
         ""
@@ -230,7 +237,9 @@ fn draw_breadcrumb(
             },
         },
     };
-    let show_deep = state.active_screen.is_none() && state.filter_deep;
+    let show_deep = state.active_screen.is_none()
+        && (state.active_tab == ViewTab::Files || state.selected_app_name.is_some())
+        && state.filter_deep;
     let cursor_extra = usize::from(state.filter_active);
     let deep_extra = if show_deep { 7 } else { 0 };
     let max_query_chars = (area.width as usize).saturating_sub(18 + cursor_extra + deep_extra);
@@ -680,18 +689,39 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
         }
         _ => state.marked.len(),
     };
-    let line1 = Line::from(vec![Span::styled(
-        format!(
-            " {total_label}: {}  Apparent: {}  Items: {}  Marked: {}",
-            format_bytes(state.current_total_bytes()),
-            format_bytes(state.current_apparent_bytes()),
-            state.current_item_count(),
-            marked_count
-        ),
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    )]);
+    let mut lines = Vec::new();
+    let accent_bold = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    if area.width < 77 {
+        lines.push(Line::styled(
+            format!(
+                " {total_label}: {}  Apparent: {}",
+                format_bytes(state.current_total_bytes()),
+                format_bytes(state.current_apparent_bytes()),
+            ),
+            accent_bold,
+        ));
+        lines.push(Line::styled(
+            format!(
+                " Items: {}  Marked: {}",
+                state.current_item_count(),
+                marked_count
+            ),
+            accent_bold,
+        ));
+    } else {
+        lines.push(Line::from(vec![Span::styled(
+            format!(
+                " {total_label}: {}  Apparent: {}  Items: {}  Marked: {}",
+                format_bytes(state.current_total_bytes()),
+                format_bytes(state.current_apparent_bytes()),
+                state.current_item_count(),
+                marked_count
+            ),
+            accent_bold,
+        )]));
+    }
     let tab_hint = if state.active_screen.is_some() {
         match state.active_tab {
             ViewTab::Apps => "[Tab] Apps",
@@ -718,7 +748,6 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiT
     };
     let tools_line =
         format!(" {tab_hint} [^h] Health [^r] Restore [^t] Trash [z] Settings [?] Help [q] Quit");
-    let mut lines = vec![line1];
     if area.width < 88 {
         if let Some((part1, part2)) = action_line_1
             .split_once(" [d] ")
@@ -878,6 +907,86 @@ fn wrapped_popup_rect(width: u16, lines: &[Line<'_>], min_h: u16, area: Rect) ->
     let max_h = area.height.saturating_sub(2).max(1);
     let popup_h = (wrapped_rows as u16 + 2).clamp(min_h.min(max_h), max_h);
     centered_rect(width, popup_h, area)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_purge_safety_lines(
+    lines: &mut Vec<Line<'_>>,
+    theme: &TuiTheme,
+    purge_native: bool,
+    required_by: &[String],
+    removal_preview: &[String],
+    backup_str: &str,
+    running_procs: &[RunningProcess],
+    stop_running: bool,
+    references: &[ConfigReference],
+    clean_mimeapps: bool,
+) {
+    if purge_native && !required_by.is_empty() {
+        lines.push(Line::styled(
+            format!("WARNING Required By: {}", required_by.join(", ")),
+            Style::default()
+                .fg(theme.danger)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if purge_native && !removal_preview.is_empty() {
+        let preview = removal_preview.iter().take(4).cloned().collect::<Vec<_>>();
+        let more = if removal_preview.len() > 4 {
+            format!(" (+{} more)", removal_preview.len() - 4)
+        } else {
+            String::new()
+        };
+        lines.push(Line::styled(
+            format!("Pkg removal preview: {}{}", preview.join(", "), more),
+            Style::default().fg(theme.warn),
+        ));
+    }
+    lines.push(Line::from(format!(
+        "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
+    )));
+    if !running_procs.is_empty() {
+        let stop_str = if stop_running {
+            "ON (SIGTERM after backup)"
+        } else {
+            "OFF (leave running)"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Running processes ({}): stop = {stop_str} (press 'k' to toggle)",
+                running_procs.len()
+            ),
+            Style::default().fg(theme.warn),
+        )));
+        for proc_info in running_procs.iter().take(2) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  PID {} ({}) {}",
+                    proc_info.pid, proc_info.comm, proc_info.cmdline
+                ),
+                Style::default().fg(theme.dim),
+            )));
+        }
+        if running_procs.len() > 2 {
+            lines.push(Line::from(Span::styled(
+                format!("  ... +{} more process(es)", running_procs.len() - 2),
+                Style::default().fg(theme.dim),
+            )));
+        }
+    }
+    let mime_count = references.iter().filter(|r| r.is_mimeapps).count();
+    if mime_count > 0 {
+        let mime_str = if clean_mimeapps { "ON" } else { "OFF" };
+        lines.push(Line::from(format!(
+            "Clean mimeapps.list handlers ({mime_count}): {mime_str} (press 'r' to toggle)"
+        )));
+    }
+    let manual_count = references.len().saturating_sub(mime_count);
+    if manual_count > 0 {
+        lines.push(Line::from(format!(
+            "User config refs: {manual_count} found (listed after purge)"
+        )));
+    }
 }
 
 fn draw_popup(
@@ -1274,6 +1383,7 @@ fn draw_popup(
         }
         Popup::ConfirmRestore {
             summary,
+            collisions,
             confirm_yes,
         } => {
             let mut lines = vec![
@@ -1288,18 +1398,48 @@ fn draw_popup(
                     Style::default().fg(theme.dim),
                 ),
             ];
+            if !collisions.is_empty() {
+                lines.push(Line::styled(
+                    format!(
+                        "WARNING Overwriting {} existing destination(s):",
+                        collisions.len()
+                    ),
+                    Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+                ));
+                for c in collisions.iter().take(4) {
+                    lines.push(Line::styled(
+                        format!("  EXISTS: {}", state.paths.display_path(c)),
+                        Style::default().fg(theme.dim),
+                    ));
+                }
+                if collisions.len() > 4 {
+                    lines.push(Line::styled(
+                        format!("  ... +{} more collision(s)", collisions.len() - 4),
+                        Style::default().fg(theme.dim),
+                    ));
+                }
+            }
+            let title = if collisions.is_empty() {
+                " [ Yes (restore) ] "
+            } else {
+                " [ Yes, Overwrite & Restore ] "
+            };
             render_confirm_popup(
                 frame,
                 area,
                 theme,
                 is_plain,
                 " Restore Rollback Archive ",
-                theme.accent,
+                if collisions.is_empty() {
+                    theme.accent
+                } else {
+                    theme.warn
+                },
                 &mut lines,
                 &[],
                 0,
                 *confirm_yes,
-                " [ Yes (restore) ] ",
+                title,
             );
         }
         Popup::ConfirmDeleteBackups {
@@ -1515,71 +1655,18 @@ fn draw_popup(
                     ));
                 }
             }
-            if *purge_native && !required_by.is_empty() {
-                lines.push(Line::styled(
-                    format!("WARNING Required By: {}", required_by.join(", ")),
-                    Style::default()
-                        .fg(theme.danger)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            if *purge_native && !removal_preview.is_empty() {
-                let preview = removal_preview.iter().take(4).cloned().collect::<Vec<_>>();
-                let more = if removal_preview.len() > 4 {
-                    format!(" (+{} more)", removal_preview.len() - 4)
-                } else {
-                    String::new()
-                };
-                lines.push(Line::styled(
-                    format!("Pkg removal preview: {}{}", preview.join(", "), more),
-                    Style::default().fg(theme.warn),
-                ));
-            }
-            lines.push(Line::from(format!(
-                "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
-            )));
-            if !running_procs.is_empty() {
-                let stop_str = if *stop_running {
-                    "ON (SIGTERM before purge)"
-                } else {
-                    "OFF (leave running)"
-                };
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "Running processes ({}): stop = {stop_str} (press 'k' to toggle)",
-                        running_procs.len()
-                    ),
-                    Style::default().fg(theme.warn),
-                )));
-                for proc_info in running_procs.iter().take(2) {
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "  PID {} ({}) {}",
-                            proc_info.pid, proc_info.comm, proc_info.cmdline
-                        ),
-                        Style::default().fg(theme.dim),
-                    )));
-                }
-                if running_procs.len() > 2 {
-                    lines.push(Line::from(Span::styled(
-                        format!("  ... +{} more process(es)", running_procs.len() - 2),
-                        Style::default().fg(theme.dim),
-                    )));
-                }
-            }
-            let mime_count = references.iter().filter(|r| r.is_mimeapps).count();
-            if mime_count > 0 {
-                let mime_str = if *clean_mimeapps { "ON" } else { "OFF" };
-                lines.push(Line::from(format!(
-                    "Clean mimeapps.list handlers ({mime_count}): {mime_str} (press 'r' to toggle)"
-                )));
-            }
-            let manual_count = references.len().saturating_sub(mime_count);
-            if manual_count > 0 {
-                lines.push(Line::from(format!(
-                    "User config refs: {manual_count} found (listed after purge)"
-                )));
-            }
+            push_purge_safety_lines(
+                &mut lines,
+                theme,
+                *purge_native,
+                required_by,
+                removal_preview,
+                backup_str,
+                running_procs,
+                *stop_running,
+                references,
+                *clean_mimeapps,
+            );
             let confirm_label = if has_non_standalone && !*purge_native {
                 " [ Yes, Clean Files ] "
             } else if has_non_standalone {
@@ -1608,6 +1695,12 @@ fn draw_popup(
             apps,
             confirm_yes,
             purge_native,
+            running_procs,
+            stop_running,
+            references,
+            required_by,
+            removal_preview,
+            clean_mimeapps,
             scroll,
         } => {
             let has_non_standalone = apps
@@ -1653,7 +1746,7 @@ fn draw_popup(
             if apps.len() > MAX_APPS {
                 lines.push(Line::styled(
                     format!(
-                        "  ... showing {}..{} of {} (↑↓/jk scroll)",
+                        "  ... showing {}..{} of {} (↑↓/PgUpDn scroll)",
                         start + 1,
                         end,
                         apps.len()
@@ -1671,9 +1764,18 @@ fn draw_popup(
                     "Uninstall native/sandbox packages: {mode} (press 'm' to toggle)"
                 )));
             }
-            lines.push(Line::from(format!(
-                "Rollback .tar.gz backup: {backup_str} (press 'b' to toggle)"
-            )));
+            push_purge_safety_lines(
+                &mut lines,
+                theme,
+                *purge_native,
+                required_by,
+                removal_preview,
+                backup_str,
+                running_procs,
+                *stop_running,
+                references,
+                *clean_mimeapps,
+            );
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
                 Span::raw("   "),
@@ -2498,12 +2600,19 @@ mod tests {
         st.popup = Popup::ConfirmPurgeBatch {
             apps: vec![alpha],
             confirm_yes: false,
-            purge_native: false,
+            purge_native: true,
+            running_procs: vec![],
+            stop_running: false,
+            references: vec![],
+            required_by: vec!["batch-meta".into()],
+            removal_preview: vec![],
+            clean_mimeapps: false,
             scroll: 0,
         };
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let out = format!("{:?}", term.backend().buffer());
         assert!(out.contains("Batch Purge 1 Applications"));
+        assert!(out.contains("Required By: batch-meta"));
 
         st.popup = Popup::Settings { cursor: 9 };
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
@@ -2683,10 +2792,13 @@ mod tests {
 
         st.popup = Popup::ConfirmRestore {
             summary: summary.clone(),
+            collisions: vec![st.paths.config_dir.join("mimeapps.list")],
             confirm_yes: false,
         };
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
-        assert!(format!("{:?}", term.backend().buffer()).contains("Restore Rollback Archive"));
+        let restore_out = format!("{:?}", term.backend().buffer());
+        assert!(restore_out.contains("Restore Rollback Archive"));
+        assert!(restore_out.contains("Overwriting 1 existing destination(s)"));
 
         st.popup = Popup::BackupManifest {
             summary: summary.clone(),
@@ -2942,5 +3054,82 @@ mod tests {
             .map(|x| term.backend().buffer()[(x, 1)].symbol())
             .collect();
         assert!(!trash_hdr.contains("[deep]"));
+    }
+
+    #[test]
+    fn narrow_60col_footer_keeps_all_lines_and_tool_screen_hides_indexing() {
+        use crate::ui::tui::scanner_bg::FsNode;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // Multi-width visible_list_height verification
+        let h56 = visible_list_height(56, 24);
+        let h65 = visible_list_height(65, 24);
+        let h80 = visible_list_height(80, 24);
+        let h130 = visible_list_height(130, 24);
+        assert!(h56 <= h80 && h65 <= h80 && h80 < h130);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = crate::paths::SystemPaths::from_root(dir.path());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+        st.apps_scanning = false;
+        st.fs_scanning = true;
+        st.active_screen = Some(ToolScreen::Health);
+        st.health_scanning = false;
+
+        let pal = Palette::new(ThemeName::Plain);
+        let mut ls = ListState::default();
+
+        // ToolScreen header must not show Apps-tab `| Indexing /...` cue
+        let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term80.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let tool_hdr: String = (0..80)
+            .map(|x| term80.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            !tool_hdr.contains("Indexing"),
+            "ToolScreen header must suppress Indexing cue: {tool_hdr}"
+        );
+
+        // Top-level Apps tab must not render `[deep]` badge even if filter_deep toggled somehow
+        st.active_screen = None;
+        st.filter_deep = true;
+        term80.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let apps_bc: String = (0..80)
+            .map(|x| term80.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(
+            !apps_bc.contains("[deep]"),
+            "top-level Apps breadcrumb must not render [deep]: {apps_bc}"
+        );
+
+        // Extreme narrow 60x24 width with multi-hundred-GiB totals must render entire footer including [q] Quit
+        st.active_tab = ViewTab::Files;
+        st.fs_scanning = false;
+        st.filter_deep = false;
+        st.set_fs_tree(FsNode {
+            name: "home".into(),
+            path: paths.home.clone(),
+            apparent_size: 915 * 1024 * 1024 * 1024,
+            disk_usage: 842 * 1024 * 1024 * 1024,
+            item_count: 1_234_567,
+            mtime_secs: 0,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![],
+        });
+        for w in [56u16, 60, 66] {
+            let mut narrow_term = Terminal::new(TestBackend::new(w, 24)).unwrap();
+            narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+            let buf_text = format!("{:?}", narrow_term.backend().buffer());
+            assert!(
+                buf_text.contains("[q] Quit"),
+                "width {w} clipped footer `[q] Quit`: {buf_text}"
+            );
+            assert!(buf_text.contains("Items:"));
+        }
     }
 }

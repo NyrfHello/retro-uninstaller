@@ -2,19 +2,26 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use crate::backup::{self, BackupOutcome};
-use crate::commands::{AppContext, execute_removal_plan};
+use crate::commands::{
+    AppContext, perform_backup_if_enabled, remove_selected_paths, render_artifacts_and_tree,
+    select_artifacts,
+};
+use crate::disktree::size::format_bytes;
 use crate::error::Result;
 use crate::pkgmanager::pacman;
 use crate::pkgmanager::standalone::find_path_executables;
 use crate::pkgmanager::{
     InstalledPackage, find_matching_packages, preview_removal_targets, uninstall_via_manager,
 };
-use crate::process::{find_running_processes, is_direct_process_match, stop_processes};
+use crate::process::{
+    RunningProcess, find_running_processes, is_direct_process_match, stop_processes,
+};
 use crate::safety::SafetyGuard;
 use crate::scanner::references::{
     ConfigReference, clean_mimeapps_references, scan_config_references,
 };
-use crate::scanner::{ScanQuery, scan_package_residuals};
+use crate::scanner::{Artifact, ScanQuery, scan_package_residuals};
+use std::path::PathBuf;
 
 pub fn execute<R: BufRead, W: Write>(
     pkg: &str,
@@ -62,11 +69,28 @@ pub fn execute<R: BufRead, W: Write>(
     }
     ctx.printer.separator()?;
 
-    // Layer 2: Check / stop running processes before touching files or packages
-    handle_running_processes(&scan_query.terms, ctx)?;
+    // Layer 2: Detect running processes up front (deferred SIGTERM until confirmed & backed up)
+    let direct_procs = detect_and_report_running_processes(&scan_query.terms, ctx)?;
+    let mut stop_attempted = false;
 
-    // Layer 3: Native package removal (with dependency & orphan preview)
-    run_native_uninstall_phase(query_str, skip_native, &installed, ctx)?;
+    // Layer 3: Native package removal (backup standalone + residuals cleanly BEFORE stopping/uninstalling)
+    let pre_residuals =
+        if !ctx.opts.dry_run && !direct_procs.is_empty() && !skip_native && !installed.is_empty() {
+            scan_package_residuals(&scan_query, ctx.paths, ctx.config, ctx.guard, ctx.opts.deep)?
+                .artifacts
+        } else {
+            Vec::new()
+        };
+    let mut residuals_backed_up = run_native_uninstall_phase(
+        query_str,
+        skip_native,
+        &installed,
+        &pre_residuals,
+        &direct_procs,
+        &scan_query.terms,
+        &mut stop_attempted,
+        ctx,
+    )?;
 
     // Layer 4 & Layer 5 (Part A): XDG, AUR caches, fish completions, desktop & autostart scan
     ctx.printer
@@ -83,13 +107,45 @@ pub fn execute<R: BufRead, W: Write>(
         }
     }
 
-    execute_removal_plan(
-        query_str,
-        &scan_result.artifacts,
-        &format!("No leftover residual files found for '{query_str}'."),
-        ctx.should_backup(),
-        ctx,
-    )?;
+    if scan_result.artifacts.is_empty() {
+        ctx.printer.info(&format!(
+            "No leftover residual files found for '{query_str}'."
+        ))?;
+    } else {
+        ctx.printer.warn(&format!(
+            "Found {} leftover path(s) related to '{query_str}':",
+            scan_result.artifacts.len()
+        ))?;
+        let total_bytes = render_artifacts_and_tree(query_str, &scan_result.artifacts, ctx)?;
+        if ctx.opts.dry_run {
+            ctx.printer
+                .info("[DRY RUN] Simulation complete. No files were deleted.")?;
+        } else {
+            let total_human = format_bytes(total_bytes);
+            let selected = select_artifacts(&scan_result.artifacts, &total_human, ctx)?;
+            if selected.is_empty() {
+                ctx.printer.warn("Aborted. No files were modified.")?;
+            } else {
+                let need_backup = ctx.should_backup() && !residuals_backed_up;
+                perform_backup_if_enabled(query_str, &selected, need_backup, ctx)?;
+                if !stop_attempted && !direct_procs.is_empty() {
+                    stop_running_processes_after_backup(
+                        &direct_procs,
+                        &scan_query.terms,
+                        &mut stop_attempted,
+                        ctx,
+                    )?;
+                }
+                let reclaimed = remove_selected_paths(&selected, ctx)?;
+                residuals_backed_up = true;
+                ctx.printer.success(&format!(
+                    "Complete! Reclaimed {} of disk space. System is clean.",
+                    format_bytes(reclaimed)
+                ))?;
+            }
+        }
+    }
+    let _ = residuals_backed_up;
 
     // Layer 5 (Part B): Audit mimeapps.list handlers and shell/WM dotfile references
     let initial_refs = scan_config_references(&scan_query, ctx.paths);
@@ -103,13 +159,13 @@ pub fn execute<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn handle_running_processes<R: BufRead, W: Write>(
+fn detect_and_report_running_processes<R: BufRead, W: Write>(
     terms: &[String],
     ctx: &mut AppContext<'_, R, W>,
-) -> Result<()> {
+) -> Result<Vec<RunningProcess>> {
     let running = find_running_processes(terms, ctx.runner);
     if running.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let direct: Vec<_> = running
@@ -141,17 +197,26 @@ fn handle_running_processes<R: BufRead, W: Write>(
         ))?;
     }
 
-    if direct.is_empty() {
-        return Ok(());
-    }
-
-    if ctx.opts.dry_run {
+    if !direct.is_empty() && ctx.opts.dry_run {
         ctx.printer.info(&format!(
             "[DRY RUN] Would offer to terminate {} running process(es) before removing files.",
             direct.len()
         ))?;
+    }
+
+    Ok(direct)
+}
+
+fn stop_running_processes_after_backup<R: BufRead, W: Write>(
+    direct: &[RunningProcess],
+    terms: &[String],
+    stop_attempted: &mut bool,
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<()> {
+    if direct.is_empty() || ctx.opts.dry_run || *stop_attempted {
         return Ok(());
     }
+    *stop_attempted = true;
 
     let confirm_stop = if ctx.should_confirm() {
         let palette = *ctx.printer.palette();
@@ -170,7 +235,7 @@ fn handle_running_processes<R: BufRead, W: Write>(
     };
 
     if confirm_stop {
-        let stopped = stop_processes(&direct, terms, ctx.runner)?;
+        let stopped = stop_processes(direct, terms, ctx.runner)?;
         if !stopped.is_empty() {
             std::thread::sleep(Duration::from_millis(150));
             ctx.printer.substep(&format!(
@@ -187,22 +252,28 @@ fn handle_running_processes<R: BufRead, W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_native_uninstall_phase<R: BufRead, W: Write>(
     query_str: &str,
     skip_native: bool,
     installed: &[InstalledPackage],
+    pre_residuals: &[Artifact],
+    direct_procs: &[RunningProcess],
+    proc_terms: &[String],
+    stop_attempted: &mut bool,
     ctx: &mut AppContext<'_, R, W>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut residuals_backed_up = false;
     ctx.printer.phase(1, "Native Uninstallation")?;
     if skip_native {
         ctx.printer
             .substep("Skipped native package manager uninstall (--skip-native)")?;
-        return Ok(());
+        return Ok(false);
     }
     if installed.is_empty() {
         ctx.printer
             .substep("No active native package found; scanning for leftover residuals.")?;
-        return Ok(());
+        return Ok(false);
     }
 
     for pkg_entry in installed {
@@ -251,20 +322,35 @@ fn run_native_uninstall_phase<R: BufRead, W: Write>(
             )?
         };
         if confirm_native {
-            if !ctx.opts.dry_run && !pkg_entry.standalone_paths.is_empty() && ctx.should_backup() {
-                match backup::create_backup_checked(
-                    &format!("{query_str}-standalone"),
-                    &pkg_entry.standalone_paths,
-                    ctx.paths,
-                )? {
-                    BackupOutcome::Created(archive) => {
+            if !ctx.opts.dry_run && ctx.should_backup() {
+                if !pkg_entry.standalone_paths.is_empty()
+                    && let BackupOutcome::Created(archive) = backup::create_backup_checked(
+                        &format!("{query_str}-standalone"),
+                        &pkg_entry.standalone_paths,
+                        ctx.paths,
+                    )?
+                {
+                    ctx.printer.plus(&format!(
+                        "Creating safety rollback point in {}",
+                        ctx.paths.display_path(&archive)
+                    ))?;
+                }
+                if !residuals_backed_up && !pre_residuals.is_empty() {
+                    let pre_paths: Vec<PathBuf> =
+                        pre_residuals.iter().map(|a| a.path.clone()).collect();
+                    if let BackupOutcome::Created(archive) =
+                        backup::create_backup_checked(query_str, &pre_paths, ctx.paths)?
+                    {
                         ctx.printer.plus(&format!(
                             "Creating safety rollback point in {}",
                             ctx.paths.display_path(&archive)
                         ))?;
                     }
-                    BackupOutcome::SkippedSelfContained => {}
+                    residuals_backed_up = true;
                 }
+            }
+            if !ctx.opts.dry_run && !direct_procs.is_empty() {
+                stop_running_processes_after_backup(direct_procs, proc_terms, stop_attempted, ctx)?;
             }
             let status_msg =
                 uninstall_via_manager(pkg_entry, ctx.runner, ctx.guard, ctx.opts.dry_run)?;
@@ -276,7 +362,7 @@ fn run_native_uninstall_phase<R: BufRead, W: Write>(
             ))?;
         }
     }
-    Ok(())
+    Ok(residuals_backed_up)
 }
 
 fn handle_config_references<R: BufRead, W: Write>(
@@ -574,5 +660,64 @@ mod tests {
         assert!(text.contains("Would clean 1 handler entry/entries"));
         assert!(runner.kill_calls.lock().unwrap().is_empty());
         assert!(runner.interactive_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn purge_does_not_kill_processes_when_user_declines_purge() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+        std::fs::create_dir_all(paths.config_dir.join("lutris")).unwrap();
+        std::fs::write(paths.config_dir.join("lutris/cfg.ini"), b"keep").unwrap();
+
+        let runner = FakePurgeRunner::new(vec!["pacman", "pgrep", "kill"])
+            .with_cmd(
+                "pacman",
+                &["-Qi", "lutris"],
+                0,
+                "Name : lutris\nInstalled Size : 10 MiB\n",
+            )
+            .with_cmd("pacman", &["-Qlq", "lutris"], 0, "/usr/bin/lutris\n")
+            .with_cmd(
+                "pgrep",
+                &["-fa", "-i", "--", "lutris"],
+                0,
+                "8123 /usr/bin/lutris\n",
+            );
+
+        let opts = GlobalOpts {
+            yes: false,
+            backup: true,
+            ..GlobalOpts::default()
+        };
+        // Block backup creation by placing a regular file where backup_dir lives!
+        let mut opts_yes = opts.clone();
+        opts_yes.yes = true;
+        // Block backup creation by placing a regular file where backup_dir lives!
+        std::fs::create_dir_all(paths.cache_dir.join("retro-uninstaller")).unwrap();
+        std::fs::write(
+            paths.cache_dir.join("retro-uninstaller/backups"),
+            b"not-a-dir",
+        )
+        .unwrap();
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::new();
+        let mut ctx = AppContext {
+            paths: &paths,
+            config: &cfg,
+            opts: &opts_yes,
+            guard: &guard,
+            runner: &runner,
+            printer: Printer::new(&mut output, Palette::new(ThemeName::Plain)),
+            reader: &mut input,
+        };
+
+        let _ = execute("lutris", true, &mut ctx);
+        assert!(
+            runner.kill_calls.lock().unwrap().is_empty(),
+            "SIGTERM must not fire when backup fails: {:?}",
+            runner.kill_calls.lock().unwrap()
+        );
     }
 }

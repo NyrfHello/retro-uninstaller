@@ -4,7 +4,7 @@ use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
     BatchPkgInfo, CommandRunner, InstalledPackage, PackageManager, execute_uninstall_cmd,
-    extract_identifiers_from_filelist, maybe_sudo,
+    extract_identifiers_from_filelist, extract_opt_bundle_rel, maybe_sudo, record_filelist_path,
 };
 use crate::safety::SafetyGuard;
 
@@ -74,37 +74,43 @@ impl PackageManager for AptManager {
         })
     }
 
-    fn list_installed_names(
+    fn list_installed_names(&self, runner: &dyn CommandRunner, paths: &SystemPaths) -> Vec<String> {
+        self.list_installed_names_checked(runner, paths)
+            .unwrap_or_default()
+    }
+
+    fn list_installed_names_checked(
         &self,
         runner: &dyn CommandRunner,
         _paths: &SystemPaths,
-    ) -> Vec<String> {
-        runner
+    ) -> Option<Vec<String>> {
+        let out = runner
             .run(
                 "dpkg-query",
                 &["-W", "-f=${db:Status-Status}\\t${Package}\\n"],
             )
-            .ok()
-            .filter(|o| o.status_code == 0)
-            .map(|o| {
-                let mut seen = HashSet::new();
-                o.stdout
-                    .lines()
-                    .filter_map(|line| {
-                        let (status, pkg) = line.split_once('\t')?;
-                        let trimmed = pkg.trim();
-                        if status.trim() == "installed"
-                            && !trimmed.is_empty()
-                            && seen.insert(trimmed.to_string())
-                        {
-                            Some(trimmed.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .ok()?;
+        if out.status_code != 0 {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        Some(
+            out.stdout
+                .lines()
+                .filter_map(|line| {
+                    let (status, pkg) = line.split_once('\t')?;
+                    let trimmed = pkg.trim();
+                    if status.trim() == "installed"
+                        && !trimmed.is_empty()
+                        && seen.insert(trimmed.to_string())
+                    {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )
     }
 
     fn list_orphans(&self, runner: &dyn CommandRunner) -> Vec<String> {
@@ -135,7 +141,10 @@ impl PackageManager for AptManager {
     }
 }
 
-pub(crate) fn list_batch_packages(runner: &dyn CommandRunner) -> Option<Vec<BatchPkgInfo>> {
+pub(crate) fn list_batch_packages(
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+) -> Option<Vec<BatchPkgInfo>> {
     let out = runner
         .run(
             "dpkg-query",
@@ -208,9 +217,80 @@ pub(crate) fn list_batch_packages(runner: &dyn CommandRunner) -> Option<Vec<Batc
                 explicit: is_explicit,
                 extra_identifiers: Vec::new(),
                 desktop_stems: Vec::new(),
+                opt_paths: Vec::new(),
             });
         }
     }
+
+    if !pkgs.is_empty() {
+        let mut extra_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        let mut desktop_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        let mut opt_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+
+        // Fast pure-Rust read of installed dpkg .list manifests when present
+        let info_dir = paths.system_var.join("lib/dpkg/info");
+        if let Ok(entries) = std::fs::read_dir(&info_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("list") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let pkg_name = stem.split(':').next().unwrap_or(stem);
+                if let Some(&idx) = idx_by_name.get(pkg_name)
+                    && let Ok(content) = std::fs::read_to_string(&p)
+                {
+                    for line in content.lines() {
+                        let t = line.trim();
+                        record_filelist_path(t, &mut extra_sets[idx], Some(&mut desktop_sets[idx]));
+                        if let Some(opt_rel) = extract_opt_bundle_rel(t) {
+                            opt_sets[idx].insert(opt_rel);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Targeted dpkg-query -S lookups for desktop entries & /opt app bundles
+        for pattern in [
+            "/usr/share/applications/*.desktop",
+            "/usr/local/share/applications/*.desktop",
+            "/opt/*",
+        ] {
+            if let Ok(q_out) = runner.run("dpkg-query", &["-S", pattern])
+                && q_out.status_code == 0
+            {
+                for line in q_out.stdout.lines() {
+                    let Some((pkg_cols, path_part)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let trimmed_path = path_part.trim();
+                    for raw_pkg in pkg_cols.split(',') {
+                        let pkg_name = raw_pkg.trim().split(':').next().unwrap_or("").trim();
+                        if let Some(&idx) = idx_by_name.get(pkg_name) {
+                            record_filelist_path(
+                                trimmed_path,
+                                &mut extra_sets[idx],
+                                Some(&mut desktop_sets[idx]),
+                            );
+                            if let Some(opt_rel) = extract_opt_bundle_rel(trimmed_path) {
+                                opt_sets[idx].insert(opt_rel);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (idx, pkg) in pkgs.iter_mut().enumerate() {
+            pkg.extra_identifiers = std::mem::take(&mut extra_sets[idx]).into_iter().collect();
+            pkg.desktop_stems = std::mem::take(&mut desktop_sets[idx]).into_iter().collect();
+            pkg.opt_paths = std::mem::take(&mut opt_sets[idx]).into_iter().collect();
+        }
+    }
+
     Some(pkgs)
 }
 
@@ -275,7 +355,8 @@ mod tests {
             ("apt-mark", vec!["showmanual"], 0, "libfoo:i386\n"),
         ]);
 
-        let batch = list_batch_packages(&runner).unwrap();
+        let paths = SystemPaths::from_root(std::path::Path::new("/__retro_nonexistent__"));
+        let batch = list_batch_packages(&runner, &paths).unwrap();
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].name, "libfoo");
         assert_eq!(batch[0].installed_size_bytes, 180 * 1024);
@@ -283,11 +364,51 @@ mod tests {
         assert_eq!(batch[1].name, "vlc");
         assert!(!batch[1].explicit);
 
-        let paths = SystemPaths::from_root(std::path::Path::new("/tmp"));
         let names = AptManager.list_installed_names(&runner, &paths);
         assert_eq!(names, vec!["libfoo".to_string(), "vlc".to_string()]);
 
         let found = AptManager.find_package("libfoo", &runner, &paths).unwrap();
         assert_eq!(found.installed_size_bytes, 180 * 1024);
+    }
+
+    #[test]
+    fn list_batch_packages_populates_desktop_stems_and_filelists() {
+        let runner = StubRunner(vec![
+            (
+                "dpkg-query",
+                vec![
+                    "-W",
+                    "-f=${db:Status-Status}\\t${Package}\\t${Installed-Size}\\n",
+                ],
+                0,
+                "installed\tgoogle-chrome-stable\t250000\n",
+            ),
+            (
+                "dpkg-query",
+                vec!["-S", "/usr/share/applications/*.desktop"],
+                0,
+                "google-chrome-stable: /usr/share/applications/google-chrome.desktop\n",
+            ),
+            (
+                "dpkg-query",
+                vec!["-S", "/opt/*"],
+                0,
+                "google-chrome-stable: /opt/google/chrome/google-chrome\n",
+            ),
+        ]);
+
+        let paths = SystemPaths::from_root(std::path::Path::new("/__retro_nonexistent__"));
+        let batch = list_batch_packages(&runner, &paths).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(
+            batch[0].desktop_stems.iter().any(|s| s == "google-chrome"),
+            "expected desktop stem from apt batch scan, got {:?}",
+            batch[0].desktop_stems
+        );
+        assert!(
+            batch[0].extra_identifiers.iter().any(|s| s == "chrome"),
+            "expected /opt/google/chrome identifier, got {:?}",
+            batch[0].extra_identifiers
+        );
     }
 }

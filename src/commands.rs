@@ -147,12 +147,12 @@ pub(crate) fn render_artifacts_and_tree<R: BufRead, W: Write>(
     Ok(total_bytes)
 }
 
-pub(crate) fn perform_backup_and_delete<R: BufRead, W: Write>(
+pub(crate) fn perform_backup_if_enabled<R: BufRead, W: Write>(
     target_label: &str,
     selected_paths: &[PathBuf],
     create_backup_archive: bool,
     ctx: &mut AppContext<'_, R, W>,
-) -> Result<u64> {
+) -> Result<()> {
     for path in selected_paths {
         ctx.guard.check_deletable(path)?;
     }
@@ -172,6 +172,13 @@ pub(crate) fn perform_backup_and_delete<R: BufRead, W: Write>(
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn remove_selected_paths<R: BufRead, W: Write>(
+    selected_paths: &[PathBuf],
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<u64> {
     ctx.printer.plus("Purging artifacts...")?;
     let mut reclaimed = 0u64;
     for path in selected_paths {
@@ -180,6 +187,16 @@ pub(crate) fn perform_backup_and_delete<R: BufRead, W: Write>(
         ctx.printer.removed(&ctx.paths.display_path(path))?;
     }
     Ok(reclaimed)
+}
+
+pub(crate) fn perform_backup_and_delete<R: BufRead, W: Write>(
+    target_label: &str,
+    selected_paths: &[PathBuf],
+    create_backup_archive: bool,
+    ctx: &mut AppContext<'_, R, W>,
+) -> Result<u64> {
+    perform_backup_if_enabled(target_label, selected_paths, create_backup_archive, ctx)?;
+    remove_selected_paths(selected_paths, ctx)
 }
 
 pub(crate) fn select_artifacts<R: BufRead, W: Write>(

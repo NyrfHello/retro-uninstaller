@@ -1,12 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::reverse_dns_app_token;
-use crate::pkgmanager::standalone::{
-    normalized_standalone_stems, search_dirs as standalone_search_dirs,
-};
+use crate::pkgmanager::standalone::{StandaloneIndex, normalized_standalone_stems};
 use crate::scanner::{ArtifactCategory, DirCache, ScanCollector, ScanQuery, scan_dir_matches};
 
 const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
@@ -20,9 +18,11 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "cargo",
     "cef_user_data",
     "color",
+    "color-schemes",
     "containers",
     "dconf",
     "dbus-1",
+    "debuginfod_client",
     "desktop-directories",
     "enchant",
     "environment.d",
@@ -77,12 +77,15 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "qt5ct",
     "qt6",
     "qt6ct",
+    "qtproject",
     "qtshadercache",
     "radv_builtin_shaders",
+    "remoteview",
     "retro-uninstaller",
     "rustup",
     "session",
     "snapd",
+    "sounds",
     "ssh",
     "sway",
     "systemd",
@@ -91,6 +94,7 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "torch",
     "tracker3",
     "trash",
+    "typescript",
     "user-dirs.dirs",
     "user-dirs.locale",
     "uv",
@@ -107,6 +111,25 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "yay",
     "zsh",
 ];
+
+const COMPANION_DIR_SUFFIXES: &[&str] = &[
+    "-icons",
+    "-themes",
+    "-theme",
+    "-location",
+    "-cache",
+    "-data",
+    "-state",
+    "-config",
+    "-plugins",
+    "-extensions",
+];
+
+pub(crate) fn strip_companion_dir_suffix(name_lower: &str) -> Option<&str> {
+    COMPANION_DIR_SUFFIXES
+        .iter()
+        .find_map(|suf| name_lower.strip_suffix(suf).filter(|stem| stem.len() >= 2))
+}
 
 pub(crate) fn is_desktop_infra_dir(name_lower: &str) -> bool {
     DESKTOP_INFRA_ALLOWLIST.contains(&name_lower)
@@ -234,22 +257,44 @@ pub(crate) fn scan_caches(
     }
 }
 
-pub(crate) fn collect_path_executables(paths: &SystemPaths) -> BTreeSet<String> {
-    let mut bins = BTreeSet::new();
-    let mut dirs = paths.path_dirs.clone();
-    for dir in standalone_search_dirs(paths) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
+fn insert_exec_stems(raw_name: &str, bins: &mut BTreeSet<String>) {
+    for stem in normalized_standalone_stems(raw_name) {
+        if !stem.is_empty() {
+            crate::pkgmanager::expand_installed_aliases(&stem, bins);
         }
     }
-    for dir in dirs {
-        if let Ok(entries) = std::fs::read_dir(dir) {
+}
+
+fn scan_exec_dir(dir: &Path, bins: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        insert_exec_stems(&name, bins);
+    }
+}
+
+pub(crate) fn collect_path_executables(paths: &SystemPaths) -> BTreeSet<String> {
+    let mut bins = BTreeSet::new();
+    for stem in StandaloneIndex::build(paths).installed_stems() {
+        insert_exec_stems(&stem, &mut bins);
+    }
+    for dir in &paths.path_dirs {
+        scan_exec_dir(dir, &mut bins);
+    }
+    // Neovim Mason LSP/tool binaries and /opt/<bundle>/bin executables
+    scan_exec_dir(&paths.data_dir.join("nvim/mason/bin"), &mut bins);
+    for opt_root in [paths.system_opt.clone(), paths.home.join("opt")] {
+        if let Ok(entries) = std::fs::read_dir(&opt_root) {
             for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                for stem in normalized_standalone_stems(&name) {
-                    if !stem.is_empty() {
-                        bins.insert(stem);
-                    }
+                let bin_dir = entry.path().join("bin");
+                if bin_dir.is_dir() {
+                    scan_exec_dir(&bin_dir, &mut bins);
                 }
             }
         }
@@ -363,6 +408,11 @@ fn is_known_installed(
     }
     if let Some(tok) = reverse_dns_app_token(name_lower)
         && (installed_ids.contains(tok) || path_bins.contains(tok))
+    {
+        return true;
+    }
+    if let Some(stem) = strip_companion_dir_suffix(name_lower)
+        && (installed_ids.contains(stem) || path_bins.contains(stem))
     {
         return true;
     }

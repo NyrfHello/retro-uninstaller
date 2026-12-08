@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
+### Added
+- Non-clobbering rollback restore (`RestoreConflictPolicy::ErrorOnCollision` by default, `detect_restore_collisions`, explicit overwrite confirmation in CLI `restore` and TUI `Ctrl+r`).
+- Full preflight safety, process, dependency preview, and reference checks for multi-app batch purge (`open_confirm_purge_batch_with_deps`), plus standalone binary sizing and `marked_apps` support for top-level `Apps` Trash (`x`).
+- Checked inventory tracking (`InstalledInventory`, `list_installed_names_checked`) so transient package manager failures (`flatpak`, `snap`, `rpm`, `apt`, `pacman`) never trigger false orphan detections.
+
+### Changed
+- Deferred process termination (`SIGTERM`) until after user confirmation and rollback backup creation in both CLI `purge` and TUI purge/batch purge.
+- Scoped `Files` `"Trim Cache"` (`T`) strictly to safe user cache directories (`is_user_cache_dir`, `is_preserved_toolchain_cache`), protecting system folders and project/toolchain caches.
+- Expanded ecosystem/browser/IDE/Qt/IME package aliases (`expand_ecosystem_prefix_aliases`), recursive `/opt` & standalone bundle discovery (`StandaloneIndex::scan_bundle_dir`), shell-wrapper `Exec=` resolution (`sh -c` / inline commands), Nix profile desktop paths, multiline `systemd` `ExecStart` continuations, and volatile-line-free `mimeapps.list` cleanup (`clean_broken_mimeapps_entries`, skipping `[Removed Associations]`).
+- Hardened partial health/purge error handling (`retain_non_failed_manager_paths`, `execute_health_clean_outcome_with_errors`) and responsive 60-col TUI footer / Unicode Find cursor behavior.
+
+### Fixed
+- Prevented generic reverse-DNS tail over-matching, short-prefix collateral in `ScanQuery::matches_name`, and standalone version/arch stem splitting into false orphans.
+
 ## [0.1.2] - 2026-12-08
 
 ### Added

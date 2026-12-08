@@ -15,7 +15,7 @@ use crate::disktree::size::path_size;
 use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
-    CommandRunner, InstalledPackage, collect_installed_identifiers, collect_manager_orphans,
+    CommandRunner, InstalledPackage, collect_installed_inventory, collect_manager_orphans,
     reverse_dns_app_token,
 };
 use crate::safety::SafetyGuard;
@@ -134,9 +134,81 @@ impl ScanQuery {
                     }
                 }
             }
-            if term.len() >= 3 {
-                for sep in ['-', '_', '.'] {
-                    if norm.starts_with(&format!("{term}{sep}")) {
+            const GENERIC_PREFIX_TERMS: &[&str] = &[
+                "gnome",
+                "kde",
+                "plasma",
+                "xfce",
+                "lxqt",
+                "mate",
+                "cinnamon",
+                "freedesktop",
+                "gtk",
+                "qt",
+                "qt5",
+                "qt6",
+                "gnu",
+                "linux",
+                "xdg",
+                "system",
+                "python",
+                "node",
+                "git",
+                "obs",
+                "org",
+                "com",
+                "net",
+                "app",
+            ];
+            const SAFE_COMPONENT_SUFFIXES: &[&str] = &[
+                "bin",
+                "git",
+                "hg",
+                "svn",
+                "nightly",
+                "stable",
+                "unstable",
+                "snapshot",
+                "beta",
+                "dev",
+                "canary",
+                "esr",
+                "appimage",
+                "desktop",
+                "app",
+                "client",
+                "gui",
+                "cli",
+                "tray",
+                "custom",
+                "rpc",
+                "daemon",
+                "helper",
+                "agent",
+                "service",
+                "autostart",
+                "browser",
+                "qt",
+                "qt5",
+                "qt6",
+                "gtk",
+            ];
+            for sep in ['-', '_', '.'] {
+                let prefix = format!("{term}{sep}");
+                if let Some(rest) = norm.strip_prefix(&prefix) {
+                    let is_version_rest = (sep != '.' || rest.starts_with('v'))
+                        && (rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            || (rest.starts_with('v')
+                                && rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit())));
+                    let is_safe_component = SAFE_COMPONENT_SUFFIXES.iter().any(|suf| {
+                        rest == *suf
+                            || rest.starts_with(&format!("{suf}-"))
+                            || rest.starts_with(&format!("{suf}_"))
+                            || rest.starts_with(&format!("{suf}."))
+                    });
+                    let is_specific_long_term =
+                        term.len() >= 5 && !GENERIC_PREFIX_TERMS.contains(&term.as_str());
+                    if is_version_rest || is_safe_component || is_specific_long_term {
                         return true;
                     }
                 }
@@ -366,12 +438,21 @@ pub fn scan_system_health(
     runner: &dyn CommandRunner,
     orphans_only: bool,
 ) -> Result<SystemHealthScan> {
-    let installed_ids = collect_installed_identifiers(runner, paths);
+    let inventory = collect_installed_inventory(runner, paths);
+    let installed_ids = &inventory.ids;
     let path_bins = xdg::collect_path_executables(paths);
 
     let mut orphan_collector = ScanCollector::new(guard);
-    xdg::scan_orphans(paths, &installed_ids, &path_bins, &mut orphan_collector);
-    sandbox::scan_orphans(paths, &installed_ids, &mut orphan_collector);
+    if inventory.failed_managers.is_empty() {
+        xdg::scan_orphans(paths, installed_ids, &path_bins, &mut orphan_collector);
+    }
+    sandbox::scan_orphans_with_status(
+        paths,
+        installed_ids,
+        inventory.flatpak_ok,
+        inventory.snap_ok,
+        &mut orphan_collector,
+    );
     let orphan_residuals = orphan_collector.finish().artifacts;
     let manager_orphans = collect_manager_orphans(runner);
 
@@ -387,7 +468,7 @@ pub fn scan_system_health(
     }
 
     let mut desktop_collector = ScanCollector::new(guard);
-    desktop::scan_broken(paths, &installed_ids, &mut desktop_collector);
+    desktop::scan_broken(paths, installed_ids, &mut desktop_collector);
 
     let mut systemd_collector = ScanCollector::new(guard);
     systemd::scan_broken_units(paths, &mut systemd_collector);
@@ -433,6 +514,17 @@ pub fn clean_broken_mimeapps_for_paths(
     let mimeapps = paths.config_dir.join("mimeapps.list");
     let known = desktop::collect_known_desktop_ids(paths);
     references::clean_broken_mimeapps_lines(&mimeapps, broken_lines, &known, guard)
+}
+
+/// Removes dangling `.desktop` handlers matching `(mime_key, token)` entries in `~/.config/mimeapps.list`.
+pub fn clean_broken_mimeapps_entries_for_paths(
+    paths: &SystemPaths,
+    targets: &[(String, Vec<String>)],
+    guard: &SafetyGuard,
+) -> Result<usize> {
+    let mimeapps = paths.config_dir.join("mimeapps.list");
+    let known = desktop::collect_known_desktop_ids(paths);
+    references::clean_broken_mimeapps_entries(&mimeapps, targets, &known, guard)
 }
 
 #[cfg(test)]
@@ -986,5 +1078,445 @@ mod tests {
             "unexpected broken mimeapps: {:?}",
             health.broken_mimeapps
         );
+    }
+
+    #[test]
+    fn health_does_not_flag_active_browsers_hidden_wrappers_or_failed_sandbox_queries() {
+        struct BrowserAndFailingSandboxRunner;
+        impl CommandRunner for BrowserAndFailingSandboxRunner {
+            fn is_available(&self, program: &str) -> bool {
+                matches!(program, "pacman" | "flatpak" | "snap")
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+                match (program, args) {
+                    ("pacman", ["-Qi"]) => Ok(CommandOutput {
+                        status_code: 0,
+                        stdout: "Name : google-chrome-stable\nInstalled Size : 300.00 MiB\nInstall Reason : Explicitly installed\n\n".into(),
+                        stderr: String::new(),
+                    }),
+                    ("pacman", ["-Ql"]) => Ok(CommandOutput {
+                        status_code: 0,
+                        stdout: "google-chrome-stable /usr/share/applications/google-chrome.desktop\ngoogle-chrome-stable /opt/google/chrome/google-chrome\n".into(),
+                        stderr: String::new(),
+                    }),
+                    ("flatpak", ["list", "--app", "--columns=application,name,size"])
+                    | ("flatpak", ["list", "--app", "--columns=application,name"]) => Ok(CommandOutput {
+                        status_code: 0,
+                        stdout: "com.brave.Browser\tBrave Browser\t200 MB\n".into(),
+                        stderr: String::new(),
+                    }),
+                    // Simulate stopped snapd returning non-zero!
+                    ("snap", ["list"]) => Ok(CommandOutput {
+                        status_code: 1,
+                        stdout: String::new(),
+                        stderr: "error: cannot communicate with server\n".into(),
+                    }),
+                    _ => Ok(CommandOutput {
+                        status_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }),
+                }
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // Active browser & wrapper/hidden .desktop folders
+        std::fs::create_dir_all(paths.config_dir.join("BraveSoftware")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("google-chrome")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("wrapperapp")).unwrap();
+        std::fs::create_dir_all(paths.home.join(".local/bin")).unwrap();
+        std::fs::write(paths.home.join(".local/bin/wrap-bin"), b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/wrapperapp.desktop"),
+            "[Desktop Entry]\nName=Wrapper App\nNoDisplay=true\nExec=sh -c \"exec wrap-bin --tray\"\n",
+        )
+        .unwrap();
+
+        // Active/failed snap dirs and snap/common + snap/<pkg>_<instance>
+        std::fs::create_dir_all(paths.home.join("snap/common")).unwrap();
+        std::fs::create_dir_all(paths.home.join("snap/firefox_123")).unwrap();
+
+        let health =
+            scan_system_health(&paths, &cfg, &guard, &BrowserAndFailingSandboxRunner, true)
+                .unwrap();
+        let orphan_paths: Vec<String> = health
+            .orphan_residuals
+            .iter()
+            .map(|a| a.path.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            orphan_paths.is_empty(),
+            "expected no false orphans for active browsers, hidden wrappers, snap common, or failed snapd, got: {orphan_paths:?}"
+        );
+    }
+
+    #[test]
+    fn scan_query_avoids_generic_rdns_and_short_prefix_collateral() {
+        assert_eq!(reverse_dns_app_token("org.gnome.desktop"), None);
+        assert_eq!(reverse_dns_app_token("org.kde.client"), None);
+        assert_eq!(reverse_dns_app_token("org.freedesktop.app"), None);
+        assert_eq!(
+            reverse_dns_app_token("org.telegram.desktop"),
+            Some("telegram")
+        );
+
+        let gnome_pkg = ScanQuery::from_packages("org.gnome.Desktop", &[]);
+        assert!(!gnome_pkg.matches_name("gnome-shell"));
+        assert!(!gnome_pkg.matches_name("gnome-control-center"));
+
+        let kde_pkg = ScanQuery::from_packages("org.kde.Client", &[]);
+        assert!(!kde_pkg.matches_name("kdeconnect"));
+
+        let git_pkg = ScanQuery::from_packages("git", &[]);
+        assert!(git_pkg.matches_name("git"));
+        assert!(!git_pkg.matches_name("git-cola"));
+        assert!(!git_pkg.matches_name("git-lfs"));
+
+        let obs_pkg = ScanQuery::from_packages("obs", &[]);
+        assert!(obs_pkg.matches_name("obs"));
+        assert!(!obs_pkg.matches_name("obs-random-plugin"));
+    }
+
+    #[test]
+    fn health_handles_desktop_workdir_nix_profile_mimeapps_drift_and_systemd_continuations() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // 1. .desktop with Path= working dir + relative Exec=./launch-app
+        let app_dir = paths.system_opt.join("custombundle");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("launch-app"), b"bin").unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/custombundle.desktop"),
+            format!(
+                "[Desktop Entry]\nName=CustomBundle\nPath={}\nExec=./launch-app --flag\n",
+                app_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // 2. Nix profile desktop entry used in mimeapps.list + nested applications/sub/nested.desktop
+        let nix_apps = paths.home.join(".nix-profile/share/applications");
+        std::fs::create_dir_all(&nix_apps).unwrap();
+        std::fs::write(
+            nix_apps.join("nix-browser.desktop"),
+            "[Desktop Entry]\nName=NixBrowser\nExec=nix-browser\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("applications/sub")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/sub/nested.desktop"),
+            "[Desktop Entry]\nName=Nested\nExec=sh\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_dir.join("mimeapps.list"),
+            "[Default Applications]\ntext/html=nix-browser.desktop;\nx-scheme-handler/x=sub-nested.desktop;\n",
+        )
+        .unwrap();
+
+        // 3. Systemd unit with trailing `\` line continuations invoking nonexistent binary
+        let unit_dir = paths.config_dir.join("systemd/user");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("multiline.service"),
+            "[Service]\nExecStart=/usr/bin/env \\\n  FOO=1 \\\n  /nonexistent/cont-daemon --fg\n",
+        )
+        .unwrap();
+
+        let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, false).unwrap();
+        assert!(
+            !health
+                .broken_desktops
+                .iter()
+                .any(|a| a.path.ends_with("custombundle.desktop")),
+            ".desktop with Path= relative Exec=./launch-app should not be flagged broken: {:?}",
+            health.broken_desktops
+        );
+        assert!(
+            health.broken_mimeapps.is_empty(),
+            "Nix profile & sub-nested.desktop in mimeapps.list should be known: {:?}",
+            health.broken_mimeapps
+        );
+        assert!(
+            health
+                .broken_systemd
+                .iter()
+                .any(|a| a.path.ends_with("multiline.service")),
+            "multiline ExecStart= continuation missing binary should be flagged: {:?}",
+            health.broken_systemd
+        );
+
+        // 4. $XDG_DATA_DIRS lookup recognizes extra colonized data roots
+        let xdg_extra = dir.path().join("custom_xdg_share");
+        std::fs::create_dir_all(xdg_extra.join("applications")).unwrap();
+        std::fs::write(
+            xdg_extra.join("applications/xdg-app.desktop"),
+            "[Desktop Entry]\nName=XdgApp\nExec=sh\n",
+        )
+        .unwrap();
+        let xdg_known = desktop::collect_known_desktop_ids_with_xdg(
+            &paths,
+            Some(&format!(
+                "{}:{}",
+                xdg_extra.display(),
+                dir.path().join("missing_xdg").display()
+            )),
+        );
+        assert!(xdg_known.contains("xdg-app.desktop"));
+
+        // 5. clean_broken_mimeapps_entries remains accurate after line number shifts between scan & clean
+        let mime_file = paths.config_dir.join("mimeapps.list");
+        std::fs::write(
+            &mime_file,
+            "[Default Applications]\ntext/plain=sub-nested.desktop;gone-a.desktop;\n",
+        )
+        .unwrap();
+        let scanned_ref = references::scan_broken_mimeapps(&paths, &xdg_known);
+        assert_eq!(scanned_ref.len(), 1);
+        let parsed =
+            references::parse_mime_entry_from_preview(&scanned_ref[0].line_preview).unwrap();
+        // Mutate file externally before cleaning to shift line numbers from line 2 -> line 5
+        std::fs::write(
+            &mime_file,
+            "# shifted line 1\n# shifted line 2\n# shifted line 3\n[Default Applications]\ntext/plain=sub-nested.desktop;gone-a.desktop;\n",
+        )
+        .unwrap();
+        let cleaned =
+            references::clean_broken_mimeapps_entries(&mime_file, &[parsed], &xdg_known, &guard)
+                .unwrap();
+        assert_eq!(cleaned, 1);
+        let after = std::fs::read_to_string(&mime_file).unwrap();
+        assert!(after.contains("text/plain=sub-nested.desktop;"));
+        assert!(!after.contains("gone-a.desktop"));
+    }
+
+    #[test]
+    fn review_fixes_dead_multi_sh_wrapper_symlinked_nix_dir_and_systemd_purge_continuation() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // 1. Dead multi-command `sh -c "cd ... && ./deadbin"` MUST be flagged broken & NOT protect orphan
+        std::fs::create_dir_all(paths.config_dir.join("deadwrap")).unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        std::fs::write(
+            paths.data_dir.join("applications/deadwrap.desktop"),
+            format!(
+                "[Desktop Entry]\nName=DeadWrap\nPath={}\nExec=sh -c \"cd {} && ./missing-wrap-bin\"\n",
+                paths.system_opt.display(),
+                paths.system_opt.display(),
+            ),
+        )
+        .unwrap();
+
+        // 2. Symlinked ~/.nix-profile/share/applications dir (common on NixOS/Home Manager)
+        let real_nix_apps = dir.path().join("nix_store_apps");
+        std::fs::create_dir_all(&real_nix_apps).unwrap();
+        std::fs::write(
+            real_nix_apps.join("hm-tool.desktop"),
+            "[Desktop Entry]\nName=HmTool\nExec=sh\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.home.join(".nix-profile/share")).unwrap();
+        symlink(
+            &real_nix_apps,
+            paths.home.join(".nix-profile/share/applications"),
+        )
+        .unwrap();
+        let known = desktop::collect_known_desktop_ids(&paths);
+        assert!(
+            known.contains("hm-tool.desktop"),
+            "symlinked nix profile applications dir should be indexed: {known:?}"
+        );
+
+        // 3. SystemdIndex::build parses multiline ExecStart=\ continuations during purge residual scans
+        std::fs::create_dir_all(paths.config_dir.join("systemd/user")).unwrap();
+        let ml_unit = paths.config_dir.join("systemd/user/ml-purge.service");
+        std::fs::write(
+            &ml_unit,
+            "[Service]\nExecStart=/usr/bin/env \\\n  FOO=1 \\\n  /usr/bin/mywrappeddaemon --fg\n",
+        )
+        .unwrap();
+        let q = ScanQuery::from_packages("mywrappeddaemon", &[]);
+        let ml_res = scan_package_residuals(&q, &paths, &cfg, &guard, false).unwrap();
+        assert!(
+            ml_res.artifacts.iter().any(|a| a.path == ml_unit),
+            "multiline systemd unit must match purge query: {:?}",
+            ml_res.artifacts
+        );
+
+        let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, false).unwrap();
+        assert!(
+            health
+                .broken_desktops
+                .iter()
+                .any(|a| a.path.ends_with("deadwrap.desktop")),
+            "dead multi-statement sh -c wrapper must be flagged broken: {:?}",
+            health.broken_desktops
+        );
+        assert!(
+            health
+                .orphan_residuals
+                .iter()
+                .any(|a| a.path.ends_with("deadwrap")),
+            "dead multi-statement sh -c wrapper must NOT shield XDG orphan: {:?}",
+            health.orphan_residuals
+        );
+    }
+
+    #[test]
+    fn active_configs_from_aliases_tool_bins_companion_suffixes_and_infra_are_never_orphans() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // Simulated active host apps/bins outside /usr/bin:
+        // ~/.local/bin/agy, ~/.local/bin/horizon-launcher, /opt/lampp/bin/mysql, ~/.local/share/nvim/mason/bin/intelephense
+        let local_bin = paths.home.join(".local/bin");
+        let lampp_bin = paths.system_opt.join("lampp/bin");
+        let mason_bin = paths.data_dir.join("nvim/mason/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&lampp_bin).unwrap();
+        std::fs::create_dir_all(&mason_bin).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exec_mode = std::fs::Permissions::from_mode(0o755);
+            for bin_path in [
+                local_bin.join("agy"),
+                local_bin.join("horizon-launcher"),
+                lampp_bin.join("mysql"),
+                mason_bin.join("intelephense"),
+            ] {
+                std::fs::write(&bin_path, b"#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&bin_path, exec_mode.clone()).unwrap();
+            }
+        }
+
+        // Active XDG configs/data/caches that previously had false orphan reports
+        for rel_cfg in [
+            "BraveSoftware",
+            "unity3d",
+            "unity-hub",
+            "mozc",
+            "qalculate",
+            "cachyos",
+            "antigravity",
+            "qtvirtualkeyboard",
+            "horizon-launcher-location",
+            "intelephense",
+        ] {
+            std::fs::create_dir_all(paths.config_dir.join(rel_cfg)).unwrap();
+        }
+        for rel_data in [
+            "mysqldb",
+            "shelly-icons",
+            "sounds",
+            "color-schemes",
+            "remoteview",
+        ] {
+            std::fs::create_dir_all(paths.data_dir.join(rel_data)).unwrap();
+        }
+        for rel_cache in [
+            "BraveSoftware",
+            "cachyos-km",
+            "QtProject",
+            "debuginfod_client",
+            "typescript",
+        ] {
+            std::fs::create_dir_all(paths.cache_dir.join(rel_cache)).unwrap();
+        }
+
+        // Genuine orphans (uninstalled apps + companion dirs whose parent app is uninstalled)
+        for gen_orphan in ["spicetify", "spicetify-themes", "ghostapp"] {
+            std::fs::create_dir_all(paths.config_dir.join(gen_orphan)).unwrap();
+        }
+
+        struct HostPkgRunner;
+        impl CommandRunner for HostPkgRunner {
+            fn is_available(&self, program: &str) -> bool {
+                program == "pacman"
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+                match (program, args) {
+                    ("pacman", ["-Qq"]) => Ok(CommandOutput {
+                        status_code: 0,
+                        stdout: [
+                            "brave-origin-bin",
+                            "unityhub",
+                            "fcitx5-mozc",
+                            "libqalculate",
+                            "cachyos-hello",
+                            "cachyos-kernel-manager",
+                            "qt6-virtualkeyboard",
+                            "qt6-base",
+                            "shelly",
+                            "neovim",
+                        ]
+                        .join("\n"),
+                        stderr: String::new(),
+                    }),
+                    _ => Ok(CommandOutput {
+                        status_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    }),
+                }
+            }
+        }
+
+        let health = scan_system_health(&paths, &cfg, &guard, &HostPkgRunner, false).unwrap();
+        let orphan_names: Vec<String> = health
+            .orphan_residuals
+            .iter()
+            .filter_map(|a| a.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+
+        for expected_protected in [
+            "BraveSoftware",
+            "unity3d",
+            "unity-hub",
+            "mozc",
+            "qalculate",
+            "cachyos",
+            "antigravity",
+            "qtvirtualkeyboard",
+            "horizon-launcher-location",
+            "intelephense",
+            "mysqldb",
+            "shelly-icons",
+            "sounds",
+            "color-schemes",
+            "remoteview",
+            "cachyos-km",
+            "QtProject",
+            "debuginfod_client",
+            "typescript",
+        ] {
+            assert!(
+                !orphan_names.iter().any(|n| n == expected_protected),
+                "active dir '{expected_protected}' must NOT be flagged as orphan; orphans={orphan_names:?}"
+            );
+        }
+
+        for expected_orphan in ["spicetify", "spicetify-themes", "ghostapp"] {
+            assert!(
+                orphan_names.iter().any(|n| n == expected_orphan),
+                "genuine leftover '{expected_orphan}' SHOULD be flagged as orphan; orphans={orphan_names:?}"
+            );
+        }
     }
 }

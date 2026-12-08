@@ -31,7 +31,9 @@ use crate::pkgmanager::{
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
 use crate::scanner::references::{ConfigReference, clean_mimeapps_references};
-use crate::scanner::{ScanQuery, clean_broken_mimeapps_for_paths};
+use crate::scanner::{
+    ScanQuery, clean_broken_mimeapps_entries_for_paths, clean_broken_mimeapps_for_paths,
+};
 use crate::trash::{self, TrashItem};
 use crate::ui::theme::Palette;
 use crate::ui::tui::model::{
@@ -643,39 +645,23 @@ pub fn run_tui(
                                 }
                             }
                             TuiEffect::PreparePurgeApp { app_name } => {
-                                let runner = RealCommandRunner::from_paths(paths);
-                                let (terms, pacman_ids) = state
-                                    .apps
-                                    .iter()
-                                    .find(|a| a.name == app_name)
-                                    .map(|a| {
-                                        let q = ScanQuery::from_packages(&a.name, &a.packages);
-                                        let pac: Vec<String> = a
-                                            .packages
-                                            .iter()
-                                            .filter(|p| p.manager == "pacman")
-                                            .map(|p| p.canonical_id.clone())
-                                            .collect();
-                                        (q.terms, pac)
-                                    })
-                                    .unwrap_or_else(|| (vec![app_name.clone()], Vec::new()));
-                                let procs = find_running_processes(&terms, &runner);
-                                let mut required_by = Vec::new();
-                                let mut removal_preview = Vec::new();
-                                for pac_id in &pacman_ids {
-                                    for req in pacman::query_required_by(pac_id, &runner) {
-                                        if !required_by.contains(&req) {
-                                            required_by.push(req);
-                                        }
-                                    }
-                                    for item in pacman::preview_remove(pac_id, &runner) {
-                                        if !removal_preview.contains(&item) {
-                                            removal_preview.push(item);
-                                        }
-                                    }
-                                }
+                                let (procs, required_by, removal_preview) = collect_purge_preflight(
+                                    &state.apps,
+                                    std::slice::from_ref(&app_name),
+                                    paths,
+                                );
                                 state.open_confirm_purge_app_with_deps(
                                     &app_name,
+                                    procs,
+                                    required_by,
+                                    removal_preview,
+                                );
+                            }
+                            TuiEffect::PrepareBatchPurge { app_names } => {
+                                let (procs, required_by, removal_preview) =
+                                    collect_purge_preflight(&state.apps, &app_names, paths);
+                                state.open_confirm_purge_batch_with_deps(
+                                    &app_names,
                                     procs,
                                     required_by,
                                     removal_preview,
@@ -724,6 +710,9 @@ pub fn run_tui(
                                 apps,
                                 backup: do_backup,
                                 purge_native,
+                                stop_procs,
+                                references,
+                                clean_mimeapps,
                             } => {
                                 start_batch_purge_action(
                                     &mut term,
@@ -731,6 +720,9 @@ pub fn run_tui(
                                     apps,
                                     do_backup,
                                     purge_native,
+                                    stop_procs,
+                                    references,
+                                    clean_mimeapps,
                                     paths,
                                     guard,
                                     &mut action_cancel,
@@ -946,6 +938,7 @@ enum ActionOutcome {
         reclaimed: u64,
         backup_note: String,
         purge_native: bool,
+        stop_procs: Vec<RunningProcess>,
         references: Vec<ConfigReference>,
         clean_mimeapps: bool,
         error: Option<(String, String)>,
@@ -957,6 +950,8 @@ enum ActionOutcome {
         uninstalled_pkg_bytes: u64,
         backup_note: String,
         purge_native: bool,
+        partial_pkg_failure: bool,
+        failed_managers: Vec<(&'static str, String)>,
         references: Vec<ConfigReference>,
         clean_mimeapps: bool,
         error: Option<(String, String)>,
@@ -967,6 +962,9 @@ enum ActionOutcome {
         reclaimed: u64,
         backup_notes: Vec<String>,
         purge_native: bool,
+        stop_procs: Vec<RunningProcess>,
+        references: Vec<ConfigReference>,
+        clean_mimeapps: bool,
         error: Option<(String, String)>,
     },
     BatchRemoveDone {
@@ -974,6 +972,9 @@ enum ActionOutcome {
         removed_all: Vec<PathBuf>,
         reclaimed: u64,
         backup_count: usize,
+        succeeded_apps: Vec<AppFootprint>,
+        references: Vec<ConfigReference>,
+        clean_mimeapps: bool,
         error: Option<(String, String)>,
     },
     TrashDone {
@@ -1215,7 +1216,12 @@ fn execute_restore_backup_step(
     archive_path: &std::path::Path,
     guard: &SafetyGuard,
 ) -> (Option<backup::RestoreReport>, Option<String>) {
-    match backup::restore_backup(archive_path, guard, false) {
+    match backup::restore_backup_with_policy(
+        archive_path,
+        guard,
+        false,
+        backup::RestoreConflictPolicy::Overwrite,
+    ) {
         Ok(report) => (Some(report), None),
         Err(err) => (None, Some(err.to_string())),
     }
@@ -1397,14 +1403,37 @@ fn execute_health_files_and_mimeapps_step(
     }
 
     if !mime_entries.is_empty() {
-        let line_nums: Vec<usize> = mime_entries.iter().map(|(_, l)| *l).collect();
         let _ = tx.send(ActionMessage::Progress {
             title: "Health Cleanup".into(),
             detail: "Updating mimeapps.list handlers...".into(),
             done: fs_targets.len(),
             total: fs_targets.len() + 1,
         });
-        match clean_broken_mimeapps_for_paths(paths, &line_nums, guard) {
+        let mut keyed_entries: Vec<(String, Vec<String>)> = Vec::new();
+        let mut fallback_lines: Vec<usize> = Vec::new();
+        for (entry, line_num) in &mime_entries {
+            let needle = format!(":{line_num} (");
+            if let Some((_, rhs_wrapped)) = entry.label.split_once(&needle)
+                && let Some(preview) = rhs_wrapped.strip_suffix(')')
+                && let Some(parsed) =
+                    crate::scanner::references::parse_mime_entry_from_preview(preview)
+            {
+                keyed_entries.push(parsed);
+            } else {
+                fallback_lines.push(*line_num);
+            }
+        }
+        let keyed_res = if !keyed_entries.is_empty() {
+            clean_broken_mimeapps_entries_for_paths(paths, &keyed_entries, guard)
+        } else {
+            Ok(0)
+        };
+        let fallback_res = if !fallback_lines.is_empty() {
+            clean_broken_mimeapps_for_paths(paths, &fallback_lines, guard)
+        } else {
+            Ok(0)
+        };
+        match keyed_res.and_then(|a| fallback_res.map(|b| a + b)) {
             Ok(_) => {
                 completed_ids.extend(mime_entries.iter().map(|(e, _)| e.id.clone()));
             }
@@ -1433,6 +1462,7 @@ fn prune_completed_health_items(state: &mut TuiState, completed_ids: &[String]) 
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_health_clean_outcome(
     tx: &mpsc::Sender<ActionMessage>,
@@ -1444,11 +1474,12 @@ fn execute_health_clean_outcome(
     paths: &SystemPaths,
     guard: &SafetyGuard,
 ) -> ActionOutcome {
-    execute_health_clean_outcome_sized(
+    execute_health_clean_outcome_with_errors(
         tx,
         cancel,
         completed_ids,
         pkg_reclaimed,
+        Vec::new(),
         entries,
         do_backup,
         SizeMode::DiskUsage,
@@ -1458,11 +1489,12 @@ fn execute_health_clean_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_health_clean_outcome_sized(
+fn execute_health_clean_outcome_with_errors(
     tx: &mpsc::Sender<ActionMessage>,
     cancel: &AtomicBool,
     mut completed_ids: Vec<String>,
     pkg_reclaimed: u64,
+    mut pkg_errors: Vec<String>,
     entries: &[HealthEntry],
     do_backup: bool,
     size_mode: SizeMode,
@@ -1477,10 +1509,18 @@ fn execute_health_clean_outcome_sized(
     let (file_ids, deleted_paths, backup_note, err_opt) =
         execute_health_files_and_mimeapps_step(tx, cancel, entries, do_backup, paths, guard);
     completed_ids.extend(file_ids);
+    if let Some(err) = err_opt {
+        pkg_errors.push(err);
+    }
     let updated_mimeapps = if touched_mime {
         Some(crate::scanner::scan_broken_mimeapps_for_paths(paths))
     } else {
         None
+    };
+    let error = if pkg_errors.is_empty() {
+        None
+    } else {
+        Some(("Health Cleanup Error".into(), pkg_errors.join("; ")))
     };
     ActionOutcome::HealthCleanDone {
         completed_ids,
@@ -1488,8 +1528,51 @@ fn execute_health_clean_outcome_sized(
         reclaimed: pkg_reclaimed.saturating_add(fs_reclaimed),
         backup_note,
         updated_mimeapps,
-        error: err_opt.map(|m| ("Health Cleanup Error".into(), m)),
+        error,
     }
+}
+
+fn collect_purge_preflight(
+    apps: &[AppFootprint],
+    app_names: &[String],
+    paths: &SystemPaths,
+) -> (Vec<RunningProcess>, Vec<String>, Vec<String>) {
+    let runner = RealCommandRunner::from_paths(paths);
+    let mut terms_set = std::collections::BTreeSet::new();
+    let mut pacman_ids = Vec::new();
+    for app in apps.iter().filter(|a| app_names.contains(&a.name)) {
+        let q = ScanQuery::from_packages(&app.name, &app.packages);
+        for t in q.terms {
+            terms_set.insert(t);
+        }
+        for p in &app.packages {
+            if p.manager == "pacman" && !pacman_ids.contains(&p.canonical_id) {
+                pacman_ids.push(p.canonical_id.clone());
+            }
+        }
+    }
+    if terms_set.is_empty() {
+        for n in app_names {
+            terms_set.insert(n.clone());
+        }
+    }
+    let terms: Vec<String> = terms_set.into_iter().collect();
+    let procs = find_running_processes(&terms, &runner);
+    let mut required_by = Vec::new();
+    let mut removal_preview = Vec::new();
+    for pac_id in &pacman_ids {
+        for req in pacman::query_required_by(pac_id, &runner) {
+            if !required_by.contains(&req) {
+                required_by.push(req);
+            }
+        }
+        for item in pacman::preview_remove(pac_id, &runner) {
+            if !removal_preview.contains(&item) {
+                removal_preview.push(item);
+            }
+        }
+    }
+    (procs, required_by, removal_preview)
 }
 
 fn start_health_clean_action(
@@ -1503,6 +1586,7 @@ fn start_health_clean_action(
     action_rx: &mut Option<Receiver<ActionMessage>>,
 ) -> Result<()> {
     let mut completed_ids = Vec::new();
+    let mut pkg_errors = Vec::new();
     let mut pkg_reclaimed = 0u64;
     let runner = RealCommandRunner::from_paths(paths);
     let managers = all_managers();
@@ -1510,22 +1594,12 @@ fn start_health_clean_action(
     for entry in &entries {
         if let HealthKind::ManagerOrphan { manager, package } = &entry.kind {
             let Some(mgr) = managers.iter().find(|m| m.name() == manager) else {
-                prune_completed_health_items(state, &completed_ids);
-                state.popup = Popup::Notice {
-                    title: "Health Package Removal Failed".into(),
-                    message: format!("Unknown package manager '{manager}'"),
-                    is_error: true,
-                };
-                return Ok(());
+                pkg_errors.push(format!("[{manager}] {package}: unknown package manager"));
+                continue;
             };
             let Some(pkg) = mgr.find_package(package, &runner, paths) else {
-                prune_completed_health_items(state, &completed_ids);
-                state.popup = Popup::Notice {
-                    title: "Health Package Removal Failed".into(),
-                    message: format!("Package '{package}' was not found via '{manager}'"),
-                    is_error: true,
-                };
-                return Ok(());
+                pkg_errors.push(format!("[{manager}] {package}: package not found"));
+                continue;
             };
             term.suspend()?;
             let res = uninstall_via_manager(&pkg, &runner, guard, false);
@@ -1537,17 +1611,12 @@ fn start_health_clean_action(
                     state.mark_package_uninstalled_by_id(manager, package);
                 }
                 Err(err) => {
-                    prune_completed_health_items(state, &completed_ids);
-                    state.popup = Popup::Notice {
-                        title: "Health Package Removal Failed".into(),
-                        message: format!("[{manager}] {package}: {err}"),
-                        is_error: true,
-                    };
-                    return Ok(());
+                    pkg_errors.push(format!("[{manager}] {package}: {err}"));
                 }
             }
         }
     }
+    prune_completed_health_items(state, &completed_ids);
 
     let size_mode = state.size_mode;
     let paths_c = paths.clone();
@@ -1561,29 +1630,18 @@ fn start_health_clean_action(
         action_cancel,
         action_rx,
         move |tx, cancel| {
-            let outcome = match size_mode {
-                SizeMode::DiskUsage => execute_health_clean_outcome(
-                    &tx,
-                    &cancel,
-                    completed_ids,
-                    pkg_reclaimed,
-                    &entries,
-                    do_backup,
-                    &paths_c,
-                    &guard_c,
-                ),
-                SizeMode::Apparent => execute_health_clean_outcome_sized(
-                    &tx,
-                    &cancel,
-                    completed_ids,
-                    pkg_reclaimed,
-                    &entries,
-                    do_backup,
-                    size_mode,
-                    &paths_c,
-                    &guard_c,
-                ),
-            };
+            let outcome = execute_health_clean_outcome_with_errors(
+                &tx,
+                &cancel,
+                completed_ids,
+                pkg_reclaimed,
+                pkg_errors,
+                &entries,
+                do_backup,
+                size_mode,
+                &paths_c,
+                &guard_c,
+            );
             let _ = tx.send(done_msg(outcome));
         },
     );
@@ -1836,6 +1894,28 @@ fn collect_purge_paths(app: &AppFootprint, purge_native: bool) -> Vec<PathBuf> {
     all_paths
 }
 
+fn stop_app_processes_after_backup(
+    stop_procs: &[RunningProcess],
+    apps: &[AppFootprint],
+    runner: &dyn crate::pkgmanager::CommandRunner,
+) -> Result<()> {
+    if stop_procs.is_empty() {
+        return Ok(());
+    }
+    let mut terms_set = std::collections::BTreeSet::new();
+    for app in apps {
+        for t in ScanQuery::from_packages(&app.name, &app.packages).terms {
+            terms_set.insert(t);
+        }
+    }
+    let terms: Vec<String> = terms_set.into_iter().collect();
+    let stopped = stop_processes(stop_procs, &terms, runner)?;
+    if !stopped.is_empty() {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_purge_app_action(
     term: &mut TerminalGuard,
@@ -1854,15 +1934,6 @@ fn start_purge_app_action(
     let all_paths = collect_purge_paths(&app, purge_native);
     if !validate_targets_deletable(state, &all_paths, guard) {
         return Ok(());
-    }
-
-    let runner = RealCommandRunner::from_paths(paths);
-    if !stop_procs.is_empty() {
-        let terms = ScanQuery::from_packages(&app.name, &app.packages).terms;
-        let stopped = stop_processes(&stop_procs, &terms, &runner)?;
-        if !stopped.is_empty() {
-            std::thread::sleep(Duration::from_millis(150));
-        }
     }
 
     let size_mode = state.size_mode;
@@ -1885,6 +1956,7 @@ fn start_purge_app_action(
                         reclaimed: 0,
                         backup_note: String::new(),
                         purge_native,
+                        stop_procs,
                         references,
                         clean_mimeapps,
                         error: Some(("Cancelled".into(), "Purge cancelled before start.".into())),
@@ -1904,6 +1976,7 @@ fn start_purge_app_action(
                             reclaimed,
                             backup_note,
                             purge_native,
+                            stop_procs,
                             references,
                             clean_mimeapps,
                             error,
@@ -1916,6 +1989,7 @@ fn start_purge_app_action(
                             reclaimed: 0,
                             backup_note: String::new(),
                             purge_native,
+                            stop_procs,
                             references,
                             clean_mimeapps,
                             error: Some((
@@ -1939,6 +2013,7 @@ fn start_purge_app_action(
         reclaimed,
         String::new(),
         purge_native,
+        stop_procs,
         references,
         clean_mimeapps,
         paths,
@@ -1948,15 +2023,35 @@ fn start_purge_app_action(
     )
 }
 
+fn retain_non_failed_manager_paths(
+    paths_vec: &mut Vec<PathBuf>,
+    failed_managers: &std::collections::BTreeSet<(&'static str, String)>,
+    sys_paths: &SystemPaths,
+) {
+    if failed_managers.is_empty() {
+        return;
+    }
+    let flatpak_dir = sys_paths.home.join(".var/app");
+    let snap_dir = sys_paths.home.join("snap");
+    paths_vec.retain(|p| {
+        !failed_managers.iter().any(|(mgr, cid)| match *mgr {
+            "flatpak" => p.starts_with(flatpak_dir.join(cid)),
+            "snap" => p.starts_with(snap_dir.join(cid)),
+            _ => false,
+        })
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn continue_purge_after_backup(
     term: &mut TerminalGuard,
     state: &mut TuiState,
     app: AppFootprint,
-    all_paths: Vec<PathBuf>,
+    mut all_paths: Vec<PathBuf>,
     reclaimed: u64,
     backup_note: String,
     purge_native: bool,
+    stop_procs: Vec<RunningProcess>,
     references: Vec<ConfigReference>,
     clean_mimeapps: bool,
     paths: &SystemPaths,
@@ -1965,32 +2060,53 @@ fn continue_purge_after_backup(
     action_rx: &mut Option<Receiver<ActionMessage>>,
 ) -> Result<()> {
     let runner = RealCommandRunner::from_paths(paths);
+    stop_app_processes_after_backup(&stop_procs, std::slice::from_ref(&app), &runner)?;
+
     let mut uninstalled_pkg_bytes = 0u64;
+    let mut pkg_errors = Vec::new();
+    let mut failed_managers = std::collections::BTreeSet::new();
+    let mut has_native = false;
+    let mut succeeded_native = 0usize;
+
     if purge_native {
         for pkg in &app.packages {
             if pkg.manager == "standalone" {
                 continue;
             }
+            has_native = true;
             term.suspend()?;
             let res = uninstall_via_manager(pkg, &runner, guard, false);
             term.resume()?;
             match res {
                 Ok(_) => {
+                    succeeded_native += 1;
                     uninstalled_pkg_bytes =
                         uninstalled_pkg_bytes.saturating_add(pkg.installed_size_bytes);
                     state.mark_package_uninstalled(&app.name, pkg.manager, &pkg.canonical_id);
                 }
                 Err(err) => {
-                    state.popup = Popup::Notice {
-                        title: "Package Removal Failed".into(),
-                        message: err.to_string(),
-                        is_error: true,
-                    };
-                    return Ok(());
+                    failed_managers.insert((pkg.manager, pkg.canonical_id.clone()));
+                    pkg_errors.push(format!("[{}] {}: {err}", pkg.manager, pkg.canonical_id));
                 }
             }
         }
     }
+
+    let partial_pkg_failure = !pkg_errors.is_empty();
+    let has_standalone = app.packages.iter().any(|p| p.manager == "standalone");
+    if has_native && partial_pkg_failure && succeeded_native == 0 && !has_standalone {
+        state.popup = Popup::Notice {
+            title: "Package Removal Failed".into(),
+            message: pkg_errors.join("; "),
+            is_error: true,
+        };
+        return Ok(());
+    }
+
+    if partial_pkg_failure {
+        retain_non_failed_manager_paths(&mut all_paths, &failed_managers, paths);
+    }
+    let failed_list: Vec<(&'static str, String)> = failed_managers.into_iter().collect();
 
     let paths_c = paths.clone();
     let guard_c = guard.clone();
@@ -2012,6 +2128,20 @@ fn continue_purge_after_backup(
                 &paths_c,
                 &guard_c,
             );
+            let mut errs = pkg_errors;
+            if let Some(m) = err_opt {
+                errs.push(m);
+            }
+            let combined_err = if errs.is_empty() {
+                None
+            } else {
+                let title = if partial_pkg_failure {
+                    "Partial Purge Failure"
+                } else {
+                    "Purge Error"
+                };
+                Some((title.into(), errs.join("; ")))
+            };
             let _ = tx.send(done_msg(ActionOutcome::PurgeRemoveDone {
                 app,
                 removed,
@@ -2019,9 +2149,11 @@ fn continue_purge_after_backup(
                 uninstalled_pkg_bytes,
                 backup_note,
                 purge_native,
+                partial_pkg_failure,
+                failed_managers: failed_list,
                 references,
                 clean_mimeapps,
-                error: err_opt.map(|m| ("Purge Error".into(), m)),
+                error: combined_err,
             }));
         },
     );
@@ -2035,6 +2167,9 @@ fn start_batch_purge_action(
     apps: Vec<AppFootprint>,
     do_backup: bool,
     purge_native: bool,
+    stop_procs: Vec<RunningProcess>,
+    references: Vec<ConfigReference>,
+    clean_mimeapps: bool,
     paths: &SystemPaths,
     guard: &SafetyGuard,
     action_cancel: &mut Arc<AtomicBool>,
@@ -2071,6 +2206,9 @@ fn start_batch_purge_action(
                             reclaimed: 0,
                             backup_notes,
                             purge_native,
+                            stop_procs,
+                            references,
+                            clean_mimeapps,
                             error: Some(("Cancelled".into(), "Batch purge cancelled.".into())),
                         }));
                         return;
@@ -2095,6 +2233,9 @@ fn start_batch_purge_action(
                                 reclaimed: 0,
                                 backup_notes,
                                 purge_native,
+                                stop_procs,
+                                references,
+                                clean_mimeapps,
                                 error: Some(("Backup Failed".into(), err_msg)),
                             }));
                             return;
@@ -2107,6 +2248,9 @@ fn start_batch_purge_action(
                     reclaimed,
                     backup_notes,
                     purge_native,
+                    stop_procs,
+                    references,
+                    clean_mimeapps,
                     error: None,
                 }));
             },
@@ -2125,6 +2269,9 @@ fn start_batch_purge_action(
         reclaimed,
         backup_notes,
         purge_native,
+        stop_procs,
+        references,
+        clean_mimeapps,
         paths,
         guard,
         action_cancel,
@@ -2137,41 +2284,56 @@ fn continue_batch_after_backup(
     term: &mut TerminalGuard,
     state: &mut TuiState,
     apps: Vec<AppFootprint>,
-    app_paths: Vec<Vec<PathBuf>>,
+    mut app_paths: Vec<Vec<PathBuf>>,
     reclaimed: u64,
     backup_notes: Vec<String>,
     purge_native: bool,
+    stop_procs: Vec<RunningProcess>,
+    references: Vec<ConfigReference>,
+    clean_mimeapps: bool,
     paths: &SystemPaths,
     guard: &SafetyGuard,
     action_cancel: &mut Arc<AtomicBool>,
     action_rx: &mut Option<Receiver<ActionMessage>>,
 ) -> Result<()> {
     let runner = RealCommandRunner::from_paths(paths);
+    stop_app_processes_after_backup(&stop_procs, &apps, &runner)?;
+
     let mut uninstalled_bytes = 0u64;
+    let mut pkg_errors = Vec::new();
+    let mut app_pkg_failed = vec![false; apps.len()];
+
     if purge_native {
-        for app in &apps {
+        for (idx, app) in apps.iter().enumerate() {
+            let mut app_had_native = false;
+            let mut app_succeeded_native = 0usize;
+            let mut app_failed_mgrs = std::collections::BTreeSet::new();
             for pkg in &app.packages {
                 if pkg.manager == "standalone" {
                     continue;
                 }
+                app_had_native = true;
                 term.suspend()?;
                 let res = uninstall_via_manager(pkg, &runner, guard, false);
                 term.resume()?;
                 match res {
                     Ok(_) => {
+                        app_succeeded_native += 1;
                         uninstalled_bytes =
                             uninstalled_bytes.saturating_add(pkg.installed_size_bytes);
                         state.mark_package_uninstalled(&app.name, pkg.manager, &pkg.canonical_id);
                     }
                     Err(err) => {
-                        state.popup = Popup::Notice {
-                            title: "Package Removal Failed".into(),
-                            message: format!("{}: {err}", app.name),
-                            is_error: true,
-                        };
-                        return Ok(());
+                        app_pkg_failed[idx] = true;
+                        app_failed_mgrs.insert((pkg.manager, pkg.canonical_id.clone()));
+                        pkg_errors.push(format!("{}: [{}] {err}", app.name, pkg.manager));
                     }
                 }
+            }
+            if app_had_native && app_pkg_failed[idx] && app_succeeded_native == 0 {
+                app_paths[idx].clear();
+            } else if !app_failed_mgrs.is_empty() {
+                retain_non_failed_manager_paths(&mut app_paths[idx], &app_failed_mgrs, paths);
             }
         }
     }
@@ -2189,17 +2351,27 @@ fn continue_batch_after_backup(
         action_rx,
         move |tx, cancel| {
             let mut purged_apps = Vec::with_capacity(apps.len());
+            let mut succeeded_apps = Vec::new();
             let mut removed_all = Vec::new();
-            for (app, targets) in apps.into_iter().zip(app_paths) {
+            let mut file_errors = pkg_errors;
+            for ((app, targets), pkg_failed) in apps.into_iter().zip(app_paths).zip(app_pkg_failed)
+            {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
                         purged_apps,
                         removed_all,
                         reclaimed: reclaimed.saturating_add(uninstalled_bytes),
                         backup_count,
+                        succeeded_apps,
+                        references,
+                        clean_mimeapps,
                         error: Some(("Cancelled".into(), "Batch purge cancelled.".into())),
                     }));
                     return;
+                }
+                if pkg_failed && targets.is_empty() {
+                    purged_apps.push((app.name, Vec::new(), false));
+                    continue;
                 }
                 let (removed, err_opt) = remove_targets_step(
                     &tx,
@@ -2210,27 +2382,32 @@ fn continue_batch_after_backup(
                     &guard_c,
                 );
                 removed_all.extend(removed.iter().cloned());
-                let full_purge =
-                    purge_native || !app.packages.iter().any(|p| p.manager != "standalone");
+                let full_purge = (purge_native
+                    || !app.packages.iter().any(|p| p.manager != "standalone"))
+                    && !pkg_failed;
                 let had_err = err_opt.is_some();
-                purged_apps.push((app.name, removed, full_purge && !had_err));
+                purged_apps.push((app.name.clone(), removed, full_purge && !had_err));
+                if !had_err && !pkg_failed {
+                    succeeded_apps.push(app);
+                }
                 if let Some(msg) = err_opt {
-                    let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
-                        purged_apps,
-                        removed_all,
-                        reclaimed: reclaimed.saturating_add(uninstalled_bytes),
-                        backup_count,
-                        error: Some(("Batch Purge Error".into(), msg)),
-                    }));
-                    return;
+                    file_errors.push(msg);
                 }
             }
+            let combined_err = if file_errors.is_empty() {
+                None
+            } else {
+                Some(("Batch Purge Error".into(), file_errors.join("; ")))
+            };
             let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
                 purged_apps,
                 removed_all,
                 reclaimed: reclaimed.saturating_add(uninstalled_bytes),
                 backup_count,
-                error: None,
+                succeeded_apps,
+                references,
+                clean_mimeapps,
+                error: combined_err,
             }));
         },
     );
@@ -2242,6 +2419,57 @@ fn restored_overlaps_scan_root(state: &TuiState, restored: &[PathBuf]) -> bool {
         && restored
             .iter()
             .any(|p| p.starts_with(&state.scan_root) || state.scan_root.starts_with(p))
+}
+
+fn apply_mime_cleanup_for_apps(
+    apps: &[&AppFootprint],
+    mut remaining_refs: Vec<ConfigReference>,
+    clean_mimeapps: bool,
+    show_remaining_popup: bool,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+    state: &mut TuiState,
+) -> Option<String> {
+    if clean_mimeapps {
+        let mimeapps_path = paths.config_dir.join("mimeapps.list");
+        let mut total_cleaned = 0usize;
+        for app in apps {
+            let scan_query = ScanQuery::from_packages(&app.name, &app.packages);
+            match clean_mimeapps_references(&mimeapps_path, &scan_query, guard) {
+                Ok(cnt) => total_cleaned += cnt,
+                Err(err) => return Some(err.to_string()),
+            }
+        }
+        if total_cleaned > 0 {
+            remaining_refs.retain(|r| !r.is_mimeapps);
+            state
+                .status_msg
+                .push_str(&format!(" ({total_cleaned} mimeapps cleaned)"));
+        }
+    }
+    if show_remaining_popup && !remaining_refs.is_empty() {
+        let mut lines: Vec<String> = remaining_refs
+            .iter()
+            .take(6)
+            .map(|r| {
+                format!(
+                    "{}:{} -> {}",
+                    paths.display_path(&r.path),
+                    r.line_number,
+                    r.line_preview
+                )
+            })
+            .collect();
+        if remaining_refs.len() > 6 {
+            lines.push(format!("... and {} more", remaining_refs.len() - 6));
+        }
+        state.popup = Popup::Notice {
+            title: "Purge Complete: Remaining Config Refs".into(),
+            message: lines.join("\n"),
+            is_error: false,
+        };
+    }
+    None
 }
 
 fn handle_action_outcome(
@@ -2283,6 +2511,7 @@ fn handle_action_outcome(
             reclaimed,
             backup_note,
             purge_native,
+            stop_procs,
             references,
             clean_mimeapps,
             error,
@@ -2302,6 +2531,7 @@ fn handle_action_outcome(
                     reclaimed,
                     backup_note,
                     purge_native,
+                    stop_procs,
                     references,
                     clean_mimeapps,
                     paths,
@@ -2318,12 +2548,34 @@ fn handle_action_outcome(
             uninstalled_pkg_bytes,
             backup_note,
             purge_native,
+            partial_pkg_failure,
+            failed_managers,
             references,
             clean_mimeapps,
             error,
         } => {
+            let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
             if let Some((title, msg)) = error {
                 state.remove_deleted_paths(&removed);
+                if partial_pkg_failure && clean_mimeapps {
+                    let mut cleaned_app = app.clone();
+                    cleaned_app.packages.retain(|p| {
+                        !failed_managers
+                            .iter()
+                            .any(|(m, c)| *m == p.manager && *c == p.canonical_id)
+                    });
+                    if !cleaned_app.packages.is_empty() {
+                        let _ = apply_mime_cleanup_for_apps(
+                            &[&cleaned_app],
+                            references,
+                            clean_mimeapps,
+                            false,
+                            paths,
+                            guard,
+                            state,
+                        );
+                    }
+                }
                 state.popup = Popup::Notice {
                     title,
                     message: msg,
@@ -2331,7 +2583,6 @@ fn handle_action_outcome(
                 };
                 return Ok(needs_fs_rescan);
             }
-            let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
             if purge_native || !has_non_standalone {
                 let total_reclaimed = reclaimed.saturating_add(uninstalled_pkg_bytes);
                 state.remove_purged_app(&app.name, &removed);
@@ -2350,49 +2601,21 @@ fn handle_action_outcome(
                     backup_note
                 );
             }
-            let mut remaining_refs = references;
-            if clean_mimeapps {
-                let mimeapps_path = paths.config_dir.join("mimeapps.list");
-                let scan_query = ScanQuery::from_packages(&app.name, &app.packages);
-                match clean_mimeapps_references(&mimeapps_path, &scan_query, guard) {
-                    Ok(cnt) if cnt > 0 => {
-                        remaining_refs.retain(|r| !r.is_mimeapps);
-                        state
-                            .status_msg
-                            .push_str(&format!(" ({cnt} mimeapps cleaned)"));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        state.popup = Popup::Notice {
-                            title: "Mimeapps Cleanup Error".into(),
-                            message: err.to_string(),
-                            is_error: true,
-                        };
-                        return Ok(needs_fs_rescan);
-                    }
-                }
-            }
-            if !remaining_refs.is_empty() {
-                let mut lines: Vec<String> = remaining_refs
-                    .iter()
-                    .take(6)
-                    .map(|r| {
-                        format!(
-                            "{}:{} -> {}",
-                            paths.display_path(&r.path),
-                            r.line_number,
-                            r.line_preview
-                        )
-                    })
-                    .collect();
-                if remaining_refs.len() > 6 {
-                    lines.push(format!("... and {} more", remaining_refs.len() - 6));
-                }
+            if let Some(mime_err) = apply_mime_cleanup_for_apps(
+                &[&app],
+                references,
+                clean_mimeapps,
+                true,
+                paths,
+                guard,
+                state,
+            ) {
                 state.popup = Popup::Notice {
-                    title: "Purge Complete: Remaining Config Refs".into(),
-                    message: lines.join("\n"),
-                    is_error: false,
+                    title: "Mimeapps Cleanup Error".into(),
+                    message: mime_err,
+                    is_error: true,
                 };
+                return Ok(needs_fs_rescan);
             }
         }
         ActionOutcome::BatchBackupReady {
@@ -2401,6 +2624,9 @@ fn handle_action_outcome(
             reclaimed,
             backup_notes,
             purge_native,
+            stop_procs,
+            references,
+            clean_mimeapps,
             error,
         } => {
             if let Some((title, msg)) = error {
@@ -2418,6 +2644,9 @@ fn handle_action_outcome(
                     reclaimed,
                     backup_notes,
                     purge_native,
+                    stop_procs,
+                    references,
+                    clean_mimeapps,
                     paths,
                     guard,
                     action_cancel,
@@ -2430,6 +2659,9 @@ fn handle_action_outcome(
             removed_all,
             reclaimed,
             backup_count,
+            succeeded_apps,
+            references,
+            clean_mimeapps,
             error,
         } => {
             let count = purged_apps.len();
@@ -2442,7 +2674,19 @@ fn handle_action_outcome(
             }
             state.remove_deleted_paths(&removed_all);
             state.marked_apps.clear();
+            let succeeded_refs: Vec<&AppFootprint> = succeeded_apps.iter().collect();
             if let Some((title, msg)) = error {
+                if clean_mimeapps && !succeeded_refs.is_empty() {
+                    let _ = apply_mime_cleanup_for_apps(
+                        &succeeded_refs,
+                        references,
+                        clean_mimeapps,
+                        false,
+                        paths,
+                        guard,
+                        state,
+                    );
+                }
                 state.popup = Popup::Notice {
                     title,
                     message: msg,
@@ -2459,6 +2703,21 @@ fn handle_action_outcome(
                     format_bytes(reclaimed),
                     b_note
                 );
+                if let Some(mime_err) = apply_mime_cleanup_for_apps(
+                    &succeeded_refs,
+                    references,
+                    clean_mimeapps,
+                    true,
+                    paths,
+                    guard,
+                    state,
+                ) {
+                    state.popup = Popup::Notice {
+                        title: "Mimeapps Cleanup Error".into(),
+                        message: mime_err,
+                        is_error: true,
+                    };
+                }
             }
         }
         ActionOutcome::TrashDone {
@@ -3025,5 +3284,68 @@ mod tests {
             insp_rx.recv().unwrap(),
             BgLoadMessage::BackupInspected { entries: Ok(e), .. } if e.len() == 1
         ));
+    }
+
+    #[test]
+    fn partial_health_manager_error_still_cleans_valid_file_targets() {
+        use crate::ui::tui::model::{HealthEntry, HealthKind};
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &Config::default());
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        let dead = paths.data_dir.join("applications/dead.desktop");
+        std::fs::write(&dead, "[Desktop Entry]\nName=Dead\nExec=missing\n").unwrap();
+
+        let entries = vec![
+            HealthEntry {
+                id: "mgr:badpkg".into(),
+                kind: HealthKind::ManagerOrphan {
+                    manager: "nonexistent-mgr".into(),
+                    package: "badpkg".into(),
+                },
+                label: "badpkg".into(),
+                path: None,
+                size_bytes: 0,
+                reason: "orphan pkg".into(),
+            },
+            HealthEntry {
+                id: "desktop:dead".into(),
+                kind: HealthKind::BrokenDesktop,
+                label: "dead.desktop".into(),
+                path: Some(dead.clone()),
+                size_bytes: 40,
+                reason: "missing".into(),
+            },
+        ];
+
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let outcome = execute_health_clean_outcome_with_errors(
+            &tx,
+            &cancel,
+            Vec::new(),
+            0,
+            vec!["[nonexistent-mgr] badpkg: unknown package manager".into()],
+            &entries,
+            false,
+            SizeMode::DiskUsage,
+            &paths,
+            &guard,
+        );
+        match outcome {
+            ActionOutcome::HealthCleanDone {
+                completed_ids,
+                deleted_paths,
+                error: Some((_, msg)),
+                ..
+            } => {
+                assert!(completed_ids.contains(&"desktop:dead".to_string()));
+                assert_eq!(deleted_paths, vec![dead.clone()]);
+                assert!(!dead.exists());
+                assert!(msg.contains("badpkg"));
+            }
+            _ => panic!("expected HealthCleanDone with partial error"),
+        }
     }
 }

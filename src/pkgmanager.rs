@@ -109,6 +109,7 @@ pub(crate) struct BatchPkgInfo {
     pub explicit: bool,
     pub extra_identifiers: Vec<String>,
     pub desktop_stems: Vec<String>,
+    pub opt_paths: Vec<String>,
 }
 
 pub trait PackageManager: Send + Sync {
@@ -121,6 +122,13 @@ pub trait PackageManager: Send + Sync {
         paths: &SystemPaths,
     ) -> Option<InstalledPackage>;
     fn list_installed_names(&self, runner: &dyn CommandRunner, paths: &SystemPaths) -> Vec<String>;
+    fn list_installed_names_checked(
+        &self,
+        runner: &dyn CommandRunner,
+        paths: &SystemPaths,
+    ) -> Option<Vec<String>> {
+        Some(self.list_installed_names(runner, paths))
+    }
     fn list_orphans(&self, runner: &dyn CommandRunner) -> Vec<String> {
         let _ = runner;
         Vec::new()
@@ -168,14 +176,20 @@ pub fn find_matching_packages(
         .collect()
 }
 
-const GENERIC_REVERSE_DNS_TAILS: &[&str] =
-    &["desktop", "app", "client", "gui", "cli", "linux", "bin"];
+const GENERIC_REVERSE_DNS_TAILS: &[&str] = &[
+    "desktop", "app", "client", "gui", "cli", "linux", "bin", "browser",
+];
 
 const PKG_VARIANT_SUFFIXES: &[&str] = &[
     "-appimage",
     "-nightly",
     "-stable",
+    "-unstable",
+    "-snapshot",
+    "-developer",
     "-beta",
+    "-dev",
+    "-canary",
     "-bin",
     "-git",
     "-esr",
@@ -195,8 +209,36 @@ pub(crate) fn is_reverse_dns(id: &str) -> bool {
     lower.contains('.') && RDNS_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
+const GENERIC_REVERSE_DNS_NAMESPACES: &[&str] = &[
+    "gnome",
+    "kde",
+    "plasma",
+    "xfce",
+    "lxqt",
+    "mate",
+    "cinnamon",
+    "freedesktop",
+    "gtk",
+    "qt",
+    "mozilla",
+    "google",
+    "microsoft",
+    "apple",
+    "gnu",
+    "linux",
+    "xdg",
+    "system",
+    "org",
+    "com",
+    "net",
+    "io",
+    "dev",
+    "app",
+];
+
 /// Extracts the meaningful app identifier segment from a reverse-DNS ID,
-/// stepping back one segment when the final token is generic (e.g. `org.telegram.desktop` -> `telegram`).
+/// stepping back one segment when the final token is generic (e.g. `org.telegram.desktop` -> `telegram`),
+/// while refusing to promote broad desktop/vendor namespace prefixes like `gnome` or `kde`.
 pub(crate) fn reverse_dns_app_token(id_lower: &str) -> Option<&str> {
     if !is_reverse_dns(id_lower) {
         return None;
@@ -205,93 +247,385 @@ pub(crate) fn reverse_dns_app_token(id_lower: &str) -> Option<&str> {
     let last = segs.next()?;
     if GENERIC_REVERSE_DNS_TAILS.contains(&last) {
         let prev = segs.next()?;
-        if segs.next().is_some() && prev.len() >= 2 {
+        if segs.next().is_some()
+            && prev.len() >= 2
+            && !GENERIC_REVERSE_DNS_NAMESPACES.contains(&prev)
+        {
             return Some(prev);
         }
         return None;
     }
-    (last.len() >= 2).then_some(last)
+    (!GENERIC_REVERSE_DNS_NAMESPACES.contains(&last) && last.len() >= 2).then_some(last)
+}
+
+pub(crate) fn is_generic_launcher_exec(bin_lower: &str) -> bool {
+    matches!(
+        bin_lower,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "env"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "electron"
+            | "java"
+            | "javaw"
+            | "wine"
+            | "wine64"
+            | "pkexec"
+            | "sudo"
+            | "xdg-open"
+            | "gio"
+            | "flatpak"
+            | "snap"
+            | "steam-runtime"
+            | "files"
+            | "terminal"
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstalledInventory {
+    pub ids: BTreeSet<String>,
+    pub failed_managers: BTreeSet<&'static str>,
+    pub flatpak_ok: bool,
+    pub snap_ok: bool,
+}
+
+const BROWSER_FAMILY_PREFIX_ALIASES: &[(&str, &[&str])] = &[
+    ("brave", &["bravesoftware", "brave", "brave-browser"]),
+    ("google-chrome", &["google-chrome", "chrome"]),
+    ("chromium", &["chromium", "chromium-browser"]),
+    ("microsoft-edge", &["microsoft-edge", "edge"]),
+    ("vivaldi", &["vivaldi"]),
+    ("opera", &["opera"]),
+];
+
+const EXACT_APP_ALIASES: &[(&str, &[&str])] = &[
+    ("firefox", &["mozilla", "firefox"]),
+    ("firefox-developer-edition", &["mozilla", "firefox"]),
+    ("firefox-esr", &["mozilla", "firefox"]),
+    ("firefox-nightly", &["mozilla", "firefox"]),
+    ("firefox-beta", &["mozilla", "firefox"]),
+    ("chrome", &["google-chrome", "chrome"]),
+    ("ungoogled-chromium", &["chromium", "chromium-browser"]),
+    ("chromium-browser", &["chromium"]),
+    ("edge", &["microsoft-edge", "edge"]),
+    ("librewolf", &["librewolf"]),
+    ("librewolf-community", &["librewolf"]),
+    ("floorp", &["floorp"]),
+    ("thorium", &["thorium", "thorium-browser"]),
+    ("thorium-browser", &["thorium", "thorium-browser"]),
+    ("waterfox", &["waterfox"]),
+    ("helium", &["helium", "helium-browser"]),
+    ("helium-browser", &["helium", "helium-browser"]),
+    ("torbrowser", &["torbrowser", "tor-browser", "tor browser"]),
+    (
+        "torbrowser-launcher",
+        &["torbrowser", "tor-browser", "tor browser"],
+    ),
+    ("tor-browser", &["torbrowser", "tor-browser", "tor browser"]),
+    ("zen", &["zen", "zen-browser"]),
+    ("zen-browser", &["zen", "zen-browser"]),
+    ("zen_browser", &["zen", "zen-browser"]),
+    ("zen-twilight", &["zen", "zen-browser"]),
+    ("visual-studio-code", &["code"]),
+    ("vscode", &["code"]),
+    ("hyprland", &["hypr"]),
+    ("neovim", &["nvim"]),
+    ("heroic-games-launcher", &["heroic"]),
+    ("com.heroicgameslauncher.hgl", &["heroic"]),
+    ("obs-studio", &["obs"]),
+    ("jetbrains-toolbox", &["jetbrains"]),
+    ("intellij-idea-community", &["jetbrains"]),
+    ("intellij-idea-ultimate", &["jetbrains"]),
+    ("pycharm", &["jetbrains"]),
+    ("pycharm-community", &["jetbrains"]),
+    ("pycharm-professional", &["jetbrains"]),
+    ("clion", &["jetbrains"]),
+    ("webstorm", &["jetbrains"]),
+    ("goland", &["jetbrains"]),
+    ("rustrover", &["jetbrains"]),
+    ("rider", &["jetbrains"]),
+    ("datagrip", &["jetbrains"]),
+    ("phpstorm", &["jetbrains"]),
+    ("rubymine", &["jetbrains"]),
+    ("unityhub", &["unity3d", "unity-hub", "unityhub", "unity"]),
+    ("unity", &["unity3d", "unity-hub", "unityhub", "unity"]),
+    ("agy", &["antigravity", "agy"]),
+    ("antigravity", &["antigravity", "agy"]),
+    ("mysql", &["mysqldb", "mysql"]),
+    ("mysqld", &["mysqldb", "mysql"]),
+    ("mariadb", &["mysqldb", "mysql"]),
+    ("mariadbd", &["mysqldb", "mysql"]),
+    ("lampp", &["mysqldb", "mysql"]),
+    ("cachyos-kernel-manager", &["cachyos-km", "cachyos"]),
+];
+
+fn is_generic_pkg_subtoken(tok: &str) -> bool {
+    matches!(
+        tok,
+        "gtk"
+            | "gtk2"
+            | "gtk3"
+            | "gtk4"
+            | "qt"
+            | "qt5"
+            | "qt6"
+            | "qtbase"
+            | "configtool"
+            | "common"
+            | "data"
+            | "bin"
+            | "lib"
+            | "libs"
+            | "devel"
+            | "dev"
+            | "headers"
+            | "doc"
+            | "docs"
+            | "utils"
+            | "tools"
+            | "plugins"
+            | "plugin"
+            | "theme"
+            | "themes"
+            | "icons"
+            | "wayland"
+            | "x11"
+            | "chinese-addons"
+            | "table-extra"
+    )
+}
+
+fn expand_ecosystem_prefix_aliases(key: &str, out: &mut BTreeSet<String>) {
+    for distro in ["cachyos", "garuda", "endeavouros", "manjaro"] {
+        if key.starts_with(distro) && key.as_bytes().get(distro.len()) == Some(&b'-') {
+            out.insert(distro.to_string());
+        }
+    }
+    for ime_prefix in ["fcitx5-", "fcitx-", "ibus-"] {
+        if let Some(rest) = key.strip_prefix(ime_prefix)
+            && rest.len() >= 2
+            && !is_generic_pkg_subtoken(rest)
+        {
+            out.insert(rest.to_string());
+        }
+    }
+    if let Some(rest) = key.strip_prefix("lib")
+        && rest.len() >= 4
+        && !is_generic_pkg_subtoken(rest)
+    {
+        out.insert(rest.to_string());
+    }
+    if matches!(
+        key,
+        "qt5" | "qt6" | "qt5ct" | "qt6ct" | "qt5-base" | "qt6-base"
+    ) {
+        out.insert("qtproject".to_string());
+    }
+    for qt_prefix in ["qt5-", "qt6-"] {
+        if let Some(rest) = key.strip_prefix(qt_prefix)
+            && rest.len() >= 3
+            && !is_generic_pkg_subtoken(rest)
+        {
+            out.insert(format!("qt{rest}"));
+        }
+    }
 }
 
 /// Expands a lowercased installed package/binary identifier with its reverse-DNS app token,
-/// stripped packaging suffix (e.g. `brave-bin` -> `brave`), and well-known XDG folder aliases.
+/// iteratively stripped packaging suffixes (e.g. `foo-bin-git` -> `foo-bin`, `foo`),
+/// ecosystem/library/IME prefixes (`fcitx5-mozc`, `libqalculate`, `qt6-virtualkeyboard`),
+/// and well-known XDG folder / browser aliases.
 pub(crate) fn expand_installed_aliases(id_lower: &str, out: &mut BTreeSet<String>) {
     out.insert(id_lower.to_string());
+    let mut keys: Vec<&str> = vec![id_lower];
     if let Some(tok) = reverse_dns_app_token(id_lower) {
         out.insert(tok.to_string());
+        keys.push(tok);
     }
-    let mut base = id_lower;
-    for suffix in PKG_VARIANT_SUFFIXES {
-        if let Some(stripped) = id_lower.strip_suffix(suffix)
-            && stripped.len() >= 2
-        {
-            out.insert(stripped.to_string());
-            base = stripped;
+    let mut cur = id_lower;
+    loop {
+        let mut stripped_any = false;
+        for suffix in PKG_VARIANT_SUFFIXES {
+            if let Some(stripped) = cur.strip_suffix(suffix)
+                && stripped.len() >= 2
+            {
+                out.insert(stripped.to_string());
+                cur = stripped;
+                keys.push(cur);
+                stripped_any = true;
+                break;
+            }
+        }
+        if !stripped_any {
             break;
         }
     }
-    for key in [id_lower, base] {
-        match key {
-            "firefox" | "firefox-developer-edition" => {
-                out.insert("mozilla".into());
+    for key in keys {
+        expand_ecosystem_prefix_aliases(key, out);
+        for (prefix, aliases) in BROWSER_FAMILY_PREFIX_ALIASES {
+            if key
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            {
+                for alias in *aliases {
+                    out.insert((*alias).to_string());
+                }
             }
-            "brave" | "brave-browser" => {
-                out.insert("bravesoftware".into());
+        }
+        for (exact, aliases) in EXACT_APP_ALIASES {
+            if key == *exact {
+                for alias in *aliases {
+                    out.insert((*alias).to_string());
+                }
             }
-            "visual-studio-code" | "vscode" => {
-                out.insert("code".into());
-            }
-            "hyprland" => {
-                out.insert("hypr".into());
-            }
-            "neovim" => {
-                out.insert("nvim".into());
-            }
-            "heroic-games-launcher" | "com.heroicgameslauncher.hgl" => {
-                out.insert("heroic".into());
-            }
-            "obs-studio" => {
-                out.insert("obs".into());
-            }
-            "zen-browser" => {
-                out.insert("zen".into());
-            }
-            "jetbrains-toolbox"
-            | "intellij-idea-community"
-            | "intellij-idea-ultimate"
-            | "pycharm"
-            | "pycharm-community"
-            | "pycharm-professional"
-            | "clion"
-            | "webstorm"
-            | "goland"
-            | "rustrover"
-            | "rider"
-            | "datagrip"
-            | "phpstorm"
-            | "rubymine" => {
-                out.insert("jetbrains".into());
-            }
-            _ => {}
         }
     }
+}
+
+pub fn collect_installed_inventory(
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+) -> InstalledInventory {
+    let mut inv = InstalledInventory {
+        ids: BTreeSet::new(),
+        failed_managers: BTreeSet::new(),
+        flatpak_ok: true,
+        snap_ok: true,
+    };
+
+    for mgr in detect_available(runner) {
+        let name = mgr.name();
+        if name == "flatpak" {
+            match flatpak::try_list_installed_apps(runner) {
+                Some(apps) => {
+                    for entry in apps {
+                        let id_trimmed = entry.app_id.trim();
+                        if !id_trimmed.is_empty() {
+                            expand_installed_aliases(
+                                &id_trimmed.to_ascii_lowercase(),
+                                &mut inv.ids,
+                            );
+                        }
+                        let app_name = entry.app_name.trim();
+                        if !app_name.is_empty() {
+                            expand_installed_aliases(&app_name.to_ascii_lowercase(), &mut inv.ids);
+                        }
+                    }
+                }
+                None => {
+                    inv.flatpak_ok = false;
+                    inv.failed_managers.insert("flatpak");
+                }
+            }
+            continue;
+        }
+        if name == "snap" {
+            match snap::try_list_installed_snaps(runner) {
+                Some(snaps) => {
+                    for s in snaps {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            expand_installed_aliases(&trimmed.to_ascii_lowercase(), &mut inv.ids);
+                        }
+                    }
+                }
+                None => {
+                    inv.snap_ok = false;
+                    inv.failed_managers.insert("snap");
+                }
+            }
+            continue;
+        }
+
+        let batch_opt = match name {
+            "pacman" => pacman::list_batch_packages(runner),
+            "apt" => apt::list_batch_packages(runner, paths),
+            "dnf" | "zypper" => rpm_list_batch(name, runner),
+            _ => None,
+        };
+        if let Some(batch) = batch_opt {
+            for info in batch {
+                let trimmed = info.name.trim();
+                if !trimmed.is_empty() {
+                    expand_installed_aliases(&trimmed.to_ascii_lowercase(), &mut inv.ids);
+                }
+                for stem in &info.desktop_stems {
+                    let s = stem.trim().to_ascii_lowercase();
+                    if !s.is_empty() && !is_generic_launcher_exec(&s) {
+                        expand_installed_aliases(&s, &mut inv.ids);
+                    }
+                }
+                for extra in &info.extra_identifiers {
+                    let e = extra.trim().to_ascii_lowercase();
+                    if !e.is_empty() && !is_generic_launcher_exec(&e) {
+                        expand_installed_aliases(&e, &mut inv.ids);
+                    }
+                }
+            }
+            continue;
+        }
+
+        match mgr.list_installed_names_checked(runner, paths) {
+            Some(names) => {
+                for raw in names {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        expand_installed_aliases(&trimmed.to_ascii_lowercase(), &mut inv.ids);
+                    }
+                }
+            }
+            None => {
+                inv.failed_managers.insert(name);
+            }
+        }
+    }
+
+    for sys_app in crate::scanner::desktop::list_system_desktop_apps(paths) {
+        let active = sys_app.exec_present
+            || sys_app
+                .flatpak_app_id_lower
+                .as_deref()
+                .is_some_and(|fp| inv.ids.contains(fp));
+        if !active {
+            continue;
+        }
+        expand_installed_aliases(&sys_app.stem_lower, &mut inv.ids);
+        if let Some(ref wm) = sys_app.wm_class_lower {
+            expand_installed_aliases(wm, &mut inv.ids);
+        }
+        if let Some(ref exec_bin) = sys_app.exec_bin_lower
+            && !is_generic_launcher_exec(exec_bin)
+        {
+            expand_installed_aliases(exec_bin, &mut inv.ids);
+        }
+        for wrapped in &sys_app.wrapper_bins_lower {
+            if !is_generic_launcher_exec(wrapped) {
+                expand_installed_aliases(wrapped, &mut inv.ids);
+            }
+        }
+        if let Some(ref disp) = sys_app.name_lower
+            && !is_generic_launcher_exec(disp)
+        {
+            expand_installed_aliases(disp, &mut inv.ids);
+        }
+    }
+
+    inv
 }
 
 pub fn collect_installed_identifiers(
     runner: &dyn CommandRunner,
     paths: &SystemPaths,
 ) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for mgr in detect_available(runner) {
-        for name in mgr.list_installed_names(runner, paths) {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                let lower = trimmed.to_ascii_lowercase();
-                expand_installed_aliases(&lower, &mut ids);
-            }
-        }
-    }
-    ids
+    collect_installed_inventory(runner, paths).ids
 }
 
 pub fn collect_manager_orphans(runner: &dyn CommandRunner) -> Vec<(String, String)> {
@@ -326,11 +660,11 @@ pub(crate) fn maybe_sudo(args: &[&str], runner: &dyn CommandRunner) -> Vec<Strin
     cmd
 }
 
-pub(crate) fn lines_from_cmd(
+pub(crate) fn try_lines_from_cmd(
     runner: &dyn CommandRunner,
     program: &str,
     args: &[&str],
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     runner
         .run(program, args)
         .ok()
@@ -343,7 +677,14 @@ pub(crate) fn lines_from_cmd(
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
+}
+
+pub(crate) fn lines_from_cmd(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[&str],
+) -> Vec<String> {
+    try_lines_from_cmd(runner, program, args).unwrap_or_default()
 }
 
 pub(crate) fn parse_human_size(raw: &str) -> u64 {
@@ -433,8 +774,12 @@ pub(crate) fn rpm_find_package(
     })
 }
 
+pub(crate) fn rpm_try_list_installed(runner: &dyn CommandRunner) -> Option<Vec<String>> {
+    try_lines_from_cmd(runner, "rpm", &["-qa", "--qf", "%{NAME}\\n"])
+}
+
 pub(crate) fn rpm_list_installed(runner: &dyn CommandRunner) -> Vec<String> {
-    lines_from_cmd(runner, "rpm", &["-qa", "--qf", "%{NAME}\\n"])
+    rpm_try_list_installed(runner).unwrap_or_default()
 }
 
 pub(crate) fn rpm_list_batch(
@@ -447,25 +792,67 @@ pub(crate) fn rpm_list_batch(
     if out.status_code != 0 {
         return None;
     }
-    let pkgs = out
-        .stdout
-        .lines()
-        .filter_map(|line| {
-            let (name, size_s) = line.split_once('\t')?;
-            let name = name.trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some(BatchPkgInfo {
+    let mut name_to_idx: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut pkgs: Vec<BatchPkgInfo> = Vec::new();
+    for line in out.stdout.lines() {
+        let Some((name, size_s)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let size_bytes = size_s.trim().parse::<u64>().unwrap_or(0);
+        if let Some(&idx) = name_to_idx.get(name) {
+            pkgs[idx].installed_size_bytes =
+                pkgs[idx].installed_size_bytes.saturating_add(size_bytes);
+        } else {
+            name_to_idx.insert(name.to_string(), pkgs.len());
+            pkgs.push(BatchPkgInfo {
                 manager,
                 name: name.to_string(),
-                installed_size_bytes: size_s.trim().parse::<u64>().unwrap_or(0),
+                installed_size_bytes: size_bytes,
                 explicit: true,
                 extra_identifiers: Vec::new(),
                 desktop_stems: Vec::new(),
-            })
-        })
-        .collect();
+                opt_paths: Vec::new(),
+            });
+        }
+    }
+    if pkgs.is_empty() {
+        return None;
+    }
+
+    if let Ok(files_out) = runner.run("rpm", &["-qa", "--qf", "[%{=NAME}\\t%{FILENAMES}\\n]"])
+        && files_out.status_code == 0
+    {
+        let mut extra_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        let mut desktop_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        let mut opt_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); pkgs.len()];
+        for line in files_out.stdout.lines() {
+            let Some((pkg_name, path_part)) = line.split_once('\t') else {
+                continue;
+            };
+            if let Some(&idx) = name_to_idx.get(pkg_name.trim()) {
+                let p_trimmed = path_part.trim();
+                record_filelist_path(
+                    p_trimmed,
+                    &mut extra_sets[idx],
+                    Some(&mut desktop_sets[idx]),
+                );
+                if let Some(opt_rel) = extract_opt_bundle_rel(p_trimmed) {
+                    opt_sets[idx].insert(opt_rel);
+                }
+            }
+        }
+        for (idx, pkg) in pkgs.iter_mut().enumerate() {
+            pkg.extra_identifiers = std::mem::take(&mut extra_sets[idx]).into_iter().collect();
+            pkg.desktop_stems = std::mem::take(&mut desktop_sets[idx]).into_iter().collect();
+            pkg.opt_paths = std::mem::take(&mut opt_sets[idx]).into_iter().collect();
+        }
+    }
+
     Some(pkgs)
 }
 
@@ -494,6 +881,20 @@ pub(crate) fn execute_uninstall_cmd(
         });
     }
     Ok(format!("Executed {joined}"))
+}
+
+pub(crate) fn extract_opt_bundle_rel(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("/opt/")?;
+    let mut segs = rest.split('/').filter(|s| !s.is_empty());
+    let first = segs.next()?;
+    if matches!(
+        first.to_ascii_lowercase().as_str(),
+        "google" | "microsoft" | "jetbrains" | "mozilla"
+    ) {
+        segs.next().map(|sub| format!("{first}/{sub}"))
+    } else {
+        Some(first.to_string())
+    }
 }
 
 pub(crate) fn record_filelist_path(
@@ -533,6 +934,14 @@ pub(crate) fn record_filelist_path(
             } else {
                 ids.insert(first.to_string());
             }
+        }
+        if p.parent()
+            .and_then(|par| par.file_name())
+            .and_then(|n| n.to_str())
+            == Some("bin")
+            && let Some(exec_name) = p.file_name().and_then(|n| n.to_str())
+        {
+            ids.insert(exec_name.to_string());
         }
     }
 }
@@ -1165,5 +1574,99 @@ mod tests {
         assert!(ids.contains("pycharm"));
         assert!(!ids.contains("jetbrains"));
         assert!(ids.contains("discord") || ids.contains("Discord"));
+    }
+
+    #[test]
+    fn browser_aliases_multi_suffix_stripping_and_rpm_filelists() {
+        assert_eq!(reverse_dns_app_token("com.brave.browser"), Some("brave"));
+
+        let mut aliases = BTreeSet::new();
+        expand_installed_aliases("com.brave.browser", &mut aliases);
+        assert!(aliases.contains("brave"));
+        assert!(aliases.contains("bravesoftware"));
+
+        let mut multi = BTreeSet::new();
+        expand_installed_aliases("zen-browser-bin", &mut multi);
+        assert!(multi.contains("zen-browser"));
+        assert!(multi.contains("zen"));
+
+        let mut stacked = BTreeSet::new();
+        expand_installed_aliases("fooapp-bin-git", &mut stacked);
+        assert!(stacked.contains("fooapp-bin"));
+        assert!(stacked.contains("fooapp"));
+
+        for (pkg, expected) in [
+            ("google-chrome-stable", "google-chrome"),
+            ("ungoogled-chromium", "chromium"),
+            ("vivaldi-snapshot", "vivaldi"),
+            ("microsoft-edge-beta", "microsoft-edge"),
+            ("opera-developer", "opera"),
+            ("librewolf", "librewolf"),
+            ("floorp", "floorp"),
+            ("thorium-browser", "thorium"),
+            ("waterfox", "waterfox"),
+            ("helium-browser", "helium"),
+            ("torbrowser-launcher", "torbrowser"),
+        ] {
+            let mut out = BTreeSet::new();
+            expand_installed_aliases(pkg, &mut out);
+            assert!(
+                out.contains(expected),
+                "expected alias '{expected}' for '{pkg}', got: {out:?}"
+            );
+        }
+
+        let rpm_runner = FakeRunner::new(vec!["rpm"])
+            .with_cmd("rpm", &["-qa", "--qf", "%{NAME}\\t%{SIZE}\\n"], 0, "google-chrome-stable\t1024\n")
+            .with_cmd(
+                "rpm",
+                &["-qa", "--qf", "[%{=NAME}\\t%{FILENAMES}\\n]"],
+                0,
+                "google-chrome-stable\t/usr/share/applications/google-chrome.desktop\ngoogle-chrome-stable\t/opt/google/chrome/chrome\n",
+            );
+        let batch = rpm_list_batch("dnf", &rpm_runner).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].desktop_stems.iter().any(|s| s == "google-chrome"));
+        assert!(batch[0].extra_identifiers.iter().any(|s| s == "chrome"));
+    }
+
+    #[test]
+    fn distro_browser_channel_library_ime_qt_and_app_aliases_protect_active_configs() {
+        for (pkg, expected) in [
+            ("brave-origin-bin", "bravesoftware"),
+            ("brave-beta-bin", "bravesoftware"),
+            ("brave-nightly", "bravesoftware"),
+            ("fcitx5-mozc", "mozc"),
+            ("ibus-anthy", "anthy"),
+            ("libqalculate", "qalculate"),
+            ("qt6-virtualkeyboard", "qtvirtualkeyboard"),
+            ("qt6-base", "qtproject"),
+            ("unityhub", "unity3d"),
+            ("unityhub", "unity-hub"),
+            ("cachyos-hello", "cachyos"),
+            ("cachyos-kernel-manager", "cachyos-km"),
+            ("agy", "antigravity"),
+            ("mysql", "mysqldb"),
+            ("mariadb", "mysqldb"),
+        ] {
+            let mut out = BTreeSet::new();
+            expand_installed_aliases(pkg, &mut out);
+            assert!(
+                out.contains(expected),
+                "expected alias '{expected}' for '{pkg}', got: {out:?}"
+            );
+        }
+
+        // Guard against over-broad prefix stripping (never emit short/generic toolkit tokens)
+        let mut guard_out = BTreeSet::new();
+        expand_installed_aliases("fcitx5-qt", &mut guard_out);
+        assert!(!guard_out.contains("qt"));
+        expand_installed_aliases("libmicrodns", &mut guard_out);
+        assert!(!guard_out.contains("micro"));
+
+        // Native packages bundling executables under /opt/<bundle>/bin/<exec> expose exec names
+        let mut opt_ids = BTreeSet::new();
+        record_filelist_path("/opt/brave-origin-bin/bin/brave", &mut opt_ids, None);
+        assert!(opt_ids.contains("brave"));
     }
 }
