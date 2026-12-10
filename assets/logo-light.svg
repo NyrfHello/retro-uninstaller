@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 242 52" fill="none">
-  <polygon points="22,8 31,8 21,44 12,44" fill="#f59e0b" />
-  <polygon points="35,8 44,8 34,44 25,44" fill="#f59e0b" opacity="0.38" />
-  <text x="56" y="44" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Inter, Helvetica, Arial, sans-serif" font-size="48" font-weight="700" letter-spacing="-1.5">flense<tspan fill="#f59e0b" dx="2">.</tspan></text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 198 52" fill="none">
+  <rect x="14" y="10" width="28" height="8" rx="2.5" fill="#f59e0b" />
+  <rect x="8" y="22" width="34" height="8" rx="2.5" fill="#f59e0b" opacity="0.55" />
+  <rect x="8" y="34" width="34" height="8" rx="2.5" fill="#f59e0b" opacity="0.25" />
+  <text x="54" y="43" fill="#1f2328" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Inter, Helvetica, Arial, sans-serif" font-size="46" font-weight="700" letter-spacing="-1.5">slsm<tspan fill="#f59e0b" dx="2">.</tspan></text>
 </svg>
