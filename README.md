@@ -5,13 +5,13 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-      <img src="assets/flense-logo-light.svg" width="575" alt="flense">
+      <img src="assets/flense-logo-light.svg" width="725" alt="flense">
     </picture>
   </a>
 </p>
 
 <p align="center">
-  Find heavy apps in one size-sorted list, purge <code>$HOME</code> leftovers cleanly, and undo mistakes with <code>.tar.gz</code> rollbacks.
+  find heavy apps in one sorted list, purge <code>$HOME</code> leftovers cleanly, and undo mistakes with <code>.tar.gz</code> rollbacks.
 </p>
 
 <p align="center">
