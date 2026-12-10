@@ -6,6 +6,9 @@
       <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
       <img src="assets/flense-logo-light.svg" width="460" alt="flense">
+      <h6 align="center">
+        "simple linux storage manager"
+      </h6>
     </picture>
   </a>
 </p>
