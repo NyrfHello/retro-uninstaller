@@ -1,15 +1,17 @@
+<h1></h1>
 
 <p align="center">
   <a href="https://github.com/NyrfHello/flense">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-      <img src="assets/flense-logo-light.svg" width="470" alt="flense">
+      <img src="assets/flense-logo-light.svg" width="575" alt="flense">
     </picture>
-      <p align="center">
-        Find heavy apps in one size-sorted list, purge <code>$HOME</code> leftovers cleanly, and undo mistakes with <code>.tar.gz</code> rollbacks.
-    </p>
   </a>
+</p>
+
+<p align="center">
+  Find heavy apps in one size-sorted list, purge <code>$HOME</code> leftovers cleanly, and undo mistakes with <code>.tar.gz</code> rollbacks.
 </p>
 
 <p align="center">
