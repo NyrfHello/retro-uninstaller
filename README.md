@@ -1,15 +1,27 @@
----
 
-<img width="1457" height="142" alt="image" src="https://github.com/user-attachments/assets/ed958e79-3028-4c59-a29b-b8e6ed4de5ce" />
+<p align="center">
+  <a href="https://github.com/NyrfHello/flense">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+      <img src="assets/flense-logo-light.svg" width="470" alt="flense">
+    </picture>
+      <p align="center">
+        Find heavy apps in one size-sorted list, purge <code>$HOME</code> leftovers cleanly, and undo mistakes with <code>.tar.gz</code> rollbacks.
+    </p>
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NyrfHello/retro-uninstaller/ci.yml?branch=main&label=CI" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Linux-lightgrey.svg" alt="Platform: Linux">
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="Rust: 1.88+"></a>
+</p>
 
 ---
 
 **A simple Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
-
-[![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
-[![Rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
 
 <img width="1213" height="297" alt="retro-uninstaller TUI preview" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
