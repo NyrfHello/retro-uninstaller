@@ -1,23 +1,45 @@
-## smfl : storage manager for linux
+<div align="center">
+  <img width="560" height="168" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
 
-**A simple Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
+  <p>
+    <strong>Storage Manager for Linux</strong><br />
+    Find heavy apps in a size-sorted App List and remove leftovers cleanly with <code>.tar.gz</code> rollback.
+  </p>
 
-[![CI](https://github.com/NyrfHello/smfl/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/smfl/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/smfl)
-[![Rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
+  <p>
+    <a href="https://github.com/NyrfHello/smfl/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NyrfHello/smfl/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT" /></a>
+    <a href="https://github.com/NyrfHello/smfl"><img src="https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square" alt="Platform: Linux" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square" alt="Rust: 1.88+" /></a>
+  </p>
+
+  <p>
+    <a href="#installation">Install</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#tui-keybindings">Keybindings</a> ·
+    <a href="#safety-model">Safety</a>
+  </p>
+
+  <img width="1175" height="694" alt="tui" src="https://github.com/user-attachments/assets/79dbf520-5a6c-4ffc-83b7-bfae8c6c1652" />
+</div>
 
 ---
 
-## Overview
+## Features
 
-When your Linux disk fills up, finding where heavy apps are hiding across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt` usually means diving into nested folders or guessing package names one by one.
+When your Linux disk fills up, heavy apps are often scattered across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt`. `smfl` brings them into one view so you can find what is taking space and remove it safely without digging through nested folders:
 
-`smfl` puts everything in one size-sorted **App List** first, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
+- **Instant Size-Sorted App List:** Opens directly on the **Apps** tab sorted largest-first across native packages, Flatpak, Snap, AppImages, and `$HOME` orphans.
 
-1. **Instant App List (TUI):** Opens straight to a largest-first list of installed apps (native, Flatpak, Snap, AppImages) and `$HOME` orphans. Press `Tab` for a folder explorer.
+- **Interactive Disk Explorer (`Tab`):** Non-blocking `ncdu`-style TUI folder scanner with usage bars, hardlink deduplication, live search, and single-key navigation.
 
-2. **Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes system packages, wipes leftover configs, caches, launchers, and `systemd` units, and creates a `.tar.gz` rollback archive before deleting.
+- **Six-Layer Residual Purge (`purge`):** Uninstalls system packages, stops running processes, previews dependencies, removes leftover XDG config/data/cache/state dirs, `.desktop` launchers, and `systemd` user units, and cleans broken `mimeapps.list` entries.
+
+- **Multi-Backend Detection:** Supports `pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, `$PATH` executables, and standalone binaries or AppImages.
+
+- **System Health Diagnostics (`scan` / `Ctrl+h`):** Finds and cleans orphaned app dirs, broken `.desktop` launchers, dead symlinks, broken `systemd` units, and orphaned dependencies.
+
+- **Safety Guard, Trash & Rollbacks (`restore`):** Protects critical OS subtrees and custom `[safelist]` rules via [`SafetyGuard`](src/safety.rs), supports FreeDesktop Trash (`x`), hands off cleanly to `sudo` when needed, and creates `.tar.gz` rollback archives before purging.
 
 Want to test it risk-free first? `--dry-run` never modifies disk:
 
@@ -26,26 +48,11 @@ smfl scan                         # find orphaned app dirs, broken launchers & d
 smfl purge discord --dry-run -t   # preview exact residual tree before deleting anything
 ```
 
----
-
-## Why `smfl`?
-
-- **Unified, size-sorted App List:** Spot heavy apps immediately in a single list sorted largest-first (accounting for `$HOME` data and AppImages) without diving through nested folders.
-
-- **Interactive disk explorer (`Tab`):** Switch straight into a built-in TUI folder explorer whenever you want to drill down into directory usage manually.
-
-- **Complete `$HOME` leftover cleanup:** Uninstall apps and wipe the residual clutter package managers leave behind across `.config`, `.cache`, `.desktop` entries, and `systemd` units.
-
-- **Automatic `.tar.gz` rollbacks (`restore`):** Archives removed files automatically before purging so you can undo any cleanup cleanly with `restore`.
-
----
-
-## Terminal Preview
-
-### Deep Residual Purge (`smfl purge discord`)
+<details>
+<summary><strong>CLI Output Preview (<code>smfl purge discord</code>)</strong></summary>
 
 ```text
-[SMFL v0.1.0]
+[SMFL v0.2.0]
 -------------------------------------------------------------------------
 Target: discord (Detected via flatpak, pacman)
 -------------------------------------------------------------------------
@@ -77,24 +84,11 @@ Target: discord (Detected via flatpak, pacman)
 [★] Complete! Reclaimed 2.09 GB of disk space. System is clean.
 ```
 
----
-
-## Key Features
-
-- **Combined Footprint App List:** Opens directly on the **Apps** tab sorted largest-first by total disk usage (system package plus `$HOME` residuals) across native packages, Flatpak, Snap, AppImages, and orphan folders.
-
-- **Interactive Disk Explorer (`Tab`):** Non-blocking background directory scanner with visual usage bars, hardlink deduplication, and single-key TUI navigation.
-
-- **Multi-Backend Detection:** Supports `pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, `$PATH` executables, and standalone binaries or AppImages.
-
-- **Six-Layer Residual Cleanup:** Stops running processes, previews dependencies, removes XDG config/data/cache/state directories, `.desktop` launchers, icons, and `systemd` user units, and audits dangling `mimeapps.list` or dotfile references.
-
-- **System Health Diagnostics (`scan` / `Ctrl+h`):** Detects and cleans orphaned app directories, broken launchers, dead symlinks, broken `systemd` user units, and orphaned package dependencies.
-
-- **Safety Guard, Trash & Rollbacks:** Locks critical OS paths and custom `[safelist]` entries, supports FreeDesktop Move-to-Trash, and creates `.tar.gz` backups before purging for collision-safe `restore`.
+</details>
 
 ---
 ## Supported Distributions
+
 <details>
 <summary><strong>View All Supported Distributions List</strong></summary>
 
@@ -131,8 +125,8 @@ bash install.sh
 ```
 
 * **Update:** Re-run `install.sh` outside a local git checkout.
-* **Pin a version / force source build:** Set `SMFL_VERSION=v0.1.0` or `SMFL_INSTALL_MODE=source`.
-* **Uninstall:** Delete the installed binary (and optionally `~/.config/smfl` and `~/.cache/smfl`):
+* **Pin a version / force source build:** Set `SMFL_VERSION=v0.2.0` or `SMFL_INSTALL_MODE=source`.
+* **Uninstall:** Delete the installed binary (and optionally `~/.config/smfl` and `~/.local/share/smfl`):
   ```bash
   rm -f ~/.local/bin/smfl   # or: sudo rm -f /usr/local/bin/smfl
   ```
