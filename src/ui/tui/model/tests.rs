@@ -551,15 +551,15 @@ fn settings_menu_opens_on_z_toggles_persisted_and_view_options_and_emits_save() 
         }
     ));
 
-    // Move down to Theme (item 1) and cycle theme -> Cyber/Amber
+    // Move down to Theme (item 1) and cycle theme: Plain -> Retro
     st.handle_key(key(KeyCode::Down), &guard);
     assert!(matches!(st.popup, Popup::Settings { cursor: 1 }));
     let eff = st.handle_key(key(KeyCode::Right), &guard);
-    assert_eq!(st.theme, ThemeName::Amber);
+    assert_eq!(st.theme, ThemeName::Retro);
     assert!(matches!(
         eff,
         TuiEffect::SaveConfigSettings {
-            theme: ThemeName::Amber,
+            theme: ThemeName::Retro,
             ..
         }
     ));
