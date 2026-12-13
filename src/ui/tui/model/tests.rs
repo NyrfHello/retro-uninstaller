@@ -1416,7 +1416,7 @@ fn apps_multi_mark_batch_purge_mimeapps_toggle_deep_scan_and_toolchain_cache_tri
     }
     st.handle_key(key(KeyCode::Esc), &guard);
 
-    // ConfirmPurgeApp 'r' toggles clean_mimeapps when mimeapps reference is present
+    // ConfirmPurgeApp 'r' toggles clean_mimeapps when mimeapps reference is present (defaults ON via open_confirm_purge_app_with_deps)
     st.popup = Popup::ConfirmPurgeApp {
         app: st.apps[0].clone(),
         confirm_yes: false,
@@ -1441,7 +1441,35 @@ fn apps_multi_mark_batch_purge_mimeapps_toggle_deep_scan_and_toolchain_cache_tri
     }
     st.handle_key(key(KeyCode::Esc), &guard);
 
-    // SettingItem::DeepScan toggles deep_scan and emits StartAppsScan when on Apps
+    // open_confirm_purge_app_with_deps enables clean_mimeapps automatically when mimeapps refs exist
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(
+        paths.config_dir.join("mimeapps.list"),
+        "[Default Applications]\ntext/plain=alpha.desktop\n",
+    )
+    .unwrap();
+    st.open_confirm_purge_app_with_deps("alpha", vec![], vec![], vec![]);
+    match st.popup {
+        Popup::ConfirmPurgeApp { clean_mimeapps, .. } => assert!(clean_mimeapps),
+        ref other => panic!("expected ConfirmPurgeApp, got {other:?}"),
+    }
+    st.handle_key(key(KeyCode::Esc), &guard);
+
+    // ConfirmSudoRemove emits ExecuteSudoRemove on 'y' / Enter after selecting Yes
+    st.popup = Popup::ConfirmSudoRemove {
+        targets: vec![paths.system_opt.join("manual-app")],
+        confirm_yes: false,
+        scroll: 0,
+    };
+    st.handle_key(key(KeyCode::Tab), &guard);
+    let sudo_eff = st.handle_key(key(KeyCode::Enter), &guard);
+    assert!(matches!(
+        sudo_eff,
+        TuiEffect::ExecuteSudoRemove { ref targets } if targets == &[paths.system_opt.join("manual-app")]
+    ));
+
+    // SettingItem::DeepScan toggles deep_scan (defaults ON) and emits StartAppsScan when on Apps
+    assert!(st.deep_scan);
     st.handle_key(key(KeyCode::Char('z')), &guard);
     let deep_idx = SETTING_ITEMS
         .iter()
@@ -1449,8 +1477,12 @@ fn apps_multi_mark_batch_purge_mimeapps_toggle_deep_scan_and_toolchain_cache_tri
         .unwrap();
     st.popup = Popup::Settings { cursor: deep_idx };
     let eff = st.handle_key(key(KeyCode::Char(' ')), &guard);
-    assert!(st.deep_scan);
+    assert!(!st.deep_scan);
     assert!(matches!(eff, TuiEffect::StartAppsScan));
+    st.apps_scanning = false;
+    let eff2 = st.handle_key(key(KeyCode::Char(' ')), &guard);
+    assert!(st.deep_scan);
+    assert!(matches!(eff2, TuiEffect::StartAppsScan));
     st.popup = Popup::None;
 
     // T (Trim Cache) preserves huggingface/yay/torch caches while still targeting mesa cache

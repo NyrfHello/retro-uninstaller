@@ -467,7 +467,7 @@ mod tests {
             paths.data_dir.join("keyrings"),
             paths.config_dir.join("autostart/app.desktop"),
             paths.cache_dir.join("smfl"),
-            paths.cache_dir.join("smfl/backups/x.tar.gz"),
+            paths.data_dir.join("smfl/backups/x.tar.gz"),
             paths.config_dir.join("smfl"),
             paths.home.join(".ssh"),
             paths.home.join(".ssh/id_ed25519"),

@@ -60,7 +60,7 @@ pub(crate) fn match_in_list(
                 canonical_id: name.clone(),
                 display_name: name.clone(),
                 extra_identifiers: vec![name.clone()],
-                uninstall_cmd: maybe_sudo(&["snap", "remove", name], runner),
+                uninstall_cmd: maybe_sudo(&["snap", "remove", "--purge", name], runner),
                 standalone_paths: Vec::new(),
                 installed_size_bytes: snap_installed_size(name, paths),
             });

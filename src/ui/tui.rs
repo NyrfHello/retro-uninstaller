@@ -150,7 +150,9 @@ pub fn run_tui(
         auto_backup,
         paths.clone(),
     );
-    state.deep_scan = deep;
+    if deep {
+        state.deep_scan = true;
+    }
     state.pending_fs_target = Some(scan_root);
     state.fs_scanning = true;
     state.apply_config(&active_config, active_palette);
@@ -718,6 +720,18 @@ pub fn run_tui(
                                     &mut action_cancel,
                                     &mut action_rx,
                                 )?;
+                            }
+                            TuiEffect::ExecuteSudoRemove { targets } => {
+                                if actions::run_sudo_remove_action(
+                                    &mut term, &mut state, targets, paths, guard,
+                                )? {
+                                    trigger_fs_rescan(
+                                        &mut state,
+                                        paths,
+                                        &mut fs_cancel,
+                                        &mut fs_rx,
+                                    );
+                                }
                             }
                             TuiEffect::SaveConfigSettings {
                                 auto_backup,

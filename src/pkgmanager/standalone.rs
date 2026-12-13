@@ -233,6 +233,7 @@ fn is_system_non_standalone_exec(bin_path: &Path, paths: &SystemPaths) -> bool {
             || p.starts_with("/nix/store/")
             || p.starts_with("/run/")
             || p.starts_with(paths.backup_dir())
+            || p.starts_with(paths.legacy_backup_dir())
             || p.starts_with(paths.data_dir.join("Trash"))
             || p.starts_with(paths.data_dir.join("flatpak"))
     };

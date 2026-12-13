@@ -312,6 +312,11 @@ pub enum Popup {
         clean_mimeapps: bool,
         scroll: usize,
     },
+    ConfirmSudoRemove {
+        targets: Vec<PathBuf>,
+        confirm_yes: bool,
+        scroll: usize,
+    },
     Notice {
         title: String,
         message: String,
@@ -377,6 +382,9 @@ pub enum TuiEffect {
         stop_procs: Vec<RunningProcess>,
         references: Vec<ConfigReference>,
         clean_mimeapps: bool,
+    },
+    ExecuteSudoRemove {
+        targets: Vec<PathBuf>,
     },
     SaveConfigSettings {
         auto_backup: bool,
@@ -539,7 +547,7 @@ impl TuiState {
             show_counts: true,
             show_mtime: false,
             show_hidden: true,
-            deep_scan: false,
+            deep_scan: true,
             auto_backup,
             theme: ThemeName::Plain,
             confirm_prompt: true,

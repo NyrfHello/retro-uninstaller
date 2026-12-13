@@ -236,18 +236,18 @@ fn render_children(
 }
 
 fn is_protected_smfl_cache_dir(path: &Path, paths: &SystemPaths) -> bool {
-    let app_cache = paths.cache_dir.join("smfl");
-    if path.starts_with(&app_cache) {
-        return true;
-    }
-    if path.components().any(|c| c.as_os_str() == "smfl")
-        && let (Ok(p_canon), Ok(app_canon)) = (
-            std::fs::canonicalize(path),
-            std::fs::canonicalize(&app_cache),
-        )
-        && p_canon.starts_with(app_canon)
-    {
-        return true;
+    let protected = [paths.cache_dir.join("smfl"), paths.backup_dir()];
+    for app_dir in &protected {
+        if path.starts_with(app_dir) {
+            return true;
+        }
+        if path.components().any(|c| c.as_os_str() == "smfl")
+            && let (Ok(p_canon), Ok(app_canon)) =
+                (std::fs::canonicalize(path), std::fs::canonicalize(app_dir))
+            && p_canon.starts_with(app_canon)
+        {
+            return true;
+        }
     }
     false
 }

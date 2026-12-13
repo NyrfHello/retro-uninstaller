@@ -8,9 +8,12 @@ use std::time::Duration;
 use super::TerminalGuard;
 use crate::backup;
 use crate::disktree::size::format_bytes;
-use crate::error::Result;
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
-use crate::pkgmanager::{RealCommandRunner, all_managers, pacman, uninstall_via_manager};
+use crate::pkgmanager::{
+    CommandRunner, RealCommandRunner, all_managers, format_sudo_rm_preview, is_effective_root,
+    pacman, remove_paths_with_sudo, uninstall_via_manager,
+};
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
 use crate::scanner::references::{ConfigReference, clean_mimeapps_references};
@@ -147,6 +150,7 @@ pub(super) fn trigger_fs_rescan(
 pub(super) enum ActionOutcome {
     Delete {
         removed: Vec<PathBuf>,
+        perm_denied: Vec<PathBuf>,
         reclaimed: u64,
         backup_note: String,
         error: Option<(String, String)>,
@@ -165,6 +169,7 @@ pub(super) enum ActionOutcome {
     PurgeRemoveDone {
         app: AppFootprint,
         removed: Vec<PathBuf>,
+        perm_denied: Vec<PathBuf>,
         reclaimed: u64,
         uninstalled_pkg_bytes: u64,
         backup_note: String,
@@ -189,6 +194,7 @@ pub(super) enum ActionOutcome {
     BatchRemoveDone {
         purged_apps: Vec<(String, Vec<PathBuf>, bool)>,
         removed_all: Vec<PathBuf>,
+        perm_denied: Vec<PathBuf>,
         reclaimed: u64,
         backup_count: usize,
         succeeded_apps: Vec<AppFootprint>,
@@ -295,6 +301,65 @@ fn run_backup_step(
     }
 }
 
+struct RemoveTargetsResult {
+    removed: Vec<PathBuf>,
+    perm_denied: Vec<PathBuf>,
+    error: Option<String>,
+}
+
+fn can_offer_sudo_remove(perm_denied: &[PathBuf], paths: &SystemPaths) -> bool {
+    !perm_denied.is_empty()
+        && !is_effective_root()
+        && RealCommandRunner::from_paths(paths).is_available("sudo")
+}
+
+fn run_suspended<F, T>(term: &mut TerminalGuard, cmd_notice: Option<&str>, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    term.suspend()?;
+    if let Some(cmd) = cmd_notice {
+        eprintln!("[smfl] Running: {cmd}");
+    }
+    let res = f();
+    let resume_res = term.resume();
+    if res.is_ok() {
+        resume_res?;
+    } else {
+        let _ = resume_res;
+    }
+    res
+}
+
+fn format_perm_denied_msg(perm_denied: &[PathBuf], paths: &SystemPaths) -> String {
+    let shown: Vec<String> = perm_denied
+        .iter()
+        .take(3)
+        .map(|p| paths.display_path(p))
+        .collect();
+    let suffix = if perm_denied.len() > 3 {
+        format!(" (+{} more)", perm_denied.len() - 3)
+    } else {
+        String::new()
+    };
+    format!("Permission denied removing {}{suffix}", shown.join(", "))
+}
+
+fn combine_remove_error(
+    perm_denied: &[PathBuf],
+    other_err: Option<String>,
+    paths: &SystemPaths,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(m) = other_err {
+        parts.push(m);
+    }
+    if !perm_denied.is_empty() {
+        parts.push(format_perm_denied_msg(perm_denied, paths));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 fn remove_targets_step(
     tx: &mpsc::Sender<ActionMessage>,
     cancel: &AtomicBool,
@@ -302,12 +367,15 @@ fn remove_targets_step(
     targets: &[PathBuf],
     paths: &SystemPaths,
     guard: &SafetyGuard,
-) -> (Vec<PathBuf>, Option<String>) {
+) -> RemoveTargetsResult {
     let mut removed = Vec::new();
+    let mut perm_denied = Vec::new();
+    let mut errors = Vec::new();
     let total = targets.len();
     for (idx, p) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return (removed, Some("Operation cancelled by user.".into()));
+            errors.push("Operation cancelled by user.".to_string());
+            break;
         }
         let _ = tx.send(ActionMessage::Progress {
             title: title.to_string(),
@@ -317,15 +385,18 @@ fn remove_targets_step(
         });
         match guard.safe_remove(p) {
             Ok(()) => removed.push(p.clone()),
-            Err(err) => {
-                return (
-                    removed,
-                    Some(format!("Failed removing {}: {err}", paths.display_path(p))),
-                );
+            Err(SmflError::Io(ref err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                perm_denied.push(p.clone());
             }
+            Err(err) => errors.push(format!("Failed removing {}: {err}", paths.display_path(p))),
         }
     }
-    (removed, None)
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    RemoveTargetsResult {
+        removed,
+        perm_denied,
+        error,
+    }
 }
 
 fn execute_trash_targets_step(
@@ -610,8 +681,9 @@ fn execute_health_files_and_mimeapps_step(
         }
     }
 
-    let (removed_paths, err_opt) =
-        remove_targets_step(tx, cancel, "Health Cleanup", &fs_targets, paths, guard);
+    let step = remove_targets_step(tx, cancel, "Health Cleanup", &fs_targets, paths, guard);
+    let removed_paths = step.removed;
+    let err_opt = combine_remove_error(&step.perm_denied, step.error, paths);
     let mut completed_ids: Vec<String> = fs_entries
         .iter()
         .filter(|(_, p)| removed_paths.contains(p))
@@ -820,9 +892,10 @@ pub(super) fn start_health_clean_action(
                 pkg_errors.push(format!("[{manager}] {package}: package not found"));
                 continue;
             };
-            term.suspend()?;
-            let res = uninstall_via_manager(&pkg, &runner, guard, false);
-            term.resume()?;
+            let notice = (!pkg.uninstall_cmd.is_empty()).then(|| pkg.uninstall_cmd.join(" "));
+            let res = run_suspended(term, notice.as_deref(), || {
+                uninstall_via_manager(&pkg, &runner, guard, false)
+            });
             match res {
                 Ok(_) => {
                     pkg_reclaimed = pkg_reclaimed.saturating_add(pkg.installed_size_bytes);
@@ -1038,6 +1111,7 @@ pub(super) fn start_delete_action(
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tx.send(done_msg(ActionOutcome::Delete {
                         removed: Vec::new(),
+                        perm_denied: Vec::new(),
                         reclaimed: 0,
                         backup_note,
                         error: Some((
@@ -1058,6 +1132,7 @@ pub(super) fn start_delete_action(
                     Err(err) => {
                         let _ = tx.send(done_msg(ActionOutcome::Delete {
                             removed: Vec::new(),
+                            perm_denied: Vec::new(),
                             reclaimed: 0,
                             backup_note,
                             error: Some((
@@ -1069,13 +1144,19 @@ pub(super) fn start_delete_action(
                     }
                 }
             }
-            let (removed, err_opt) =
+            let step =
                 remove_targets_step(&tx, &cancel, "Deleting Files", &targets, &paths_c, &guard_c);
+            let reclaimed_actual = if step.perm_denied.is_empty() {
+                reclaimed
+            } else {
+                reclaimed.saturating_sub(measure_paths_unique(&step.perm_denied, size_mode))
+            };
             let _ = tx.send(done_msg(ActionOutcome::Delete {
-                removed,
-                reclaimed,
+                removed: step.removed,
+                perm_denied: step.perm_denied,
+                reclaimed: reclaimed_actual,
                 backup_note,
-                error: err_opt.map(|m| ("Deletion Error".into(), m)),
+                error: step.error.map(|m| ("Deletion Error".into(), m)),
             }));
         },
     );
@@ -1293,9 +1374,10 @@ fn continue_purge_after_backup(
                 continue;
             }
             has_native = true;
-            term.suspend()?;
-            let res = uninstall_via_manager(pkg, &runner, guard, false);
-            term.resume()?;
+            let notice = (!pkg.uninstall_cmd.is_empty()).then(|| pkg.uninstall_cmd.join(" "));
+            let res = run_suspended(term, notice.as_deref(), || {
+                uninstall_via_manager(pkg, &runner, guard, false)
+            });
             match res {
                 Ok(_) => {
                     succeeded_native += 1;
@@ -1331,6 +1413,7 @@ fn continue_purge_after_backup(
     let guard_c = guard.clone();
     let total = all_paths.len();
     let app_name = app.name.clone();
+    let size_mode = state.size_mode;
     spawn_action_worker(
         state,
         "Purging Residuals",
@@ -1339,7 +1422,7 @@ fn continue_purge_after_backup(
         action_cancel,
         action_rx,
         move |tx, cancel| {
-            let (removed, err_opt) = remove_targets_step(
+            let step = remove_targets_step(
                 &tx,
                 &cancel,
                 "Purging Residuals",
@@ -1347,8 +1430,13 @@ fn continue_purge_after_backup(
                 &paths_c,
                 &guard_c,
             );
+            let reclaimed_actual = if step.perm_denied.is_empty() {
+                reclaimed
+            } else {
+                reclaimed.saturating_sub(measure_paths_unique(&step.perm_denied, size_mode))
+            };
             let mut errs = pkg_errors;
-            if let Some(m) = err_opt {
+            if let Some(m) = step.error {
                 errs.push(m);
             }
             let combined_err = if errs.is_empty() {
@@ -1363,8 +1451,9 @@ fn continue_purge_after_backup(
             };
             let _ = tx.send(done_msg(ActionOutcome::PurgeRemoveDone {
                 app,
-                removed,
-                reclaimed,
+                removed: step.removed,
+                perm_denied: step.perm_denied,
+                reclaimed: reclaimed_actual,
                 uninstalled_pkg_bytes,
                 backup_note,
                 purge_native,
@@ -1532,9 +1621,10 @@ fn continue_batch_after_backup(
                     continue;
                 }
                 app_had_native = true;
-                term.suspend()?;
-                let res = uninstall_via_manager(pkg, &runner, guard, false);
-                term.resume()?;
+                let notice = (!pkg.uninstall_cmd.is_empty()).then(|| pkg.uninstall_cmd.join(" "));
+                let res = run_suspended(term, notice.as_deref(), || {
+                    uninstall_via_manager(pkg, &runner, guard, false)
+                });
                 match res {
                     Ok(_) => {
                         app_succeeded_native += 1;
@@ -1561,6 +1651,7 @@ fn continue_batch_after_backup(
     let guard_c = guard.clone();
     let backup_count = backup_notes.iter().filter(|s| !s.is_empty()).count();
     let total_apps = apps.len();
+    let size_mode = state.size_mode;
     spawn_action_worker(
         state,
         "Purging Selected Apps",
@@ -1572,6 +1663,7 @@ fn continue_batch_after_backup(
             let mut purged_apps = Vec::with_capacity(apps.len());
             let mut succeeded_apps = Vec::new();
             let mut removed_all = Vec::new();
+            let mut perm_denied_all = Vec::new();
             let mut file_errors = pkg_errors;
             for ((app, targets), pkg_failed) in apps.into_iter().zip(app_paths).zip(app_pkg_failed)
             {
@@ -1579,6 +1671,7 @@ fn continue_batch_after_backup(
                     let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
                         purged_apps,
                         removed_all,
+                        perm_denied: perm_denied_all,
                         reclaimed: reclaimed.saturating_add(uninstalled_bytes),
                         backup_count,
                         succeeded_apps,
@@ -1592,7 +1685,7 @@ fn continue_batch_after_backup(
                     purged_apps.push((app.name, Vec::new(), false));
                     continue;
                 }
-                let (removed, err_opt) = remove_targets_step(
+                let step = remove_targets_step(
                     &tx,
                     &cancel,
                     &format!("Purging {}", app.name),
@@ -1600,19 +1693,27 @@ fn continue_batch_after_backup(
                     &paths_c,
                     &guard_c,
                 );
-                removed_all.extend(removed.iter().cloned());
+                removed_all.extend(step.removed.iter().cloned());
+                let app_perm_denied = !step.perm_denied.is_empty();
+                perm_denied_all.extend(step.perm_denied);
                 let full_purge = (purge_native
                     || !app.packages.iter().any(|p| p.manager != "standalone"))
-                    && !pkg_failed;
-                let had_err = err_opt.is_some();
-                purged_apps.push((app.name.clone(), removed, full_purge && !had_err));
-                if !had_err && !pkg_failed {
+                    && !pkg_failed
+                    && !app_perm_denied;
+                let had_err = step.error.is_some();
+                purged_apps.push((app.name.clone(), step.removed, full_purge && !had_err));
+                if !had_err && !pkg_failed && !app_perm_denied {
                     succeeded_apps.push(app);
                 }
-                if let Some(msg) = err_opt {
+                if let Some(msg) = step.error {
                     file_errors.push(msg);
                 }
             }
+            let reclaimed_actual = if perm_denied_all.is_empty() {
+                reclaimed
+            } else {
+                reclaimed.saturating_sub(measure_paths_unique(&perm_denied_all, size_mode))
+            };
             let combined_err = if file_errors.is_empty() {
                 None
             } else {
@@ -1621,7 +1722,8 @@ fn continue_batch_after_backup(
             let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
                 purged_apps,
                 removed_all,
-                reclaimed: reclaimed.saturating_add(uninstalled_bytes),
+                perm_denied: perm_denied_all,
+                reclaimed: reclaimed_actual.saturating_add(uninstalled_bytes),
                 backup_count,
                 succeeded_apps,
                 references,
@@ -1691,6 +1793,89 @@ fn apply_mime_cleanup_for_apps(
     None
 }
 
+pub(super) fn run_sudo_remove_action(
+    term: &mut TerminalGuard,
+    state: &mut TuiState,
+    targets: Vec<PathBuf>,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> Result<bool> {
+    let runner = RealCommandRunner::from_paths(paths);
+    for p in &targets {
+        if let Err(err) = guard.check_deletable(p) {
+            state.popup = Popup::Notice {
+                title: "Safety Guardrail Blocked".into(),
+                message: err.to_string(),
+                is_error: true,
+            };
+            return Ok(false);
+        }
+    }
+    let notice = format_sudo_rm_preview(&targets);
+    let res = run_suspended(term, Some(&notice), || {
+        remove_paths_with_sudo(&targets, guard, &runner)
+    });
+    match res {
+        Ok(()) => {
+            let needs_fs_rescan = restored_overlaps_scan_root(state, &targets);
+            state.remove_deleted_paths(&targets);
+            state.status_msg = format!("Removed {} root-owned path(s) with sudo", targets.len());
+            Ok(needs_fs_rescan)
+        }
+        Err(err) => {
+            state.popup = Popup::Notice {
+                title: "Sudo Removal Failed".into(),
+                message: err.to_string(),
+                is_error: true,
+            };
+            Ok(false)
+        }
+    }
+}
+
+fn finish_with_perm_denied(
+    state: &mut TuiState,
+    perm_denied: Vec<PathBuf>,
+    error: Option<(String, String)>,
+    err_title: &str,
+    paths: &SystemPaths,
+) -> bool {
+    if let Some((title, msg)) = error {
+        let full_msg = if perm_denied.is_empty() {
+            msg
+        } else {
+            format!("{msg}; {}", format_perm_denied_msg(&perm_denied, paths))
+        };
+        state.popup = Popup::Notice {
+            title,
+            message: full_msg,
+            is_error: true,
+        };
+        return true;
+    }
+    if can_offer_sudo_remove(&perm_denied, paths) {
+        state.status_msg = format!(
+            "{} root-owned path(s) require sudo (No skips them safely)",
+            perm_denied.len()
+        );
+        state.popup = Popup::ConfirmSudoRemove {
+            targets: perm_denied,
+            confirm_yes: false,
+            scroll: 0,
+        };
+        return true;
+    }
+    if !perm_denied.is_empty() {
+        state.popup = Popup::Notice {
+            title: err_title.into(),
+            message: format_perm_denied_msg(&perm_denied, paths),
+            is_error: true,
+        };
+        return true;
+    }
+    false
+}
+
 pub(super) fn handle_action_outcome(
     term: &mut TerminalGuard,
     state: &mut TuiState,
@@ -1704,18 +1889,13 @@ pub(super) fn handle_action_outcome(
     match outcome {
         ActionOutcome::Delete {
             removed,
+            perm_denied,
             reclaimed,
             backup_note,
             error,
         } => {
             state.remove_deleted_paths(&removed);
-            if let Some((title, msg)) = error {
-                state.popup = Popup::Notice {
-                    title,
-                    message: msg,
-                    is_error: true,
-                };
-            } else {
+            if !finish_with_perm_denied(state, perm_denied, error, "Deletion Error", paths) {
                 state.status_msg = format!(
                     "Removed {} item(s), reclaimed {}{}",
                     removed.len(),
@@ -1763,6 +1943,7 @@ pub(super) fn handle_action_outcome(
         ActionOutcome::PurgeRemoveDone {
             app,
             removed,
+            perm_denied,
             reclaimed,
             uninstalled_pkg_bytes,
             backup_note,
@@ -1774,16 +1955,16 @@ pub(super) fn handle_action_outcome(
             error,
         } => {
             let has_non_standalone = app.packages.iter().any(|p| p.manager != "standalone");
-            if let Some((title, msg)) = error {
+            if error.is_some() || !perm_denied.is_empty() {
                 state.remove_deleted_paths(&removed);
-                if partial_pkg_failure && clean_mimeapps {
+                if (partial_pkg_failure || error.is_none()) && clean_mimeapps {
                     let mut cleaned_app = app.clone();
                     cleaned_app.packages.retain(|p| {
                         !failed_managers
                             .iter()
                             .any(|(m, c)| *m == p.manager && *c == p.canonical_id)
                     });
-                    if !cleaned_app.packages.is_empty() {
+                    if !cleaned_app.packages.is_empty() || error.is_none() {
                         let _ = apply_mime_cleanup_for_apps(
                             &[&cleaned_app],
                             references,
@@ -1795,11 +1976,7 @@ pub(super) fn handle_action_outcome(
                         );
                     }
                 }
-                state.popup = Popup::Notice {
-                    title,
-                    message: msg,
-                    is_error: true,
-                };
+                finish_with_perm_denied(state, perm_denied, error, "Purge Error", paths);
                 return Ok(needs_fs_rescan);
             }
             if purge_native || !has_non_standalone {
@@ -1876,6 +2053,7 @@ pub(super) fn handle_action_outcome(
         ActionOutcome::BatchRemoveDone {
             purged_apps,
             removed_all,
+            perm_denied,
             reclaimed,
             backup_count,
             succeeded_apps,
@@ -1894,7 +2072,7 @@ pub(super) fn handle_action_outcome(
             state.remove_deleted_paths(&removed_all);
             state.marked_apps.clear();
             let succeeded_refs: Vec<&AppFootprint> = succeeded_apps.iter().collect();
-            if let Some((title, msg)) = error {
+            if error.is_some() || !perm_denied.is_empty() {
                 if clean_mimeapps && !succeeded_refs.is_empty() {
                     let _ = apply_mime_cleanup_for_apps(
                         &succeeded_refs,
@@ -1906,11 +2084,7 @@ pub(super) fn handle_action_outcome(
                         state,
                     );
                 }
-                state.popup = Popup::Notice {
-                    title,
-                    message: msg,
-                    is_error: true,
-                };
+                finish_with_perm_denied(state, perm_denied, error, "Batch Purge Error", paths);
             } else {
                 let b_note = if backup_count > 0 {
                     format!(" ({backup_count} backup(s))")
@@ -2263,7 +2437,7 @@ mod tests {
         // Cancellation stops remove_targets_step before removing targets
         let (tx, rx) = mpsc::channel();
         let cancel_on = AtomicBool::new(true);
-        let (removed_cancel, err_cancel) = remove_targets_step(
+        let res_cancel = remove_targets_step(
             &tx,
             &cancel_on,
             "Delete",
@@ -2271,13 +2445,17 @@ mod tests {
             &paths,
             &guard,
         );
-        assert!(removed_cancel.is_empty());
-        assert_eq!(err_cancel.as_deref(), Some("Operation cancelled by user."));
+        assert!(res_cancel.removed.is_empty());
+        assert!(res_cancel.perm_denied.is_empty());
+        assert_eq!(
+            res_cancel.error.as_deref(),
+            Some("Operation cancelled by user.")
+        );
         assert!(doomed_b.exists());
 
         // Normal removal deletes all targets and emits ActionMessage::Progress
         let cancel_off = AtomicBool::new(false);
-        let (removed_ok, err_ok) = remove_targets_step(
+        let res_ok = remove_targets_step(
             &tx,
             &cancel_off,
             "Delete",
@@ -2285,8 +2463,9 @@ mod tests {
             &paths,
             &guard,
         );
-        assert!(err_ok.is_none());
-        assert_eq!(removed_ok, vec![doomed_a.clone(), doomed_b.clone()]);
+        assert!(res_ok.error.is_none());
+        assert!(res_ok.perm_denied.is_empty());
+        assert_eq!(res_ok.removed, vec![doomed_a.clone(), doomed_b.clone()]);
         assert!(!doomed_a.exists() && !doomed_b.exists());
         assert!(
             rx.try_iter()
@@ -2569,5 +2748,61 @@ mod tests {
             }
             _ => panic!("expected HealthCleanDone with partial error"),
         }
+    }
+
+    #[test]
+    fn remove_targets_step_continues_past_errors_and_perm_denied_opens_sudo_confirm() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let cfg = Config::default();
+        let guard = SafetyGuard::new(&paths, &cfg);
+
+        // Provide mock `sudo` binary in paths.path_dirs[0]
+        std::fs::create_dir_all(&paths.path_dirs[0]).unwrap();
+        let sudo_bin = paths.path_dirs[0].join("sudo");
+        std::fs::write(&sudo_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&sudo_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let valid = paths.cache_dir.join("removable-cache");
+        std::fs::create_dir_all(&valid).unwrap();
+        std::fs::write(valid.join("blob"), b"data").unwrap();
+
+        // When first target fails guardrail, remove_targets_step still removes later valid target
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let protected_target = PathBuf::from("/usr/bin/nonexistent-smfl-test");
+        let step = remove_targets_step(
+            &tx,
+            &cancel,
+            "Delete",
+            &[protected_target, valid.clone()],
+            &paths,
+            &guard,
+        );
+        assert!(step.error.is_some());
+        assert_eq!(step.removed, vec![valid.clone()]);
+        assert!(!valid.exists());
+
+        // When perm_denied paths remain without other errors, finish_with_perm_denied opens ConfirmSudoRemove
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+        let root_path = paths.system_opt.join("manual-app");
+        let opened = finish_with_perm_denied(
+            &mut st,
+            vec![root_path.clone()],
+            None,
+            "Purge Error",
+            &paths,
+        );
+        assert!(opened);
+        assert!(st.status_msg.contains("No skips them safely"));
+        assert!(matches!(
+            st.popup,
+            Popup::ConfirmSudoRemove { ref targets, confirm_yes: false, .. }
+                if targets == &vec![root_path]
+        ));
     }
 }

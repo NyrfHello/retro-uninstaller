@@ -617,6 +617,26 @@ mod tests {
                 .iter()
                 .any(|a| a.path == paths.home.join(".discord"))
         );
+
+        // Protected core $HOME dotfiles (.bashrc, .ssh, .gnupg, .gitconfig) are never matched by deep scan
+        std::fs::write(paths.home.join(".bashrc"), b"export PATH=$PATH\n").unwrap();
+        std::fs::create_dir_all(paths.home.join(".ssh")).unwrap();
+        let bash_q = ScanQuery::from_packages("bash", &[]);
+        let bash_deep = scan_package_residuals(&bash_q, &paths, &cfg, &guard, true).unwrap();
+        assert!(
+            !bash_deep
+                .artifacts
+                .iter()
+                .any(|a| a.path == paths.home.join(".bashrc"))
+        );
+        let ssh_q = ScanQuery::from_packages("ssh", &[]);
+        let ssh_deep = scan_package_residuals(&ssh_q, &paths, &cfg, &guard, true).unwrap();
+        assert!(
+            !ssh_deep
+                .artifacts
+                .iter()
+                .any(|a| a.path == paths.home.join(".ssh"))
+        );
     }
 
     #[test]

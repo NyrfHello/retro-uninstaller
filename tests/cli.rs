@@ -104,8 +104,14 @@ fn scan_and_clean_report_orphans_and_preserve_backups() {
     std::fs::write(home.join(".config/orphan-app/cfg.toml"), b"abc").unwrap();
     std::fs::create_dir_all(home.join(".cache/old-app")).unwrap();
     std::fs::write(home.join(".cache/old-app/blob"), b"123456").unwrap();
+    std::fs::create_dir_all(home.join(".local/share/smfl/backups")).unwrap();
+    std::fs::write(home.join(".local/share/smfl/backups/safe.tar.gz"), b"keep").unwrap();
     std::fs::create_dir_all(home.join(".cache/smfl/backups")).unwrap();
-    std::fs::write(home.join(".cache/smfl/backups/safe.tar.gz"), b"keep").unwrap();
+    std::fs::write(
+        home.join(".cache/smfl/backups/legacy.tar.gz"),
+        b"keep-legacy",
+    )
+    .unwrap();
 
     bin_cmd(home)
         .args(["scan", "--orphans"])
@@ -120,7 +126,8 @@ fn scan_and_clean_report_orphans_and_preserve_backups() {
         .stdout(predicate::str::contains("Complete!"));
 
     assert!(!home.join(".cache/old-app").exists());
-    assert!(home.join(".cache/smfl/backups/safe.tar.gz").exists());
+    assert!(home.join(".local/share/smfl/backups/safe.tar.gz").exists());
+    assert!(home.join(".cache/smfl/backups/legacy.tar.gz").exists());
 }
 
 #[test]

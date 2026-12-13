@@ -14,9 +14,9 @@ use crate::cli::GlobalOpts;
 use crate::config::Config;
 use crate::disktree::size::{format_bytes, path_size};
 use crate::disktree::{DiskNode, RenderOptions};
-use crate::error::Result;
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
-use crate::pkgmanager::CommandRunner;
+use crate::pkgmanager::{CommandRunner, is_effective_root, remove_paths_with_sudo};
 use crate::safety::SafetyGuard;
 use crate::scanner::{Artifact, ArtifactCategory};
 use crate::ui::output::{ArtifactRow, Printer};
@@ -181,10 +181,56 @@ pub(crate) fn remove_selected_paths<R: BufRead, W: Write>(
 ) -> Result<u64> {
     ctx.printer.plus("Purging artifacts...")?;
     let mut reclaimed = 0u64;
+    let mut perm_denied: Vec<(PathBuf, u64)> = Vec::new();
     for path in selected_paths {
-        reclaimed = reclaimed.saturating_add(path_size(path));
-        ctx.guard.safe_remove(path)?;
-        ctx.printer.removed(&ctx.paths.display_path(path))?;
+        let sz = path_size(path);
+        match ctx.guard.safe_remove(path) {
+            Ok(()) => {
+                reclaimed = reclaimed.saturating_add(sz);
+                ctx.printer.removed(&ctx.paths.display_path(path))?;
+            }
+            Err(SmflError::Io(ref err))
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && !is_effective_root()
+                    && ctx.runner.is_available("sudo") =>
+            {
+                ctx.guard.check_deletable(path)?;
+                perm_denied.push((path.clone(), sz));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if !perm_denied.is_empty() {
+        let sudo_paths: Vec<PathBuf> = perm_denied.iter().map(|(p, _)| p.clone()).collect();
+        let confirm_sudo = if !ctx.should_confirm() {
+            true
+        } else {
+            let palette = *ctx.printer.palette();
+            crate::ui::prompt::ask_yes_no(
+                ctx.reader,
+                ctx.printer.writer_mut(),
+                &format!(
+                    "{} root-owned path(s) require sudo. Remove with sudo?",
+                    sudo_paths.len()
+                ),
+                false,
+                &palette,
+            )?
+        };
+        if confirm_sudo {
+            remove_paths_with_sudo(&sudo_paths, ctx.guard, ctx.runner)?;
+            for (path, sz) in perm_denied {
+                reclaimed = reclaimed.saturating_add(sz);
+                ctx.printer.removed(&ctx.paths.display_path(&path))?;
+            }
+        } else {
+            for (path, _) in perm_denied {
+                ctx.printer.warn(&format!(
+                    "Skipped root-owned path (needs sudo): {}",
+                    ctx.paths.display_path(&path)
+                ))?;
+            }
+        }
     }
     Ok(reclaimed)
 }

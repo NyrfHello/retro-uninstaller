@@ -695,8 +695,8 @@ mod tests {
         let mut opts_yes = opts.clone();
         opts_yes.yes = true;
         // Block backup creation by placing a regular file where backup_dir lives!
-        std::fs::create_dir_all(paths.cache_dir.join("smfl")).unwrap();
-        std::fs::write(paths.cache_dir.join("smfl/backups"), b"not-a-dir").unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("smfl")).unwrap();
+        std::fs::write(paths.data_dir.join("smfl/backups"), b"not-a-dir").unwrap();
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::new();
         let mut ctx = AppContext {

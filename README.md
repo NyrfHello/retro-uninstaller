@@ -66,7 +66,7 @@ Target: discord (Detected via flatpak, pacman)
     Total Reclaimable Space: 2.09 GB
 
 [?] Reclaim 2.09 GB by safely purging these paths? [y/N/select]: y
-[+] Creating safety rollback point in ~/.cache/smfl/backups/discord-1796244612.tar.gz
+[+] Creating safety rollback point in ~/.local/share/smfl/backups/discord-1796244612.tar.gz
 [+] Purging artifacts...
     ✓ Removed ~/.config/discord
     ✓ Removed ~/.local/share/discord
@@ -94,8 +94,9 @@ Target: discord (Detected via flatpak, pacman)
 - **Safety Guard, Trash & Rollbacks:** Locks critical OS paths and custom `[safelist]` entries, supports FreeDesktop Move-to-Trash, and creates `.tar.gz` backups before purging for collision-safe `restore`.
 
 ---
-
 ## Supported Distributions
+<details>
+<summary><strong>View All Supported Distributions List</strong></summary>
 
 | Family / Layer | Package Backend | Example Distributions | Scope |
 | :--- | :--- | :--- | :--- |
@@ -107,6 +108,8 @@ Target: discord (Detected via flatpak, pacman)
 | **Standalone & XDG** | Direct / `$PATH` | Any standard Linux distribution | `ncdu` TUI, `~/Downloads` & `~/Applications` AppImages, `$PATH` scripts, XDG/dotfile/autostart audit, `.tar.gz` backup/restore |
 
 > **Other distributions (`apk`, `xbps`, `emerge`, `nix`, immutable spins):** Interactive TUI disk exploration, XDG residual cleanup, Flatpak/Snap removal, standalone binary/AppImage removal, and `.tar.gz` backups work out of the box; native OS-package uninstallation requires one of the backends above.
+
+</details>
 
 ---
 
@@ -133,6 +136,9 @@ bash install.sh
   ```bash
   rm -f ~/.local/bin/smfl   # or: sudo rm -f /usr/local/bin/smfl
   ```
+
+<details>
+<summary><strong>Build from source (Cargo &amp; Make)</strong></summary>
 
 ### Build and Install from Source (Cargo)
 
@@ -163,6 +169,8 @@ make test           # runs unit + integration tests
 make lint           # runs rustfmt --check and clippy -D warnings
 ```
 
+</details>
+
 ---
 
 ## Quick Start
@@ -190,7 +198,7 @@ smfl clean
 
 # List, restore, or prune rollback archives
 smfl restore --list
-smfl restore ~/.cache/smfl/backups/discord-1796244612.tar.gz
+smfl restore ~/.local/share/smfl/backups/discord-1796244612.tar.gz
 smfl backups prune --keep 5 --dry-run
 
 ```
@@ -198,6 +206,9 @@ smfl backups prune --keep 5 --dry-run
 ---
 
 ## TUI Keybindings
+
+<details>
+<summary><strong>View all TUI keybindings (Navigation, Sorting &amp; Display, Actions &amp; Safety)</strong></summary>
 
 ### Navigation
 
@@ -248,9 +259,14 @@ smfl backups prune --keep 5 --dry-run
 | `?` | Open keybinding help overlay |
 | `Esc` / `q` / `Ctrl+c` | Abort scan (`Esc`), close modal, go up (`Esc`), or quit (`q`) |
 
+</details>
+
 ---
 
 ## Command-Line Reference
+
+<details>
+<summary><strong>View full CLI reference (<code>smfl --help</code>)</strong></summary>
 
 ```text
 Usage: smfl [OPTIONS] [COMMAND]
@@ -286,11 +302,16 @@ Command-Specific Flags:
   backups prune             Remove old rollback archives (--keep <N>, --older-than <DAYS>)
 ```
 
+</details>
+
 ---
 
 ## Configuration
 
-`smfl` works out of the box without configuration. To customize defaults, create `$XDG_CONFIG_HOME/smfl/config.toml` (typically `~/.config/smfl/config.toml`):
+`smfl` works out of the box without configuration. To customize defaults, edit `$XDG_CONFIG_HOME/smfl/config.toml` (typically `~/.config/smfl/config.toml`).
+
+<details>
+<summary><strong>Example <code>config.toml</code></strong></summary>
 
 ```toml
 [general]
@@ -315,15 +336,23 @@ protected = [
 ]
 ```
 
+</details>
+
 ---
 
 ## Safety Model
 
-Deletion and restoration paths are validated by `SafetyGuard` before any filesystem write or unlink:
+Deletion and restoration paths are validated by `SafetyGuard` before any filesystem write or unlink.
+
+<details>
+<summary><strong>Read full safety &amp; protection details</strong></summary>
 
 - **Critical Root Lockout:** System roots (`/`, `/etc`, `/var`, `/opt`, `/usr`, `/usr/local`, `/home`, `/root`, `/tmp`) cannot be deleted directly.
-- **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/smfl/backups`, deleting `~/.cache` itself also removes those stored backups.
+- **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; rollback archives are stored under `~/.local/share/smfl/backups` (outside `~/.cache` so cleaning or deleting `~/.cache` keeps your backups safe; deleting `~/.local/share` itself still removes them).
 - **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, rooted and relative ancestor symlink escapes (`/../...`) are normalized and checked against protected roots and subtrees, `..` traversal, leading-dash flags, and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.smfl-manifest.json` and archive entries against Zip-Slip, intra-archive symlink traversal, and existing-file overwrite collisions before writing (including in `--dry-run`).
+- **Transparent `sudo` Handoff:** `smfl` never reads, prompts for, or stores your password; when admin privileges are needed, it previews the exact `sudo` command in the confirmation modal and pauses the TUI directly to the system's native `sudo` prompt.
+
+</details>
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and supported versions.
 

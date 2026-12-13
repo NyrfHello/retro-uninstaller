@@ -638,7 +638,7 @@ pub fn collect_manager_orphans(runner: &dyn CommandRunner) -> Vec<(String, Strin
     out
 }
 
-pub(crate) fn is_effective_root() -> bool {
+pub fn is_effective_root() -> bool {
     #[cfg(unix)]
     {
         std::fs::metadata("/proc/self")
@@ -881,6 +881,56 @@ pub(crate) fn execute_uninstall_cmd(
         });
     }
     Ok(format!("Executed {joined}"))
+}
+
+/// Builds a readable `sudo rm -rf -- ...` command preview for confirmation popups and logs.
+pub fn format_sudo_rm_preview(targets: &[PathBuf]) -> String {
+    let mut cmd = String::from("sudo rm -rf --");
+    for p in targets.iter().take(2) {
+        cmd.push(' ');
+        cmd.push_str(&p.display().to_string());
+    }
+    if targets.len() > 2 {
+        cmd.push_str(&format!(" (+{} more)", targets.len() - 2));
+    }
+    cmd
+}
+
+/// Removes verified paths via `sudo rm -rf -- <paths...>` after checking every target
+/// against `SafetyGuard`.
+pub fn remove_paths_with_sudo(
+    targets: &[PathBuf],
+    guard: &SafetyGuard,
+    runner: &dyn CommandRunner,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    for p in targets {
+        guard.check_deletable(p)?;
+    }
+    if !runner.is_available("sudo") {
+        return Err(SmflError::Environment(
+            "sudo is not available to remove root-owned targets".into(),
+        ));
+    }
+    let mut args: Vec<String> = vec!["rm".into(), "-rf".into(), "--".into()];
+    for p in targets {
+        let s = p.to_str().ok_or_else(|| SmflError::SafetyViolation {
+            path: p.clone(),
+            reason: "non-UTF-8 path cannot be passed to sudo rm".into(),
+        })?;
+        args.push(s.to_string());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let code = runner.run_interactive("sudo", &arg_refs)?;
+    if code != 0 {
+        return Err(SmflError::PackageManager {
+            manager: "sudo".into(),
+            message: format!("command `sudo rm -rf` exited with status {code}"),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn extract_opt_bundle_rel(trimmed: &str) -> Option<String> {
@@ -1668,5 +1718,36 @@ mod tests {
         let mut opt_ids = BTreeSet::new();
         record_filelist_path("/opt/brave-origin-bin/bin/brave", &mut opt_ids, None);
         assert!(opt_ids.contains("brave"));
+    }
+
+    #[test]
+    fn remove_paths_with_sudo_checks_guardrails_and_runs_rm_rf() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let guard = SafetyGuard::new(&paths, &crate::config::Config::default());
+        let target = paths.system_opt.join("manual-app");
+        let target_str = target.to_str().unwrap().to_string();
+
+        // Guardrail blocks protected paths before touching runner
+        let empty_runner = FakeRunner::new(vec!["sudo"]);
+        let blocked = remove_paths_with_sudo(&[PathBuf::from("/usr/bin")], &guard, &empty_runner);
+        assert!(blocked.is_err());
+
+        // Validated target executes sudo rm -rf -- <target>
+        let runner = FakeRunner::new(vec!["sudo"]).with_cmd(
+            "sudo",
+            &["rm", "-rf", "--", &target_str],
+            0,
+            "",
+        );
+        remove_paths_with_sudo(std::slice::from_ref(&target), &guard, &runner).unwrap();
+        assert_eq!(
+            format_sudo_rm_preview(&[
+                target.clone(),
+                PathBuf::from("/etc/a"),
+                PathBuf::from("/etc/b")
+            ]),
+            format!("sudo rm -rf -- {target_str} /etc/a (+1 more)")
+        );
     }
 }
