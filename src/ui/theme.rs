@@ -29,7 +29,7 @@ impl Palette {
 
     pub fn primary(&self, text: &str) -> String {
         let code = match self.theme {
-            ThemeName::RetroGreen => "32",
+            ThemeName::Retro => "32",
             ThemeName::Amber => "33",
             ThemeName::Cyber => "36",
             ThemeName::Plain => "",
@@ -39,7 +39,7 @@ impl Palette {
 
     pub fn accent(&self, text: &str) -> String {
         let code = match self.theme {
-            ThemeName::RetroGreen => "1;92",
+            ThemeName::Retro => "1;92",
             ThemeName::Amber => "1;93",
             ThemeName::Cyber => "1;95",
             ThemeName::Plain => "",
@@ -49,7 +49,7 @@ impl Palette {
 
     pub fn warn(&self, text: &str) -> String {
         let code = match self.theme {
-            ThemeName::RetroGreen => "1;33",
+            ThemeName::Retro => "1;33",
             ThemeName::Amber => "1;38;5;214",
             ThemeName::Cyber => "1;33",
             ThemeName::Plain => "",
@@ -59,7 +59,7 @@ impl Palette {
 
     pub fn danger(&self, text: &str) -> String {
         let code = match self.theme {
-            ThemeName::RetroGreen | ThemeName::Amber | ThemeName::Cyber => "1;91",
+            ThemeName::Retro | ThemeName::Amber | ThemeName::Cyber => "1;91",
             ThemeName::Plain => "",
         };
         self.paint(code, text)
@@ -67,7 +67,7 @@ impl Palette {
 
     pub fn dim(&self, text: &str) -> String {
         let code = match self.theme {
-            ThemeName::RetroGreen => "2;32",
+            ThemeName::Retro => "2;32",
             ThemeName::Amber => "2;33",
             ThemeName::Cyber => "2;36",
             ThemeName::Plain => "",
@@ -91,10 +91,10 @@ mod tests {
 
     #[test]
     fn colored_themes_emit_ansi_and_respect_no_color_unless_overridden() {
-        let auto_plain = Palette::resolve(None, ThemeName::RetroGreen, true);
+        let auto_plain = Palette::resolve(None, ThemeName::Retro, true);
         assert_eq!(auto_plain.theme, ThemeName::Plain);
 
-        let forced_amber = Palette::resolve(Some(ThemeName::Amber), ThemeName::RetroGreen, true);
+        let forced_amber = Palette::resolve(Some(ThemeName::Amber), ThemeName::Retro, true);
         assert_eq!(forced_amber.theme, ThemeName::Amber);
         assert!(forced_amber.primary("hi").contains('\x1b'));
     }
