@@ -68,7 +68,7 @@ impl PackageManager for AptManager {
             canonical_id: query.to_string(),
             display_name: query.to_string(),
             extra_identifiers,
-            uninstall_cmd: maybe_sudo(&["apt-get", "remove", "-y", query], runner),
+            uninstall_cmd: maybe_sudo(&["apt-get", "purge", "-y", query], runner),
             standalone_paths: Vec::new(),
             installed_size_bytes,
         })

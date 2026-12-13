@@ -131,6 +131,47 @@ pub(crate) fn strip_companion_dir_suffix(name_lower: &str) -> Option<&str> {
         .find_map(|suf| name_lower.strip_suffix(suf).filter(|stem| stem.len() >= 2))
 }
 
+const PROTECTED_HOME_DOTFILES: &[&str] = &[
+    ".config",
+    ".cache",
+    ".local",
+    ".var",
+    ".ssh",
+    ".gnupg",
+    ".pki",
+    ".trash",
+    ".icons",
+    ".themes",
+    ".fonts",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_history",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zsh_history",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".inputrc",
+    ".gitconfig",
+    ".git-credentials",
+    ".git",
+    ".xinitrc",
+    ".xauthority",
+    ".xsession",
+    ".dmrc",
+    ".pam_environment",
+    ".cargo",
+    ".rustup",
+    ".npm",
+];
+
+pub(crate) fn is_protected_home_dotfile(name_lower: &str) -> bool {
+    PROTECTED_HOME_DOTFILES.contains(&name_lower)
+}
+
 pub(crate) fn is_desktop_infra_dir(name_lower: &str) -> bool {
     DESKTOP_INFRA_ALLOWLIST.contains(&name_lower)
         || name_lower.starts_with("mesa_shader_cache")
@@ -198,6 +239,10 @@ pub(crate) fn scan_residuals(
 
     if deep {
         let mut handle_home_entry = |name: &str, entry_path: PathBuf| {
+            let lower = name.to_ascii_lowercase();
+            if is_protected_home_dotfile(&lower) {
+                return;
+            }
             if let Some(stripped) = name.strip_prefix('.') {
                 let stripped_rc = stripped.strip_suffix("rc").unwrap_or(stripped);
                 if query.matches_name(stripped) || query.matches_name(stripped_rc) {

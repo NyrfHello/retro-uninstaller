@@ -90,6 +90,10 @@ impl SystemPaths {
     }
 
     pub fn backup_dir(&self) -> PathBuf {
+        self.data_dir.join("smfl/backups")
+    }
+
+    pub fn legacy_backup_dir(&self) -> PathBuf {
         self.cache_dir.join("smfl/backups")
     }
 
@@ -151,10 +155,14 @@ mod tests {
     }
 
     #[test]
-    fn backup_dir_lives_under_cache_smfl() {
+    fn backup_dir_lives_under_data_smfl() {
         let paths = SystemPaths::from_root(Path::new("/tmp/fake-root"));
         assert_eq!(
             paths.backup_dir(),
+            PathBuf::from("/tmp/fake-root/home/.local/share/smfl/backups")
+        );
+        assert_eq!(
+            paths.legacy_backup_dir(),
             PathBuf::from("/tmp/fake-root/home/.cache/smfl/backups")
         );
     }

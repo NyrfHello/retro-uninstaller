@@ -799,10 +799,10 @@ mod tests {
         assert!(files_dir.exists());
 
         // 2. Canonical / symlinked alias pointing into Trash or backup_dir must be blocked
-        let sym_cache = dir.path().join("cache-alias");
+        let sym_data = dir.path().join("data-alias");
         std::fs::create_dir_all(paths.backup_dir()).unwrap();
-        std::os::unix::fs::symlink(&paths.cache_dir, &sym_cache).unwrap();
-        let aliased_backup = sym_cache.join("smfl/backups");
+        std::os::unix::fs::symlink(&paths.data_dir, &sym_data).unwrap();
+        let aliased_backup = sym_data.join("smfl/backups");
         assert!(check_trashable(&aliased_backup, &paths, &guard).is_err());
 
         // 3. Non-ASCII UTF-8 filename roundtrip

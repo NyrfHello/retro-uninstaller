@@ -21,8 +21,11 @@ pub fn execute<R: BufRead, W: Write>(
     let resolved: PathBuf =
         if std::fs::symlink_metadata(raw_file).is_err() && raw_file.components().count() == 1 {
             let in_backup_dir = ctx.paths.backup_dir().join(raw_file);
+            let in_legacy_dir = ctx.paths.legacy_backup_dir().join(raw_file);
             if in_backup_dir.exists() {
                 in_backup_dir
+            } else if in_legacy_dir.exists() {
+                in_legacy_dir
             } else {
                 raw_file.to_path_buf()
             }

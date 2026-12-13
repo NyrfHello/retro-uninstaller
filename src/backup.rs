@@ -352,41 +352,56 @@ fn is_backup_archive_file(path: &Path, meta: &std::fs::Metadata) -> bool {
             .is_some_and(|n| n.ends_with(".tar.gz"))
 }
 
-/// Lists rollback `.tar.gz` archives in `paths.backup_dir()`, sorted newest-first.
-pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
-    let dir = paths.backup_dir();
-    if !dir.exists() {
-        return Ok(Vec::new());
+fn all_backup_dirs(paths: &SystemPaths) -> Vec<PathBuf> {
+    let primary = paths.backup_dir();
+    let legacy = paths.legacy_backup_dir();
+    if legacy != primary {
+        vec![primary, legacy]
+    } else {
+        vec![primary]
     }
+}
+
+/// Lists rollback `.tar.gz` archives in `paths.backup_dir()` (and any legacy archives under `~/.cache/smfl/backups`), sorted newest-first.
+pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !is_backup_archive_file(&path, &meta) {
+    let mut seen = HashSet::new();
+    for dir in all_backup_dirs(paths) {
+        if !dir.exists() {
             continue;
         }
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        let mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let (target, created_unix_secs, entry_count) = match inspect_backup_for_listing(&path) {
-            Ok(m) => (m.target, m.created_unix_secs, m.entries.len()),
-            Err(_) => (file_name.clone(), mtime_secs, 0),
-        };
-        out.push(BackupSummary {
-            archive_path: path,
-            file_name,
-            target,
-            created_unix_secs,
-            entry_count,
-            archive_size_bytes: meta.len(),
-        });
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !is_backup_archive_file(&path, &meta) {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (target, created_unix_secs, entry_count) = match inspect_backup_for_listing(&path) {
+                Ok(m) => (m.target, m.created_unix_secs, m.entries.len()),
+                Err(_) => (file_name.clone(), mtime_secs, 0),
+            };
+            out.push(BackupSummary {
+                archive_path: path,
+                file_name,
+                target,
+                created_unix_secs,
+                entry_count,
+                archive_size_bytes: meta.len(),
+            });
+        }
     }
     out.sort_by(|a, b| {
         b.created_unix_secs
@@ -396,20 +411,26 @@ pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
     Ok(out)
 }
 
-/// Fast metadata-only count and total bytes of `.tar.gz` archives in `paths.backup_dir()`.
+/// Fast metadata-only count and total bytes of `.tar.gz` archives across stored backup dirs.
 pub fn backup_storage_summary(paths: &SystemPaths) -> (usize, u64) {
-    let Ok(entries) = std::fs::read_dir(paths.backup_dir()) else {
-        return (0, 0);
-    };
     let mut count = 0usize;
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && is_backup_archive_file(&path, &meta)
-        {
-            count += 1;
-            total = total.saturating_add(meta.len());
+    let mut seen = HashSet::new();
+    for dir in all_backup_dirs(paths) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && is_backup_archive_file(&path, &meta)
+            {
+                count += 1;
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     (count, total)
@@ -1280,17 +1301,16 @@ mod tests {
     }
 
     #[test]
-    fn create_backup_of_cache_dir_skips_backup_dir_and_archive_self() {
+    fn create_backup_of_data_dir_skips_backup_dir_and_archive_self() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
         let guard = SafetyGuard::new(&paths, &Config::default());
-        std::fs::create_dir_all(paths.cache_dir.join("demo")).unwrap();
-        std::fs::write(paths.cache_dir.join("demo/item.bin"), b"payload").unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("demo")).unwrap();
+        std::fs::write(paths.data_dir.join("demo/item.bin"), b"payload").unwrap();
         std::fs::create_dir_all(paths.backup_dir()).unwrap();
         std::fs::write(paths.backup_dir().join("older.tar.gz"), b"existing-backup").unwrap();
 
-        let archive =
-            create_backup("cache", std::slice::from_ref(&paths.cache_dir), &paths).unwrap();
+        let archive = create_backup("data", std::slice::from_ref(&paths.data_dir), &paths).unwrap();
         let manifest = inspect_backup(&archive).unwrap();
         assert_eq!(manifest.entries.len(), 1);
         let file = File::open(&archive).unwrap();
@@ -1302,30 +1322,30 @@ mod tests {
             .collect();
         assert!(!entry_names.iter().any(|n| n.contains(".tar.gz")));
 
-        guard.safe_remove(&paths.cache_dir.join("demo")).unwrap();
+        guard.safe_remove(&paths.data_dir.join("demo")).unwrap();
         restore_backup(&archive, &guard, false).unwrap();
         assert_eq!(
-            std::fs::read(paths.cache_dir.join("demo/item.bin")).unwrap(),
+            std::fs::read(paths.data_dir.join("demo/item.bin")).unwrap(),
             b"payload"
         );
     }
 
     #[test]
-    fn create_backup_via_noncanonical_cache_path_still_skips_backup_dir() {
+    fn create_backup_via_noncanonical_data_path_still_skips_backup_dir() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
-        std::fs::create_dir_all(paths.cache_dir.join("demo")).unwrap();
-        std::fs::write(paths.cache_dir.join("demo/item.bin"), b"payload").unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("demo")).unwrap();
+        std::fs::write(paths.data_dir.join("demo/item.bin"), b"payload").unwrap();
         std::fs::create_dir_all(paths.backup_dir()).unwrap();
         std::fs::write(paths.backup_dir().join("older.tar.gz"), b"existing").unwrap();
 
         let alias_root = dir.path().join("alias_home");
         symlink(&paths.home, &alias_root).unwrap();
-        let noncanonical_cache = alias_root.join(".cache");
+        let noncanonical_data = alias_root.join(".local/share");
 
         let archive = create_backup(
-            "cache-alias",
-            std::slice::from_ref(&noncanonical_cache),
+            "data-alias",
+            std::slice::from_ref(&noncanonical_data),
             &paths,
         )
         .unwrap();
@@ -1341,14 +1361,14 @@ mod tests {
     }
 
     #[test]
-    fn targets_overlap_backup_dir_detects_cache_and_allows_unrelated_or_symlink() {
+    fn targets_overlap_backup_dir_detects_data_and_allows_cache_or_symlink() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
         std::fs::create_dir_all(paths.backup_dir()).unwrap();
         std::fs::create_dir_all(paths.cache_dir.join("mesa")).unwrap();
 
         assert!(targets_overlap_backup_dir(
-            std::slice::from_ref(&paths.cache_dir),
+            std::slice::from_ref(&paths.data_dir),
             &paths
         ));
         assert!(targets_overlap_backup_dir(
@@ -1359,14 +1379,19 @@ mod tests {
             std::slice::from_ref(&paths.backup_dir()),
             &paths
         ));
+        // Deleting ~/.cache is safe and does not overlap ~/.local/share/smfl/backups
+        assert!(!targets_overlap_backup_dir(
+            std::slice::from_ref(&paths.cache_dir),
+            &paths
+        ));
         assert!(!targets_overlap_backup_dir(
             std::slice::from_ref(&paths.cache_dir.join("mesa")),
             &paths
         ));
 
-        let cache_link = paths.home.join("cache_link");
-        symlink(&paths.cache_dir, &cache_link).unwrap();
-        assert!(!targets_overlap_backup_dir(&[cache_link], &paths));
+        let data_link = paths.home.join("data_link");
+        symlink(&paths.data_dir, &data_link).unwrap();
+        assert!(!targets_overlap_backup_dir(&[data_link], &paths));
     }
 
     #[test]
@@ -1486,5 +1511,29 @@ mod tests {
             std::fs::read(dir_target.join("nested.txt")).unwrap(),
             b"inside-dir"
         );
+    }
+
+    #[test]
+    fn list_and_summary_include_legacy_cache_backups_while_writing_under_data_dir() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        std::fs::create_dir_all(paths.legacy_backup_dir()).unwrap();
+        let legacy_arc = paths.legacy_backup_dir().join("old-100-1.tar.gz");
+        std::fs::write(&legacy_arc, b"legacy-placeholder").unwrap();
+
+        let src = paths.cache_dir.join("appcache");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("blob.bin"), b"1234").unwrap();
+        let created = create_backup("appcache", std::slice::from_ref(&src), &paths).unwrap();
+        assert!(created.starts_with(paths.data_dir.join("smfl/backups")));
+
+        let backups = list_backups(&paths).unwrap();
+        assert_eq!(backups.len(), 2);
+        assert!(backups.iter().any(|b| b.archive_path == created));
+        assert!(backups.iter().any(|b| b.archive_path == legacy_arc));
+
+        let (count, bytes) = backup_storage_summary(&paths);
+        assert_eq!(count, 2);
+        assert!(bytes >= b"legacy-placeholder".len() as u64);
     }
 }

@@ -7,10 +7,13 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use super::TuiTheme;
 use crate::backup::backup_storage_summary;
 use crate::disktree::size::{format_bytes, format_unix_timestamp};
+use crate::paths::SystemPaths;
+use crate::pkgmanager::{format_sudo_rm_preview, is_effective_root};
 use crate::process::RunningProcess;
 use crate::scanner::references::ConfigReference;
 use crate::scanner::reverse::format_owners_summary;
 use crate::ui::tui::model::{HealthKind, Popup, SETTING_ITEMS, TuiState};
+use crate::ui::tui::scanner_bg::AppFootprint;
 
 fn wrapped_popup_rect(width: u16, lines: &[Line<'_>], min_h: u16, area: Rect) -> Rect {
     let inner_w = usize::from(
@@ -28,11 +31,62 @@ fn wrapped_popup_rect(width: u16, lines: &[Line<'_>], min_h: u16, area: Rect) ->
     centered_rect(width, popup_h, area)
 }
 
+fn apps_need_sudo(apps: &[&AppFootprint], purge_native: bool, paths: &SystemPaths) -> bool {
+    if is_effective_root() {
+        return false;
+    }
+    if purge_native
+        && apps.iter().any(|a| {
+            a.packages
+                .iter()
+                .any(|p| matches!(p.manager, "pacman" | "apt" | "dnf" | "zypper" | "snap"))
+        })
+    {
+        return true;
+    }
+    apps.iter().any(|a| {
+        a.artifacts.iter().any(|art| {
+            art.path.starts_with(&paths.system_etc)
+                || art.path.starts_with(&paths.system_opt)
+                || art.path.starts_with(&paths.system_var)
+        })
+    })
+}
+
+const SUDO_NOTICE: &str = "Uses sudo: smfl never reads passwords; pauses TUI for native sudo.";
+
+fn sudo_commands_preview(apps: &[&AppFootprint], purge_native: bool) -> Option<String> {
+    if !purge_native || is_effective_root() {
+        return None;
+    }
+    let cmds: Vec<String> = apps
+        .iter()
+        .flat_map(|a| a.packages.iter())
+        .filter(|p| {
+            p.manager != "standalone"
+                && !p.uninstall_cmd.is_empty()
+                && (p.uninstall_cmd.first().map(String::as_str) == Some("sudo")
+                    || matches!(p.manager, "pacman" | "apt" | "dnf" | "zypper" | "snap"))
+        })
+        .map(|p| p.uninstall_cmd.join(" "))
+        .collect();
+    if cmds.is_empty() {
+        return None;
+    }
+    if cmds.len() == 1 {
+        Some(cmds[0].clone())
+    } else {
+        Some(format!("{} (+{} more)", cmds[0], cmds.len() - 1))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_purge_safety_lines(
     lines: &mut Vec<Line<'_>>,
     theme: &TuiTheme,
     purge_native: bool,
+    needs_sudo: bool,
+    sudo_cmd_preview: Option<&str>,
     required_by: &[String],
     removal_preview: &[String],
     backup_str: &str,
@@ -105,6 +159,15 @@ fn push_purge_safety_lines(
         lines.push(Line::from(format!(
             "User config refs: {manual_count} found (listed after purge)"
         )));
+    }
+    if needs_sudo {
+        lines.push(Line::styled(SUDO_NOTICE, Style::default().fg(theme.warn)));
+        if let Some(cmd) = sudo_cmd_preview {
+            lines.push(Line::styled(
+                format!("Command: {cmd}"),
+                Style::default().fg(theme.dim),
+            ));
+        }
     }
 }
 
@@ -774,10 +837,14 @@ pub(super) fn draw_popup(
                     ));
                 }
             }
+            let needs_sudo = apps_need_sudo(&[app], *purge_native, &state.paths);
+            let sudo_cmd = sudo_commands_preview(&[app], *purge_native);
             push_purge_safety_lines(
                 &mut lines,
                 theme,
                 *purge_native,
+                needs_sudo,
+                sudo_cmd.as_deref(),
                 required_by,
                 removal_preview,
                 backup_str,
@@ -883,10 +950,15 @@ pub(super) fn draw_popup(
                     "Uninstall native/sandbox packages: {mode} (press 'm' to toggle)"
                 )));
             }
+            let app_refs: Vec<&AppFootprint> = apps.iter().collect();
+            let needs_sudo = apps_need_sudo(&app_refs, *purge_native, &state.paths);
+            let sudo_cmd = sudo_commands_preview(&app_refs, *purge_native);
             push_purge_safety_lines(
                 &mut lines,
                 theme,
                 *purge_native,
+                needs_sudo,
+                sudo_cmd.as_deref(),
                 required_by,
                 removal_preview,
                 backup_str,
@@ -910,6 +982,45 @@ pub(super) fn draw_popup(
                     .block(block)
                     .style(Style::default().fg(theme.fg)),
                 rect,
+            );
+        }
+        Popup::ConfirmSudoRemove {
+            targets,
+            confirm_yes,
+            scroll,
+        } => {
+            let cmd_preview = format_sudo_rm_preview(targets);
+            let mut lines = vec![
+                Line::from(format!(
+                    "Remove {} root-owned path(s) with sudo?",
+                    targets.len()
+                )),
+                Line::styled(SUDO_NOTICE, Style::default().fg(theme.warn)),
+                Line::styled(
+                    format!("Command: {cmd_preview}"),
+                    Style::default().fg(theme.dim),
+                ),
+                Line::styled(
+                    "Pressing No skips these paths safely (other cleanup is saved).",
+                    Style::default().fg(theme.dim),
+                ),
+            ];
+            let labels: Vec<String> = targets
+                .iter()
+                .map(|p| state.paths.display_path(p))
+                .collect();
+            render_confirm_popup(
+                frame,
+                area,
+                theme,
+                is_plain,
+                " Admin Permission Needed ",
+                theme.danger,
+                &mut lines,
+                &labels,
+                *scroll,
+                *confirm_yes,
+                " [ Yes, Remove with sudo ] ",
             );
         }
         Popup::Notice {

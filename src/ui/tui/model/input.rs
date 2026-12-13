@@ -786,6 +786,24 @@ impl TuiState {
                 }
                 _ => TuiEffect::None,
             },
+            Popup::ConfirmSudoRemove {
+                targets,
+                confirm_yes,
+                scroll,
+            } => match handle_simple_confirm_key(key.code, confirm_yes, scroll, targets.len(), 5) {
+                ConfirmAction::Close => {
+                    self.popup = Popup::None;
+                    TuiEffect::None
+                }
+                ConfirmAction::Confirm => {
+                    let eff = TuiEffect::ExecuteSudoRemove {
+                        targets: targets.clone(),
+                    };
+                    self.popup = Popup::None;
+                    eff
+                }
+                ConfirmAction::Continue => TuiEffect::None,
+            },
         }
     }
 

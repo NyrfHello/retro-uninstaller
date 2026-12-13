@@ -1008,6 +1008,8 @@ mod tests {
         assert!(native_modal_str.contains("PID 4242 (discord)"));
         assert!(native_modal_str.contains("Purge Application: discord"));
         assert!(native_modal_str.contains("[ Yes, Uninstall & Purge ]"));
+        assert!(native_modal_str.contains("Uses sudo"));
+        assert!(native_modal_str.contains("Command: pacman -Rns discord"));
 
         if let Popup::ConfirmPurgeApp {
             ref mut purge_native,
@@ -1021,6 +1023,19 @@ mod tests {
         assert!(modal_str.contains("files-only rm"));
         assert!(modal_str.contains("Clean App Files: discord"));
         assert!(modal_str.contains("[ Yes, Clean Files ]"));
+
+        st.popup = Popup::ConfirmSudoRemove {
+            targets: vec![st.paths.system_opt.join("manual-app")],
+            confirm_yes: false,
+            scroll: 0,
+        };
+        term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+        let sudo_modal_str = format!("{:?}", term.backend().buffer());
+        assert!(sudo_modal_str.contains("Admin Permission Needed"));
+        assert!(sudo_modal_str.contains("[ Yes, Remove with sudo ]"));
+        assert!(sudo_modal_str.contains("/opt/manual-app"));
+        assert!(sudo_modal_str.contains("Command: sudo rm -rf --"));
+        assert!(sudo_modal_str.contains("Pressing No skips these paths safely"));
 
         st.popup = Popup::Notice {
             title: "Purge Complete".into(),

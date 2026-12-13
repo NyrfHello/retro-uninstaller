@@ -36,7 +36,7 @@ fn batch_info_to_installed(
     }
     let uninstall_cmd = match info.manager {
         "pacman" => maybe_sudo(&["pacman", "-Rns", "--noconfirm", &info.name], runner),
-        "apt" => maybe_sudo(&["apt-get", "remove", "-y", &info.name], runner),
+        "apt" => maybe_sudo(&["apt-get", "purge", "-y", &info.name], runner),
         "dnf" => maybe_sudo(&["dnf", "remove", "-y", &info.name], runner),
         "zypper" => maybe_sudo(&["zypper", "remove", "-y", &info.name], runner),
         _ => Vec::new(),
@@ -481,11 +481,12 @@ pub fn scan_apps_sync(
         }
     }
 
-    // Match on-disk XDG, sandbox, and configured custom_scan_dirs against installed package identifiers
+    // Match on-disk XDG, sandbox, state, and configured custom_scan_dirs (plus $HOME dotfiles when deep)
     let mut scan_roots = vec![
         paths.config_dir.clone(),
         paths.data_dir.clone(),
         paths.cache_dir.clone(),
+        paths.state_dir.clone(),
         paths.home.join(".var/app"),
         paths.home.join("snap"),
     ];
@@ -497,6 +498,50 @@ pub fn scan_apps_sync(
     }
 
     let mut matched_dir_terms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut record_dir_match = |dir: &std::path::Path, lower: String| {
+        if lower.is_empty() || lower.starts_with('-') || xdg::is_desktop_infra_dir(&lower) {
+            return;
+        }
+        let snap_base = if dir.ends_with("snap") {
+            lower
+                .rsplit_once('_')
+                .and_then(|(base, inst)| (!base.is_empty() && !inst.is_empty()).then_some(base))
+        } else {
+            None
+        };
+        let lookup_key = reverse_dns_app_token(&lower)
+            .filter(|tok| !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*tok))
+            .or_else(|| {
+                snap_base.filter(|base| {
+                    !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*base)
+                })
+            })
+            .or_else(|| {
+                xdg::strip_companion_dir_suffix(&lower).filter(|stem| {
+                    !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*stem)
+                })
+            })
+            .unwrap_or(lower.as_str());
+        if let Some(pkg_targets) = alias_to_pkgs.get(lookup_key) {
+            let group_key = if pkg_targets.iter().all(|(m, _)| *m == "flatpak")
+                && let Some((_, fp_id)) = pkg_targets.first()
+            {
+                fp_id.to_ascii_lowercase()
+            } else {
+                lookup_key.to_string()
+            };
+            let group = query_groups.entry(group_key.clone()).or_default();
+            for (_, target_id) in pkg_targets {
+                if !group.contains(target_id) {
+                    group.push(target_id.clone());
+                }
+            }
+            let extra_terms = matched_dir_terms.entry(group_key).or_default();
+            if !extra_terms.contains(&lower) {
+                extra_terms.push(lower);
+            }
+        }
+    };
     for dir in &scan_roots {
         if cancel.load(Ordering::Relaxed) {
             return Vec::new();
@@ -506,53 +551,26 @@ pub fn scan_apps_sync(
                 if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let lower = name.to_ascii_lowercase();
-                if lower.starts_with('-') || xdg::is_desktop_infra_dir(&lower) {
-                    continue;
-                }
-                let snap_base = if dir.ends_with("snap") {
-                    lower.rsplit_once('_').and_then(|(base, inst)| {
-                        (!base.is_empty() && !inst.is_empty()).then_some(base)
-                    })
-                } else {
-                    None
-                };
-                let lookup_key = reverse_dns_app_token(&lower)
-                    .filter(|tok| {
-                        !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*tok)
-                    })
-                    .or_else(|| {
-                        snap_base.filter(|base| {
-                            !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*base)
-                        })
-                    })
-                    .or_else(|| {
-                        xdg::strip_companion_dir_suffix(&lower).filter(|stem| {
-                            !alias_to_pkgs.contains_key(&lower) && alias_to_pkgs.contains_key(*stem)
-                        })
-                    })
-                    .unwrap_or(lower.as_str());
-                if let Some(pkg_targets) = alias_to_pkgs.get(lookup_key) {
-                    let group_key = if pkg_targets.iter().all(|(m, _)| *m == "flatpak")
-                        && let Some((_, fp_id)) = pkg_targets.first()
-                    {
-                        fp_id.to_ascii_lowercase()
-                    } else {
-                        lookup_key.to_string()
-                    };
-                    let group = query_groups.entry(group_key.clone()).or_default();
-                    for (_, target_id) in pkg_targets {
-                        if !group.contains(target_id) {
-                            group.push(target_id.clone());
-                        }
-                    }
-                    let extra_terms = matched_dir_terms.entry(group_key).or_default();
-                    if !extra_terms.contains(&lower) {
-                        extra_terms.push(lower);
-                    }
-                }
+                let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                record_dir_match(dir, lower);
             }
+        }
+    }
+    if deep
+        && !cancel.load(Ordering::Relaxed)
+        && let Ok(entries) = std::fs::read_dir(&paths.home)
+    {
+        for entry in entries.flatten() {
+            let raw = entry.file_name().to_string_lossy().into_owned();
+            let raw_lower = raw.to_ascii_lowercase();
+            if !raw_lower.starts_with('.') || xdg::is_protected_home_dotfile(&raw_lower) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let stripped = raw_lower.trim_start_matches('.').to_string();
+            record_dir_match(&paths.home, stripped);
         }
     }
 
@@ -1172,6 +1190,7 @@ mod tests {
         let code = apps.iter().find(|a| a.name == "code").unwrap();
         assert_eq!(code.pkg_bytes, 100 * 1024);
         assert_eq!(code.residual_bytes, 256);
+        assert!(code.packages[0].uninstall_cmd.iter().any(|s| s == "purge"));
 
         let gimp = apps.iter().find(|a| a.name == "gimp").unwrap();
         assert_eq!(gimp.pkg_bytes, 20480);
@@ -1179,5 +1198,40 @@ mod tests {
         let spotify = apps.iter().find(|a| a.name == "spotify").unwrap();
         assert_eq!(spotify.pkg_bytes, 8192);
         assert!(!apps.iter().any(|a| a.name == "python3"));
+
+        // Deep scan picks up ~/.<app> dotfiles and ~/.local/state/<app> while ignoring protected ~/.gnupg
+        std::fs::create_dir_all(paths.home.join(".spotify")).unwrap();
+        std::fs::write(paths.home.join(".spotify/pref.bin"), vec![1u8; 512]).unwrap();
+        std::fs::create_dir_all(paths.state_dir.join("gimp")).unwrap();
+        std::fs::write(paths.state_dir.join("gimp/state.bin"), vec![2u8; 128]).unwrap();
+        std::fs::create_dir_all(paths.home.join(".gnupg")).unwrap();
+        let deep_apps = scan_apps_sync(
+            &paths,
+            &cfg,
+            &guard,
+            &MultiBatchRunner,
+            true,
+            &cancel,
+            &mut |_| {},
+        );
+        let spotify_deep = deep_apps.iter().find(|a| a.name == "spotify").unwrap();
+        assert!(
+            spotify_deep
+                .artifacts
+                .iter()
+                .any(|a| a.path == paths.home.join(".spotify"))
+        );
+        let gimp_deep = deep_apps.iter().find(|a| a.name == "gimp").unwrap();
+        assert!(
+            gimp_deep
+                .artifacts
+                .iter()
+                .any(|a| a.path == paths.state_dir.join("gimp"))
+        );
+        assert!(!deep_apps.iter().any(|a| {
+            a.artifacts
+                .iter()
+                .any(|art| art.path == paths.home.join(".gnupg"))
+        }));
     }
 }
