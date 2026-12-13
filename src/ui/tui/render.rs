@@ -1004,23 +1004,23 @@ mod tests {
         let mut ls = ListState::default();
 
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
-        let modal_str = format!("{:?}", term.backend().buffer());
-        assert!(modal_str.contains("PID 4242 (discord)"));
-        assert!(modal_str.contains("files-only rm"));
-        assert!(modal_str.contains("Clean App Files: discord"));
-        assert!(modal_str.contains("[ Yes, Clean Files ]"));
+        let native_modal_str = format!("{:?}", term.backend().buffer());
+        assert!(native_modal_str.contains("PID 4242 (discord)"));
+        assert!(native_modal_str.contains("Purge Application: discord"));
+        assert!(native_modal_str.contains("[ Yes, Uninstall & Purge ]"));
 
         if let Popup::ConfirmPurgeApp {
             ref mut purge_native,
             ..
         } = st.popup
         {
-            *purge_native = true;
+            *purge_native = false;
         }
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
-        let native_modal_str = format!("{:?}", term.backend().buffer());
-        assert!(native_modal_str.contains("Purge Application: discord"));
-        assert!(native_modal_str.contains("[ Yes, Uninstall & Purge ]"));
+        let modal_str = format!("{:?}", term.backend().buffer());
+        assert!(modal_str.contains("files-only rm"));
+        assert!(modal_str.contains("Clean App Files: discord"));
+        assert!(modal_str.contains("[ Yes, Clean Files ]"));
 
         st.popup = Popup::Notice {
             title: "Purge Complete".into(),

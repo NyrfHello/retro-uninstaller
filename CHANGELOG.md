@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Defaulted TUI app purge and batch purge confirmation modals (`ConfirmPurgeApp` and `ConfirmPurgeBatch`) to full uninstall (`purge_native = true`) and stopping matching running processes (`stop_running = true` when detected), while keeping `m` and `k` toggles available.
 - Changed the default theme from `retro` to `plain` (keeping `retro`/`retro-green`/`green`, `amber`, and `cyber`/`cyan` available via `-c` and `config.toml`).
 - Split `src/ui/tui.rs`, `model.rs`, `render.rs`, and `scanner_bg.rs` into focused submodules (`actions.rs`, `model/{actions_prep,filter,input,tests}.rs`, `render/popups.rs`, `scanner_bg/{apps_scan,fs_scan}.rs`).
 - Renamed the default theme from `retro-green` to `retro` (keeping `retro-green` and `green` as CLI/config aliases).

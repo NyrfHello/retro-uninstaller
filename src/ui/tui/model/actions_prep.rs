@@ -948,12 +948,13 @@ impl TuiState {
                 .into_iter()
                 .filter(|p| is_direct_process_match(p, &query.terms))
                 .collect();
+            let stop_running = !direct_procs.is_empty();
             self.popup = Popup::ConfirmPurgeApp {
                 app: app.clone(),
                 confirm_yes: false,
-                purge_native: false,
+                purge_native: true,
                 running_procs: direct_procs,
-                stop_running: false,
+                stop_running,
                 references,
                 required_by,
                 removal_preview,
@@ -1001,12 +1002,13 @@ impl TuiState {
             .into_iter()
             .filter(|p| is_direct_process_match(p, &terms_vec))
             .collect();
+        let stop_running = !direct_procs.is_empty();
         self.popup = Popup::ConfirmPurgeBatch {
             apps,
             confirm_yes: false,
-            purge_native: false,
+            purge_native: true,
             running_procs: direct_procs,
-            stop_running: false,
+            stop_running,
             references,
             required_by,
             removal_preview,

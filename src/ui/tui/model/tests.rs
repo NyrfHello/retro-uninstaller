@@ -418,7 +418,7 @@ fn esc_in_browser_goes_up_to_parent_while_popups_still_close() {
 }
 
 #[test]
-fn confirm_purge_app_defaults_to_files_only_and_toggles_native_and_stop_running() {
+fn confirm_purge_app_defaults_to_full_purge_and_toggles_native_and_stop_running() {
     use crate::pkgmanager::InstalledPackage;
     use crate::ui::tui::scanner_bg::AppFootprint;
 
@@ -473,14 +473,27 @@ fn confirm_purge_app_defaults_to_files_only_and_toggles_native_and_stop_running(
             ref references,
             ..
         } => {
-            assert!(!purge_native);
-            assert!(!stop_running);
+            assert!(purge_native);
+            assert!(stop_running);
             assert_eq!(references.len(), 1);
         }
         ref other => panic!("expected ConfirmPurgeApp, got {other:?}"),
     }
 
-    // Toggle 'm' (native package removal) and 'k' (enable stop running before purge)
+    // Toggle 'm' (files-only) and 'k' (leave running), then toggle back on
+    st.handle_key(key(KeyCode::Char('m')), &guard);
+    st.handle_key(key(KeyCode::Char('k')), &guard);
+    match st.popup {
+        Popup::ConfirmPurgeApp {
+            purge_native,
+            stop_running,
+            ..
+        } => {
+            assert!(!purge_native);
+            assert!(!stop_running);
+        }
+        ref other => panic!("expected ConfirmPurgeApp, got {other:?}"),
+    }
     st.handle_key(key(KeyCode::Char('m')), &guard);
     st.handle_key(key(KeyCode::Char('k')), &guard);
     let eff = st.handle_key(key(KeyCode::Char('y')), &guard);
@@ -1384,19 +1397,21 @@ fn apps_multi_mark_batch_purge_mimeapps_toggle_deep_scan_and_toolchain_cache_tri
             ref apps,
             ref running_procs,
             ref required_by,
+            purge_native,
             stop_running,
             ..
         } => {
             assert_eq!(apps.len(), 2);
             assert_eq!(running_procs.len(), 1);
             assert_eq!(required_by, &vec!["desktop-meta".to_string()]);
-            assert!(!stop_running);
+            assert!(purge_native);
+            assert!(stop_running);
         }
         ref other => panic!("expected ConfirmPurgeBatch, got {other:?}"),
     }
     st.handle_key(key(KeyCode::Char('k')), &guard);
     match st.popup {
-        Popup::ConfirmPurgeBatch { stop_running, .. } => assert!(stop_running),
+        Popup::ConfirmPurgeBatch { stop_running, .. } => assert!(!stop_running),
         _ => unreachable!(),
     }
     st.handle_key(key(KeyCode::Esc), &guard);
