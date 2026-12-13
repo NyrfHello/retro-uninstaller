@@ -1,5 +1,6 @@
 <div align="center">
-  <img width="400" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
+  <h1></h1>
+  <img width="500" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" /> 
 
   <p>
     Find heavy apps in a size-sorted App List and remove leftovers cleanly with <code>.tar.gz</code> rollback.
