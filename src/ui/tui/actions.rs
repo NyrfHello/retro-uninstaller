@@ -226,6 +226,8 @@ pub(super) enum ActionOutcome {
     RestoreDone {
         target: String,
         restored: Vec<PathBuf>,
+        removed_archive: Vec<PathBuf>,
+        backups_list: Option<Vec<backup::BackupSummary>>,
         error: Option<(String, String)>,
     },
     DeleteBackupsDone {
@@ -549,14 +551,46 @@ fn execute_delete_backups_step(
     (deleted, None)
 }
 
+fn execute_restore_and_prune_archive_step(
+    archive_path: &std::path::Path,
+    paths: &SystemPaths,
+    guard: &SafetyGuard,
+) -> (
+    Vec<PathBuf>,
+    Vec<PathBuf>,
+    Option<Vec<backup::BackupSummary>>,
+    Option<String>,
+) {
+    let (report_opt, err_opt) = execute_restore_backup_step(archive_path, guard);
+    let restored = report_opt.map(|r| r.restored_paths).unwrap_or_default();
+    if let Some(err) = err_opt {
+        return (restored, Vec::new(), None, Some(err));
+    }
+    let mut removed_archive = Vec::new();
+    let prune_err = match guard.safe_remove(archive_path) {
+        Ok(()) => {
+            removed_archive.push(archive_path.to_path_buf());
+            None
+        }
+        Err(err) => Some(format!(
+            "Restored {} path(s), but failed removing archive {}: {err}",
+            restored.len(),
+            paths.display_path(archive_path)
+        )),
+    };
+    let backups_list = backup::list_backups(paths).ok();
+    (restored, removed_archive, backups_list, prune_err)
+}
+
 pub(super) fn start_restore_backup_action(
     state: &mut TuiState,
     summary: backup::BackupSummary,
-    _paths: &SystemPaths,
+    paths: &SystemPaths,
     guard: &SafetyGuard,
     action_cancel: &mut Arc<AtomicBool>,
     action_rx: &mut Option<Receiver<ActionMessage>>,
 ) {
+    let paths_c = paths.clone();
     let guard_c = guard.clone();
     let target_label = summary.target.clone();
     spawn_action_worker(
@@ -567,12 +601,13 @@ pub(super) fn start_restore_backup_action(
         action_cancel,
         action_rx,
         move |tx, _cancel| {
-            let (report_opt, err_opt) =
-                execute_restore_backup_step(&summary.archive_path, &guard_c);
-            let restored = report_opt.map(|r| r.restored_paths).unwrap_or_default();
+            let (restored, removed_archive, backups_list, err_opt) =
+                execute_restore_and_prune_archive_step(&summary.archive_path, &paths_c, &guard_c);
             let _ = tx.send(done_msg(ActionOutcome::RestoreDone {
                 target: target_label,
                 restored,
+                removed_archive,
+                backups_list,
                 error: err_opt.map(|m| ("Restore Error".into(), m)),
             }));
         },
@@ -1833,6 +1868,52 @@ pub(super) fn run_sudo_remove_action(
     }
 }
 
+fn apply_restore_done_outcome(
+    state: &mut TuiState,
+    target: String,
+    restored: Vec<PathBuf>,
+    removed_archive: Vec<PathBuf>,
+    backups_list: Option<Vec<backup::BackupSummary>>,
+    error: Option<(String, String)>,
+) -> bool {
+    apply_backups_list_update(state, backups_list, &removed_archive);
+    let overlaps = restored_overlaps_scan_root(state, &restored);
+    if let Some((title, msg)) = error {
+        state.popup = Popup::Notice {
+            title,
+            message: msg,
+            is_error: true,
+        };
+    } else {
+        state.status_msg = format!(
+            "Restored {} path(s) from '{target}' and removed archive",
+            restored.len()
+        );
+    }
+    overlaps
+}
+
+fn apply_backups_list_update(
+    state: &mut TuiState,
+    backups_list: Option<Vec<backup::BackupSummary>>,
+    deleted_paths: &[PathBuf],
+) {
+    if let Some(list) = backups_list {
+        state.backups = list;
+        state.backups_loaded = true;
+        let valid: HashSet<PathBuf> = state
+            .backups
+            .iter()
+            .map(|b| b.archive_path.clone())
+            .collect();
+        state.marked_backups.retain(|p| valid.contains(p));
+        state.clamp_cursor();
+    }
+    if !deleted_paths.is_empty() {
+        state.remove_deleted_paths(deleted_paths);
+    }
+}
+
 fn finish_with_perm_denied(
     state: &mut TuiState,
     perm_denied: Vec<PathBuf>,
@@ -2213,19 +2294,19 @@ pub(super) fn handle_action_outcome(
         ActionOutcome::RestoreDone {
             target,
             restored,
+            removed_archive,
+            backups_list,
             error,
         } => {
-            if restored_overlaps_scan_root(state, &restored) {
+            if apply_restore_done_outcome(
+                state,
+                target,
+                restored,
+                removed_archive,
+                backups_list,
+                error,
+            ) {
                 needs_fs_rescan = true;
-            }
-            if let Some((title, msg)) = error {
-                state.popup = Popup::Notice {
-                    title,
-                    message: msg,
-                    is_error: true,
-                };
-            } else {
-                state.status_msg = format!("Restored {} path(s) from '{target}'", restored.len());
             }
         }
         ActionOutcome::DeleteBackupsDone {
@@ -2234,20 +2315,7 @@ pub(super) fn handle_action_outcome(
             backups_list,
             error,
         } => {
-            if let Some(list) = backups_list {
-                state.backups = list;
-                state.backups_loaded = true;
-                let valid: HashSet<PathBuf> = state
-                    .backups
-                    .iter()
-                    .map(|b| b.archive_path.clone())
-                    .collect();
-                state.marked_backups.retain(|p| valid.contains(p));
-                state.clamp_cursor();
-            }
-            if !deleted_paths.is_empty() {
-                state.remove_deleted_paths(&deleted_paths);
-            }
+            apply_backups_list_update(state, backups_list, &deleted_paths);
             if let Some((title, msg)) = error {
                 state.popup = Popup::Notice {
                     title,
@@ -2557,6 +2625,46 @@ mod tests {
         assert!(err_del.is_none());
         assert_eq!(deleted_cnt, 1);
         assert!(backup::list_backups(&paths).unwrap().is_empty());
+
+        // TUI restore-and-prune deletes the archive after restore succeeds and updates state.backups
+        std::fs::write(&target, b"key=v2").unwrap();
+        let archive2 =
+            backup::create_backup("restorable2", std::slice::from_ref(&target), &paths).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+        st.backups = backup::list_backups(&paths).unwrap();
+        st.marked_backups.insert(archive2.clone());
+        let (restored2, removed_arc2, backups2, err2) =
+            execute_restore_and_prune_archive_step(&archive2, &paths, &guard);
+        assert!(err2.is_none());
+        assert_eq!(restored2, vec![target.clone()]);
+        assert_eq!(removed_arc2, vec![archive2.clone()]);
+        assert!(!archive2.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"key=v2");
+
+        let _ = apply_restore_done_outcome(
+            &mut st,
+            "restorable2".into(),
+            restored2,
+            removed_arc2,
+            backups2,
+            None,
+        );
+        assert!(st.backups.is_empty());
+        assert!(st.marked_backups.is_empty());
+        assert!(st.status_msg.contains("removed archive"));
+
+        // Failed restore leaves corrupt archive untouched
+        let corrupt = paths.backup_dir().join("corrupt.tar.gz");
+        std::fs::create_dir_all(paths.backup_dir()).unwrap();
+        std::fs::write(&corrupt, b"not-a-valid-tar-gz").unwrap();
+        let (_r_fail, rem_fail, list_fail, err_fail) =
+            execute_restore_and_prune_archive_step(&corrupt, &paths, &guard);
+        assert!(err_fail.is_some());
+        assert!(rem_fail.is_empty());
+        assert!(list_fail.is_none());
+        assert!(corrupt.exists());
     }
 
     #[test]

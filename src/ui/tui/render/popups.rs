@@ -579,6 +579,10 @@ pub(super) fn draw_popup(
                     format!("Archive: {}", summary.file_name),
                     Style::default().fg(theme.dim),
                 ),
+                Line::styled(
+                    "Removes this archive from Restore after restore succeeds.",
+                    Style::default().fg(theme.dim),
+                ),
             ];
             if !collisions.is_empty() {
                 lines.push(Line::styled(
