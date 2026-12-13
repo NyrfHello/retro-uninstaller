@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Split `src/ui/tui.rs`, `model.rs`, `render.rs`, and `scanner_bg.rs` into focused submodules (`actions.rs`, `model/{actions_prep,filter,input,tests}.rs`, `render/popups.rs`, `scanner_bg/{apps_scan,fs_scan}.rs`).
+- Renamed the default theme from `retro-green` to `retro` (keeping `retro-green` and `green` as CLI/config aliases).
+
 ## [0.2.0] - 2026-12-13
 
 ### Changed (Breaking)

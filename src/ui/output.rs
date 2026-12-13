@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn colored_artifact_table_pads_kind_column_before_ansi_codes() {
         let mut buf = Vec::new();
-        let mut p = Printer::new(&mut buf, Palette::new(ThemeName::RetroGreen));
+        let mut p = Printer::new(&mut buf, Palette::new(ThemeName::Retro));
         p.artifact_table(
             &[
                 ArtifactRow {
