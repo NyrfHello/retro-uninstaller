@@ -25,7 +25,7 @@
 ## Preview
 
 <div align="center">
-  <img width="800" alt="smfl TUI preview" src="https://github.com/user-attachments/assets/79dbf520-5a6c-4ffc-83b7-bfae8c6c1652" />
+  <img width="1175" height="694" alt="tui" src="https://github.com/user-attachments/assets/b4742eba-286d-4400-a49b-00fac380e2c1" />
 </div>
 
 ---
