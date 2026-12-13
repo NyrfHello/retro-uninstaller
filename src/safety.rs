@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 
 #[derive(Debug, Clone)]
@@ -108,7 +108,7 @@ impl SafetyGuard {
     pub fn validate_package_query(query: &str) -> Result<&str> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return Err(RetroError::InvalidTarget(
+            return Err(SmflError::InvalidTarget(
                 "package name cannot be empty".into(),
             ));
         }
@@ -123,7 +123,7 @@ impl SafetyGuard {
             || trimmed.contains('[')
             || trimmed.contains(']')
         {
-            return Err(RetroError::InvalidTarget(format!(
+            return Err(SmflError::InvalidTarget(format!(
                 "unsafe or invalid package query '{query}'"
             )));
         }
@@ -147,7 +147,7 @@ impl SafetyGuard {
                 .map(|p| p.join(target))
                 .unwrap_or_else(|| target.to_path_buf())
         };
-        let norm = normalize_lexical(&candidate).ok_or_else(|| RetroError::SafetyViolation {
+        let norm = normalize_lexical(&candidate).ok_or_else(|| SmflError::SafetyViolation {
             path: link_path.to_path_buf(),
             reason: "symlink target resolves outside root or cannot be normalized".into(),
         })?;
@@ -155,7 +155,7 @@ impl SafetyGuard {
         for check in [&norm, &canon] {
             for root in &self.protected_roots_only {
                 if check == root {
-                    return Err(RetroError::SafetyViolation {
+                    return Err(SmflError::SafetyViolation {
                         path: link_path.to_path_buf(),
                         reason: format!(
                             "symlink target resolves to protected root {}",
@@ -166,7 +166,7 @@ impl SafetyGuard {
             }
             for subtree in &self.protected_subtrees {
                 if check == subtree || check.starts_with(subtree) {
-                    return Err(RetroError::SafetyViolation {
+                    return Err(SmflError::SafetyViolation {
                         path: link_path.to_path_buf(),
                         reason: format!(
                             "symlink target resolves inside protected location {}",
@@ -184,7 +184,7 @@ impl SafetyGuard {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(RetroError::Io(e)),
+            Err(e) => return Err(SmflError::Io(e)),
         };
 
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -198,25 +198,25 @@ impl SafetyGuard {
     fn check_path_allowed(&self, path: &Path, action: &str) -> Result<()> {
         let raw_str = path.to_string_lossy();
         if raw_str.is_empty() || raw_str.contains('\0') {
-            return Err(RetroError::SafetyViolation {
+            return Err(SmflError::SafetyViolation {
                 path: path.to_path_buf(),
                 reason: format!("invalid empty or null-containing path for {action}"),
             });
         }
         if !path.is_absolute() {
-            return Err(RetroError::SafetyViolation {
+            return Err(SmflError::SafetyViolation {
                 path: path.to_path_buf(),
                 reason: format!("path must be absolute for {action}"),
             });
         }
         if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(RetroError::SafetyViolation {
+            return Err(SmflError::SafetyViolation {
                 path: path.to_path_buf(),
                 reason: format!("parent traversal ('..') is forbidden for {action}"),
             });
         }
 
-        let lexical = normalize_lexical(path).ok_or_else(|| RetroError::SafetyViolation {
+        let lexical = normalize_lexical(path).ok_or_else(|| SmflError::SafetyViolation {
             path: path.to_path_buf(),
             reason: "failed to normalize path".into(),
         })?;
@@ -225,7 +225,7 @@ impl SafetyGuard {
         for candidate in [&lexical, &ancestor_resolved] {
             for root in &self.protected_roots_only {
                 if candidate == root || root.starts_with(candidate) {
-                    return Err(RetroError::SafetyViolation {
+                    return Err(SmflError::SafetyViolation {
                         path: path.to_path_buf(),
                         reason: format!(
                             "cannot modify protected root or ancestor of {}",
@@ -240,7 +240,7 @@ impl SafetyGuard {
                     || candidate.starts_with(subtree)
                     || subtree.starts_with(candidate)
                 {
-                    return Err(RetroError::SafetyViolation {
+                    return Err(SmflError::SafetyViolation {
                         path: path.to_path_buf(),
                         reason: format!(
                             "path falls inside protected location {}",
@@ -262,24 +262,24 @@ pub fn write_atomic_non_symlink(
     existing_mode: Option<u32>,
 ) -> Result<()> {
     if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: dest.to_path_buf(),
             reason: format!("refusing to overwrite symlink {}", dest.display()),
         });
     }
     let parent = dest.parent().ok_or_else(|| {
-        RetroError::Backup(format!("invalid destination parent: {}", dest.display()))
+        SmflError::Backup(format!("invalid destination parent: {}", dest.display()))
     })?;
     let base_name = dest
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("retro-tmp");
+        .unwrap_or("smfl-tmp");
     let pid = std::process::id();
 
     let mut tmp_file = None;
     let mut tmp_path = PathBuf::new();
     for attempt in 0..32u32 {
-        let candidate = parent.join(format!(".{base_name}.retro-tmp.{pid}.{attempt}"));
+        let candidate = parent.join(format!(".{base_name}.smfl-tmp.{pid}.{attempt}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -291,14 +291,14 @@ pub fn write_atomic_non_symlink(
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(RetroError::Io(e)),
+            Err(e) => return Err(SmflError::Io(e)),
         }
     }
     let mut file = tmp_file
-        .ok_or_else(|| RetroError::Backup("failed creating unique temp file for rewrite".into()))?;
+        .ok_or_else(|| SmflError::Backup("failed creating unique temp file for rewrite".into()))?;
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(RetroError::Io(err));
+        return Err(SmflError::Io(err));
     }
     drop(file);
 
@@ -312,7 +312,7 @@ pub fn write_atomic_non_symlink(
 
     if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink()) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: dest.to_path_buf(),
             reason: format!(
                 "destination became a symlink during write: {}",
@@ -466,9 +466,9 @@ mod tests {
             paths.data_dir.join("flatpak/repo"),
             paths.data_dir.join("keyrings"),
             paths.config_dir.join("autostart/app.desktop"),
-            paths.cache_dir.join("retro-uninstaller"),
-            paths.cache_dir.join("retro-uninstaller/backups/x.tar.gz"),
-            paths.config_dir.join("retro-uninstaller"),
+            paths.cache_dir.join("smfl"),
+            paths.cache_dir.join("smfl/backups/x.tar.gz"),
+            paths.config_dir.join("smfl"),
             paths.home.join(".ssh"),
             paths.home.join(".ssh/id_ed25519"),
             paths.home.join(".gnupg"),

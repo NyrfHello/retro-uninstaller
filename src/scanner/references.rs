@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::safety::{SafetyGuard, write_atomic_non_symlink};
 use crate::scanner::ScanQuery;
@@ -90,7 +90,7 @@ where
         return Ok(0);
     };
     if meta.file_type().is_symlink() {
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: mimeapps_path.to_path_buf(),
             reason: "refusing to edit symlinked mimeapps.list; remove handler entries manually"
                 .into(),

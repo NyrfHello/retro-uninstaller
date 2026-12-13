@@ -17,7 +17,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 fn bin_cmd(home: &Path) -> Command {
-    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("retro-uninstaller");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("smfl");
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
@@ -67,7 +67,7 @@ fn purge_dry_run_and_backup_then_restore_roundtrip() {
     assert!(home.join("Documents/discord").exists());
 
     // 3. Dry-run restore verifies archive without touching disk
-    let backup_dir = home.join(".cache/retro-uninstaller/backups");
+    let backup_dir = home.join(".cache/smfl/backups");
     let archive = std::fs::read_dir(&backup_dir)
         .unwrap()
         .flatten()
@@ -138,7 +138,7 @@ fn purge_backs_up_standalone_appimage_before_removal() {
 
     assert!(!appimage.exists());
 
-    let backup_dir = home.join(".cache/retro-uninstaller/backups");
+    let backup_dir = home.join(".cache/smfl/backups");
     let archive = std::fs::read_dir(&backup_dir)
         .unwrap()
         .flatten()
@@ -227,7 +227,7 @@ fn restore_list_filename_lookup_and_backups_prune_roundtrip() {
     let dir = TempDir::new().unwrap();
     let home = dir.path();
     std::fs::create_dir_all(home.join("bin")).unwrap();
-    let backup_dir = home.join(".cache/retro-uninstaller/backups");
+    let backup_dir = home.join(".cache/smfl/backups");
 
     for (idx, name) in ["app-a", "app-b", "app-c"].iter().enumerate() {
         let cfg = home.join(format!(".config/{name}"));
@@ -252,7 +252,7 @@ fn restore_list_filename_lookup_and_backups_prune_roundtrip() {
         .args(["restore", "--list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("RETRO-UNINSTALLER BACKUPS"))
+        .stdout(predicate::str::contains("SMFL BACKUPS"))
         .stdout(predicate::str::contains("3 backup archive(s)"))
         .stdout(predicate::str::contains("app-a"));
 

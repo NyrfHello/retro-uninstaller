@@ -5,7 +5,7 @@ use crate::backup;
 use crate::commands::{AppContext, perform_backup_and_delete};
 use crate::disktree::size::{format_bytes, path_size};
 use crate::disktree::{DiskNode, RenderOptions};
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::pkgmanager::find_matching_packages;
 use crate::safety::{SafetyGuard, normalize_lexical};
 use crate::scanner::reverse::{format_owners_summary, inspect_path_relations};
@@ -37,7 +37,7 @@ pub(crate) fn resolve_fs_path(raw: &str, ctx_paths: &crate::paths::SystemPaths) 
     } else {
         std::env::current_dir()?.join(expanded)
     };
-    normalize_lexical(&abs).ok_or_else(|| RetroError::InvalidTarget(raw.to_string()))
+    normalize_lexical(&abs).ok_or_else(|| SmflError::InvalidTarget(raw.to_string()))
 }
 
 fn build_tree(target: &TreeTarget, ctx_paths: &crate::paths::SystemPaths) -> Result<DiskNode> {
@@ -62,7 +62,7 @@ pub fn execute<R: BufRead, W: Write>(
     {
         return crate::commands::tui::execute_with_hint(Some(target), true, ctx);
     }
-    ctx.printer.banner("RETRO-UNINSTALLER DISKTREE")?;
+    ctx.printer.banner("SMFL DISKTREE")?;
 
     let tree_target = if looks_like_path(target) {
         TreeTarget::Filesystem(resolve_fs_path(target, ctx.paths)?)

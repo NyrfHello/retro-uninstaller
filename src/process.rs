@@ -11,7 +11,7 @@ pub struct RunningProcess {
 }
 
 /// Finds running processes matching any query term via `pgrep -fa -i --`,
-/// excluding the current process, its ancestor tree, and any `retro-uninstaller` process.
+/// excluding the current process, its ancestor tree, and any `smfl` process.
 pub fn find_running_processes(terms: &[String], runner: &dyn CommandRunner) -> Vec<RunningProcess> {
     if !runner.is_available("pgrep") {
         return Vec::new();
@@ -57,8 +57,8 @@ pub fn find_running_processes(terms: &[String], runner: &dyn CommandRunner) -> V
                 .and_then(|n| n.to_str())
                 .unwrap_or(first_tok)
                 .to_string();
-            if comm == "retro-uninstaller"
-                || cmdline.contains("retro-uninstaller")
+            if comm == "smfl"
+                || cmdline.contains("smfl")
                 || exe_matches_self(pid, self_exe.as_deref())
             {
                 continue;
@@ -241,10 +241,10 @@ mod tests {
     }
 
     #[test]
-    fn finds_and_stops_matching_processes_excluding_self_and_retro_uninstaller() {
+    fn finds_and_stops_matching_processes_excluding_self_and_smfl() {
         let self_pid = std::process::id();
         let stdout = format!(
-            "{self_pid} retro-uninstaller purge discord\n99991 /usr/bin/retro-uninstaller tui discord\n4201 /opt/discord/Discord --enable-crashpad\n4202 /usr/bin/discord-canary\n"
+            "{self_pid} smfl purge discord\n99991 /usr/bin/smfl tui discord\n4201 /opt/discord/Discord --enable-crashpad\n4202 /usr/bin/discord-canary\n"
         );
         let runner = MockProcRunner::new(vec!["pgrep"]).with_cmd(
             "pgrep",

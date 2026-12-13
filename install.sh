@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_SLUG="${RETRO_REPO_SLUG:-NyrfHello/retro-uninstaller}"
-REPO_URL="${RETRO_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
-RELEASE_BASE_URL="${RETRO_RELEASE_URL:-https://github.com/${REPO_SLUG}/releases}"
-RETRO_VERSION="${RETRO_VERSION:-}"
-RETRO_INSTALL_MODE="${RETRO_INSTALL_MODE:-auto}"
-BINARY="retro-uninstaller"
+REPO_SLUG="${SMFL_REPO_SLUG:-NyrfHello/smfl}"
+REPO_URL="${SMFL_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
+RELEASE_BASE_URL="${SMFL_RELEASE_URL:-https://github.com/${REPO_SLUG}/releases}"
+SMFL_VERSION="${SMFL_VERSION:-}"
+SMFL_INSTALL_MODE="${SMFL_INSTALL_MODE:-auto}"
+BINARY="smfl"
 
 if [ -w /usr/local/bin ] || [ "$(id -u)" -eq 0 ]; then
   DEFAULT_PREFIX="/usr/local"
@@ -104,8 +104,8 @@ try_install_prebuilt() {
   fi
 
   local base
-  if [ -n "$RETRO_VERSION" ]; then
-    base="${RELEASE_BASE_URL}/download/${RETRO_VERSION}"
+  if [ -n "$SMFL_VERSION" ]; then
+    base="${RELEASE_BASE_URL}/download/${SMFL_VERSION}"
   else
     base="${RELEASE_BASE_URL}/latest/download"
   fi
@@ -143,7 +143,7 @@ install_from_source() {
   need_cmd cargo
 
   local src_dir
-  if [ -f "./Cargo.toml" ] && grep -q 'name = "retro-uninstaller"' ./Cargo.toml; then
+  if [ -f "./Cargo.toml" ] && grep -q 'name = "smfl"' ./Cargo.toml; then
     src_dir="$(pwd)"
   else
     need_cmd git
@@ -151,8 +151,8 @@ install_from_source() {
       TMPDIR="$(mktemp -d)"
     fi
     echo "[*] Cloning ${REPO_URL}..."
-    if [ -n "$RETRO_VERSION" ]; then
-      git clone --depth 1 --branch "$RETRO_VERSION" "$REPO_URL" "${TMPDIR}/repo"
+    if [ -n "$SMFL_VERSION" ]; then
+      git clone --depth 1 --branch "$SMFL_VERSION" "$REPO_URL" "${TMPDIR}/repo"
     else
       git clone --depth 1 "$REPO_URL" "${TMPDIR}/repo"
     fi
@@ -169,7 +169,7 @@ install_from_source() {
 
 need_cmd install
 
-case "$RETRO_INSTALL_MODE" in
+case "$SMFL_INSTALL_MODE" in
   source)
     install_from_source
     ;;
@@ -180,7 +180,7 @@ case "$RETRO_INSTALL_MODE" in
     fi
     ;;
   auto)
-    if [ -f "./Cargo.toml" ] && grep -q 'name = "retro-uninstaller"' ./Cargo.toml; then
+    if [ -f "./Cargo.toml" ] && grep -q 'name = "smfl"' ./Cargo.toml; then
       install_from_source
     else
       set +e
@@ -189,8 +189,8 @@ case "$RETRO_INSTALL_MODE" in
       set -e
       if [ "$prebuilt_status" -eq 0 ]; then
         :
-      elif [ -n "$RETRO_VERSION" ]; then
-        echo "error: failed downloading prebuilt release '${RETRO_VERSION}'" >&2
+      elif [ -n "$SMFL_VERSION" ]; then
+        echo "error: failed downloading prebuilt release '${SMFL_VERSION}'" >&2
         exit 1
       else
         echo "[!] Prebuilt release unavailable; falling back to building from source..."
@@ -199,7 +199,7 @@ case "$RETRO_INSTALL_MODE" in
     fi
     ;;
   *)
-    echo "error: invalid RETRO_INSTALL_MODE='${RETRO_INSTALL_MODE}' (use auto, binary, or source)" >&2
+    echo "error: invalid SMFL_INSTALL_MODE='${SMFL_INSTALL_MODE}' (use auto, binary, or source)" >&2
     exit 1
     ;;
 esac

@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
-pub type Result<T> = std::result::Result<T, RetroError>;
+pub type Result<T> = std::result::Result<T, SmflError>;
 
 #[derive(Error, Debug)]
-pub enum RetroError {
+pub enum SmflError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -37,7 +37,7 @@ pub enum RetroError {
     Environment(String),
 }
 
-impl RetroError {
+impl SmflError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::SafetyViolation { .. } | Self::InvalidTarget(_) => 2,

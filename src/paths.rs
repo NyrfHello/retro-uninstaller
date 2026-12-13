@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemPaths {
@@ -30,7 +30,7 @@ impl SystemPaths {
     {
         let home_os = get_env("HOME")
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| RetroError::Environment("HOME is not set".into()))?;
+            .ok_or_else(|| SmflError::Environment("HOME is not set".into()))?;
         let home = PathBuf::from(home_os);
 
         let xdg_or = |var: &str, suffix: &str| -> PathBuf {
@@ -45,7 +45,7 @@ impl SystemPaths {
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
 
-        let custom_config_file = get_env("RETRO_UNINSTALLER_CONFIG")
+        let custom_config_file = get_env("SMFL_CONFIG")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
 
@@ -86,11 +86,11 @@ impl SystemPaths {
     pub fn app_config_file(&self) -> PathBuf {
         self.custom_config_file
             .clone()
-            .unwrap_or_else(|| self.config_dir.join("retro-uninstaller/config.toml"))
+            .unwrap_or_else(|| self.config_dir.join("smfl/config.toml"))
     }
 
     pub fn backup_dir(&self) -> PathBuf {
-        self.cache_dir.join("retro-uninstaller/backups")
+        self.cache_dir.join("smfl/backups")
     }
 
     pub fn expand_tilde(&self, raw: &str) -> PathBuf {
@@ -151,18 +151,18 @@ mod tests {
     }
 
     #[test]
-    fn backup_dir_lives_under_cache_retro_uninstaller() {
+    fn backup_dir_lives_under_cache_smfl() {
         let paths = SystemPaths::from_root(Path::new("/tmp/fake-root"));
         assert_eq!(
             paths.backup_dir(),
-            PathBuf::from("/tmp/fake-root/home/.cache/retro-uninstaller/backups")
+            PathBuf::from("/tmp/fake-root/home/.cache/smfl/backups")
         );
     }
 
     #[test]
     fn from_lookup_honors_xdg_and_requires_home() {
         let err = SystemPaths::from_lookup(|_| None).unwrap_err();
-        assert!(matches!(err, RetroError::Environment(_)));
+        assert!(matches!(err, SmflError::Environment(_)));
 
         let env = HashMap::from([
             ("HOME", "/tmp/h"),

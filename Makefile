@@ -1,6 +1,6 @@
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
-BINARY := retro-uninstaller
+BINARY := smfl
 
 .PHONY: all build debug install uninstall test lint fmt check clean
 

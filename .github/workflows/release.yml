@@ -52,16 +52,16 @@ jobs:
       - name: Package tarball and SHA-256
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/retro-uninstaller" dist/retro-uninstaller
-          chmod 755 dist/retro-uninstaller
-          tar -C dist -czf "retro-uninstaller-linux-${{ matrix.arch }}.tar.gz" retro-uninstaller
-          sha256sum "retro-uninstaller-linux-${{ matrix.arch }}.tar.gz" > "retro-uninstaller-linux-${{ matrix.arch }}.tar.gz.sha256"
+          cp "target/${{ matrix.target }}/release/smfl" dist/smfl
+          chmod 755 dist/smfl
+          tar -C dist -czf "smfl-linux-${{ matrix.arch }}.tar.gz" smfl
+          sha256sum "smfl-linux-${{ matrix.arch }}.tar.gz" > "smfl-linux-${{ matrix.arch }}.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.arch }}
           path: |
-            retro-uninstaller-linux-${{ matrix.arch }}.tar.gz
-            retro-uninstaller-linux-${{ matrix.arch }}.tar.gz.sha256
+            smfl-linux-${{ matrix.arch }}.tar.gz
+            smfl-linux-${{ matrix.arch }}.tar.gz.sha256
 
   publish:
     needs: build
@@ -81,7 +81,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            artifacts/retro-uninstaller-linux-x86_64.tar.gz
-            artifacts/retro-uninstaller-linux-aarch64.tar.gz
+            artifacts/smfl-linux-x86_64.tar.gz
+            artifacts/smfl-linux-aarch64.tar.gz
             artifacts/SHA256SUMS.txt
           generate_release_notes: true

@@ -131,7 +131,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut p = Printer::new(&mut buf, Palette::new(ThemeName::Plain));
 
-        p.banner("RETRO-UNINSTALLER v0.1.0").unwrap();
+        p.banner("SMFL v0.1.0").unwrap();
         p.phase(2, "Deep Scanning Residual Artifacts...").unwrap();
         p.artifact_table(
             &[
@@ -151,7 +151,7 @@ mod tests {
         .unwrap();
 
         let out = String::from_utf8(buf).unwrap();
-        assert!(out.contains("[RETRO-UNINSTALLER v0.1.0]"));
+        assert!(out.contains("[SMFL v0.1.0]"));
         assert!(out.contains("[*] Phase 2: Deep Scanning Residual Artifacts..."));
         assert!(out.contains("TYPE"));
         assert!(out.contains("CONFIG"));

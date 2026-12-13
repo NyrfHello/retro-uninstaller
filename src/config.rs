@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::safety::{SafetyGuard, write_atomic_non_symlink};
 
@@ -67,7 +67,7 @@ impl Config {
         let config_path = paths.app_config_file();
         if !config_path.exists() {
             if paths.custom_config_file.is_some() {
-                return Err(RetroError::NotFound(format!(
+                return Err(SmflError::NotFound(format!(
                     "config file not found: {}",
                     config_path.display()
                 )));
@@ -79,7 +79,7 @@ impl Config {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)?;
-        toml::from_str(&raw).map_err(|source| RetroError::ConfigParse {
+        toml::from_str(&raw).map_err(|source| SmflError::ConfigParse {
             path: path.to_path_buf(),
             source,
         })
@@ -97,7 +97,7 @@ impl Config {
         }
 
         let serialized = toml::to_string_pretty(self)
-            .map_err(|e| RetroError::Backup(format!("failed to serialize config: {e}")))?;
+            .map_err(|e| SmflError::Backup(format!("failed to serialize config: {e}")))?;
 
         #[cfg(unix)]
         let existing_mode = {
@@ -165,7 +165,7 @@ protected = ["~/Vault"]
         std::fs::write(&cfg_path, "[general\ntheme = ").unwrap();
 
         let err = Config::load_from(&cfg_path).unwrap_err();
-        assert!(matches!(err, RetroError::ConfigParse { .. }));
+        assert!(matches!(err, SmflError::ConfigParse { .. }));
     }
 
     #[test]
@@ -174,7 +174,7 @@ protected = ["~/Vault"]
         let mut paths = SystemPaths::from_root(dir.path());
         paths.custom_config_file = Some(dir.path().join("does-not-exist.toml"));
         let err = Config::load(&paths).unwrap_err();
-        assert!(matches!(err, RetroError::NotFound(_)));
+        assert!(matches!(err, SmflError::NotFound(_)));
     }
 
     #[test]

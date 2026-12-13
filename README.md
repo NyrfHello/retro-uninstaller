@@ -1,17 +1,11 @@
----
-
-<img width="1457" height="142" alt="image" src="https://github.com/user-attachments/assets/ed958e79-3028-4c59-a29b-b8e6ed4de5ce" />
-
----
+## smfl : storage manager for linux
 
 **An advanced Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
 
-[![CI](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/retro-uninstaller/actions/workflows/ci.yml)
+[![CI](https://github.com/NyrfHello/smfl/actions/workflows/ci.yml/badge.svg)](https://github.com/NyrfHello/smfl/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/retro-uninstaller)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://github.com/NyrfHello/smfl)
 [![Rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
-
-<img width="1213" height="297" alt="retro-uninstaller TUI preview" src="https://github.com/user-attachments/assets/19fd003b-1ed9-4d1b-b4e5-a939230f89e4" />
 
 ---
 
@@ -19,37 +13,39 @@
 
 When your Linux disk fills up, finding where heavy apps are hiding across `~/.local/share`, `~/.config`, `~/.cache`, `~/.var/app`, `~/snap`, `~/Downloads`, and `/opt` usually means diving into nested folders or guessing package names one by one.
 
-`retro-uninstaller` puts everything in one size-sorted **App List** first, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
+`smfl` puts everything in one size-sorted **App List** first, backed by [`SafetyGuard`](src/safety.rs) path protections and `.tar.gz` rollback archives:
 
-1. **Instant App List (Interactive TUI):** Launches straight into an **Installed Apps & Orphan Residuals** list sorted largest-to-smallest across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpaks, Snaps, standalone binaries/AppImages, and orphaned `$HOME` junk folders, so you never have to dig through nested directories just to locate heavy apps. Press `Tab` whenever you want a full `ncdu`-style folder explorer.
-2. **App Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes packages via your system package manager, cleans out leftover configs, caches, sandboxes, broken `.desktop` launchers, and `systemd` user units, and saves a `.tar.gz` rollback archive before deletion.
+1. **Instant App List (TUI):** Opens straight to a largest-first list of installed apps (native, Flatpak, Snap, AppImages) and `$HOME` orphans. Press `Tab` for a folder explorer.
+
+2. **Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes system packages, wipes leftover configs, caches, launchers, and `systemd` units, and creates a `.tar.gz` rollback archive before deleting.
 
 Want to test it risk-free first? `--dry-run` never modifies disk:
 
 ```bash
-retro-uninstaller scan                         # find orphaned app dirs, broken launchers & dead links
-retro-uninstaller purge discord --dry-run -t   # preview exact residual tree before deleting anything
+smfl scan                         # find orphaned app dirs, broken launchers & dead links
+smfl purge discord --dry-run -t   # preview exact residual tree before deleting anything
 ```
 
 ---
 
-## Why `retro-uninstaller`?
+## Why `smfl`?
 
-| Capability | `retro-uninstaller` | `ncdu` / `dust` | `pacman -Rns` / `apt purge` | `BleachBit` |
-| :--- | :--- | :--- | :--- | :--- |
-| Find heavy apps without diving through nested folders | Yes (unified App List sorted largest-first) | No (drill directory by directory) | Flat package names only (ignores `$HOME` & AppImages) | Predefined cleaner list only |
-| Interactive folder disk explorer TUI | Yes (`Tab` view) | Yes | No | No |
-| Uninstall apps + clean `$HOME` junk (`.config`, `.cache`, `.desktop`, `systemd`) | Yes | Manual `rm` only | System files only (leaves `$HOME` untouched) | Caches/logs (not an app uninstaller) |
-| Automatic `.tar.gz` rollback (`restore`) | Yes | No | No `$HOME` rollback | No |
+- **Unified, size-sorted App List:** Spot heavy apps immediately in a single list sorted largest-first (accounting for `$HOME` data and AppImages) without diving through nested folders.
+
+- **Interactive disk explorer (`Tab`):** Switch straight into a built-in TUI folder explorer whenever you want to drill down into directory usage manually.
+
+- **Complete `$HOME` leftover cleanup:** Uninstall apps and wipe the residual clutter package managers leave behind across `.config`, `.cache`, `.desktop` entries, and `systemd` units.
+
+- **Automatic `.tar.gz` rollbacks (`restore`):** Archives removed files automatically before purging so you can undo any cleanup cleanly with `restore`.
 
 ---
 
 ## Terminal Preview
 
-### Deep Residual Purge (`retro-uninstaller purge discord`)
+### Deep Residual Purge (`smfl purge discord`)
 
 ```text
-[RETRO-UNINSTALLER v0.1.0]
+[SMFL v0.1.0]
 -------------------------------------------------------------------------
 Target: discord (Detected via flatpak, pacman)
 -------------------------------------------------------------------------
@@ -70,7 +66,7 @@ Target: discord (Detected via flatpak, pacman)
     Total Reclaimable Space: 2.09 GB
 
 [?] Reclaim 2.09 GB by safely purging these paths? [y/N/select]: y
-[+] Creating safety rollback point in ~/.cache/retro-uninstaller/backups/discord-1796244612.tar.gz
+[+] Creating safety rollback point in ~/.cache/smfl/backups/discord-1796244612.tar.gz
 [+] Purging artifacts...
     ✓ Removed ~/.config/discord
     ✓ Removed ~/.local/share/discord
@@ -85,14 +81,17 @@ Target: discord (Detected via flatpak, pacman)
 
 ## Key Features
 
-- **Installed Apps & Orphan Residuals Default View:** Launching `retro-uninstaller` opens directly on the **Apps** tab sorted by combined footprint (installed system package size + `$HOME` residuals) across native packages (`pacman`, `apt`, `dnf`, `zypper`), Flatpak, Snap, standalone binaries/AppImages, `.desktop` applications, `custom_scan_dirs`, and orphan folders (`p` opens **Clean App Files** for files-only removal or **Purge Application** when `m` is toggled to also uninstall the package, and `k` stops running processes first), or press `Tab` to jump into the disk explorer.
-- **Interactive Disk Explorer:** Non-blocking background scan with live progress modal, largest-first default ordering, percentage/bar graphs, hardlink inode deduplication, and single-key navigation.
-<img width="1213" height="297" alt="image" src="https://github.com/user-attachments/assets/2da81d7e-f41e-45ba-a033-8b029c82ece7" />
+- **Combined Footprint App List:** Opens directly on the **Apps** tab sorted largest-first by total disk usage (system package plus `$HOME` residuals) across native packages, Flatpak, Snap, AppImages, and orphan folders.
 
-- **Multi-Backend Package Detection:** Integrates with `pacman` (`-Qi`, `-Qlq`, `-Qs`, `-Rsp` preview, `sudo pacman -Rns`), `apt`, `dnf`, `zypper`, `flatpak` (`uninstall --delete-data`), `snap`, `$PATH` executables (`which -a`), and standalone binaries/AppImages in `~/.local/bin`, `~/Applications`, `~/Downloads/*.AppImage`, `/opt`, and `/usr/local/bin`.
-- **Six-Layer Deep Residual & Reference Cleanup:** Stops running processes (`pgrep` / `SIGTERM`), previews dependencies, removes `$XDG_CONFIG_HOME`, `<app>rc`, `$XDG_DATA_HOME`, `$XDG_CACHE_HOME` (including AUR `~/.cache/yay` / `~/.cache/paru/clone` and Fish completions), `$XDG_STATE_HOME`, `~/.var/app`, `~/snap`, `.desktop` launchers and `~/.config/autostart` entries, icons, `systemd` user units, audits `~/.config/mimeapps.list` and shell/Hyprland dotfile references, and runs a post-purge verification pass.
-- **System Health Diagnostics (`scan` & TUI `Ctrl+h`):** Detects orphaned app directories, broken launchers in `~/.local/share/applications` and `~/.config/autostart` (including uninstalled Flatpak launchers and quoted `Exec=` paths), broken `systemd` user units (`ExecStart*` missing binaries), dangling `mimeapps.list` desktop handlers, dead symlinks, and package-manager orphan dependencies (`pacman -Qdtq`, `apt-get --dry-run autoremove`, `dnf repoquery --unneeded`), with interactive TUI cleanup (`d`).
-- **Safety, Trash & Rollback Engine:** Locks critical OS roots (`/`, `/etc`, `/var`, `/usr`, `/home`, etc.), core `/etc` & `/var/lib/*` subtrees, and custom `[safelist].protected` entries while leaving `/home` containers unprotected by default, rejects leading-dash queries and over-escaped symlinks, protects project/toolchain caches during cache trimming (`T`), defers stopping processes until after confirmation and backup creation, supports non-destructive FreeDesktop Move-to-Trash (`x` / `Ctrl+t`), and creates `.tar.gz` rollback archives with collision-safe restore (`Ctrl+r` or `restore --list`, `restore <file>`, `backups prune`).
+- **Interactive Disk Explorer (`Tab`):** Non-blocking background directory scanner with visual usage bars, hardlink deduplication, and single-key TUI navigation.
+
+- **Multi-Backend Detection:** Supports `pacman`, `apt`, `dnf`, `zypper`, `flatpak`, `snap`, `$PATH` executables, and standalone binaries or AppImages.
+
+- **Six-Layer Residual Cleanup:** Stops running processes, previews dependencies, removes XDG config/data/cache/state directories, `.desktop` launchers, icons, and `systemd` user units, and audits dangling `mimeapps.list` or dotfile references.
+
+- **System Health Diagnostics (`scan` / `Ctrl+h`):** Detects and cleans orphaned app directories, broken launchers, dead symlinks, broken `systemd` user units, and orphaned package dependencies.
+
+- **Safety Guard, Trash & Rollbacks:** Locks critical OS paths and custom `[safelist]` entries, supports FreeDesktop Move-to-Trash, and creates `.tar.gz` backups before purging for collision-safe `restore`.
 
 ---
 
@@ -123,43 +122,43 @@ Target: discord (Detected via flatpak, pacman)
 Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release (or builds from source if no release tarball matches). Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NyrfHello/retro-uninstaller/main/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/smfl/main/install.sh -o install.sh
 less install.sh   # inspect before running
 bash install.sh
 ```
 
 * **Update:** Re-run `install.sh` outside a local git checkout.
-* **Pin a version / force source build:** Set `RETRO_VERSION=v0.1.0` or `RETRO_INSTALL_MODE=source`.
-* **Uninstall:** Delete the installed binary (and optionally `~/.config/retro-uninstaller` and `~/.cache/retro-uninstaller`):
+* **Pin a version / force source build:** Set `SMFL_VERSION=v0.1.0` or `SMFL_INSTALL_MODE=source`.
+* **Uninstall:** Delete the installed binary (and optionally `~/.config/smfl` and `~/.cache/smfl`):
   ```bash
-  rm -f ~/.local/bin/retro-uninstaller   # or: sudo rm -f /usr/local/bin/retro-uninstaller
+  rm -f ~/.local/bin/smfl   # or: sudo rm -f /usr/local/bin/smfl
   ```
 
 ### Build and Install from Source (Cargo)
 
 ```bash
-cargo install --git https://github.com/NyrfHello/retro-uninstaller
+cargo install --git https://github.com/NyrfHello/smfl
 ```
 
 Or from a local clone:
 
 ```bash
-git clone https://github.com/NyrfHello/retro-uninstaller.git
-cd retro-uninstaller
+git clone https://github.com/NyrfHello/smfl.git
+cd smfl
 cargo install --path .
 ```
 
-This installs the binary to `~/.cargo/bin/retro-uninstaller`. To uninstall later:
+This installs the binary to `~/.cargo/bin/smfl`. To uninstall later:
 
 ```bash
-cargo uninstall retro-uninstaller
+cargo uninstall smfl
 ```
 
 ### Using Make
 
 ```bash
-make build          # builds target/release/retro-uninstaller
-sudo make install   # installs to /usr/local/bin/retro-uninstaller
+make build          # builds target/release/smfl
+sudo make install   # installs to /usr/local/bin/smfl
 make test           # runs unit + integration tests
 make lint           # runs rustfmt --check and clippy -D warnings
 ```
@@ -170,29 +169,29 @@ make lint           # runs rustfmt --check and clippy -D warnings
 
 ```bash
 # Launch the interactive TUI (opens on the Installed Apps & Residuals list; press Tab for Files explorer)
-retro-uninstaller
+smfl
 
 # Inspect a package or directory in TUI (or static ASCII with --ascii)
-retro-uninstaller tree lutris
-retro-uninstaller tree ~/.cache --ascii
+smfl tree lutris
+smfl tree ~/.cache --ascii
 
 # Preview what purging a package would remove without deleting anything
-retro-uninstaller purge discord --dry-run --tree
+smfl purge discord --dry-run --tree
 
 # Uninstall a package and purge residuals with a rollback backup
-retro-uninstaller purge discord --backup
+smfl purge discord --backup
 
 # Scan for orphaned app folders, broken .desktop files, and dead symlinks
-retro-uninstaller scan
-retro-uninstaller scan --orphans
+smfl scan
+smfl scan --orphans
 
-# Clean user application caches (retro-uninstaller backups are always preserved)
-retro-uninstaller clean
+# Clean user application caches (smfl backups are always preserved)
+smfl clean
 
 # List, restore, or prune rollback archives
-retro-uninstaller restore --list
-retro-uninstaller restore ~/.cache/retro-uninstaller/backups/discord-1796244612.tar.gz
-retro-uninstaller backups prune --keep 5 --dry-run
+smfl restore --list
+smfl restore ~/.cache/smfl/backups/discord-1796244612.tar.gz
+smfl backups prune --keep 5 --dry-run
 
 ```
 
@@ -254,7 +253,7 @@ retro-uninstaller backups prune --keep 5 --dry-run
 ## Command-Line Reference
 
 ```text
-Usage: retro-uninstaller [OPTIONS] [COMMAND]
+Usage: smfl [OPTIONS] [COMMAND]
 
 Commands:
   tui [target]      Launch interactive ncdu-style TUI (default if no command given)
@@ -291,7 +290,7 @@ Command-Specific Flags:
 
 ## Configuration
 
-`retro-uninstaller` works out of the box without configuration. To customize defaults, create `$XDG_CONFIG_HOME/retro-uninstaller/config.toml` (typically `~/.config/retro-uninstaller/config.toml`):
+`smfl` works out of the box without configuration. To customize defaults, create `$XDG_CONFIG_HOME/smfl/config.toml` (typically `~/.config/smfl/config.toml`):
 
 ```toml
 [general]
@@ -323,8 +322,8 @@ protected = [
 Deletion and restoration paths are validated by `SafetyGuard` before any filesystem write or unlink:
 
 - **Critical Root Lockout:** System roots (`/`, `/etc`, `/var`, `/opt`, `/usr`, `/usr/local`, `/home`, `/root`, `/tmp`) cannot be deleted directly.
-- **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/retro-uninstaller/backups`, deleting `~/.cache` itself also removes those stored backups.
-- **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, rooted and relative ancestor symlink escapes (`/../...`) are normalized and checked against protected roots and subtrees, `..` traversal, leading-dash flags, and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.retro-manifest.json` and archive entries against Zip-Slip, intra-archive symlink traversal, and existing-file overwrite collisions before writing (including in `--dry-run`).
+- **Protected Subtrees:** Core OS directories (`/bin`, `/sbin`, `/boot`, `/dev`, `/lib*`, `/proc`, `/sys`, `/run`, `/usr/bin`, `/usr/sbin`, `/usr/lib*`), critical `/etc` entries (`fstab`, `passwd`, `shadow`, `group`, `gshadow`, `sudoers*`, `pam.d`, `ssh`, `systemd`, `pacman.*`, `apt`, `dnf`, `zypp`, `ssl`, `ca-certificates`, `ld.so.preload`, `cron.d`, `default`, `NetworkManager`), `/var/lib/{pacman,dpkg,apt,rpm,systemd,flatpak,snapd}`, and any user-configured `[safelist].protected` entries are blocked from deletion and restore overwrites. Everything inside `/home` (`$HOME`, `~/.config`, `~/.local`, `~/.cache`, `~/.var`, `~/snap`, dotfiles, user folders) is unprotected by default unless listed in `[safelist].protected`; note that because rollback archives live under `~/.cache/smfl/backups`, deleting `~/.cache` itself also removes those stored backups.
+- **Symlink & Traversal Protection:** Deletion uses `symlink_metadata` so unlinking a symlink never deletes its target directory, rooted and relative ancestor symlink escapes (`/../...`) are normalized and checked against protected roots and subtrees, `..` traversal, leading-dash flags, and glob queries (`*`, `?`, `/`) are rejected, and `restore` verifies `.smfl-manifest.json` and archive entries against Zip-Slip, intra-archive symlink traversal, and existing-file overwrite collisions before writing (including in `--dry-run`).
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and supported versions.
 
@@ -355,7 +354,7 @@ make lint
 make test
 ```
 
-Browse open [`good first issue`](https://github.com/NyrfHello/retro-uninstaller/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or open an issue at [NyrfHello/retro-uninstaller](https://github.com/NyrfHello/retro-uninstaller/issues).
+Browse open [`good first issue`](https://github.com/NyrfHello/smfl/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or open an issue at [NyrfHello/smfl](https://github.com/NyrfHello/smfl/issues).
 
 ---
 

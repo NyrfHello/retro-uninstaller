@@ -115,7 +115,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<BackupsAction>,
     },
-    /// Print retro-uninstaller version details
+    /// Print smfl version details
     Version,
 }
 
@@ -136,7 +136,7 @@ pub enum BackupsAction {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "retro-uninstaller",
+    name = "smfl",
     version,
     about = "The deep, residual-hunting uninstaller & ncdu-style DiskTree explorer for Linux"
 )]
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn parses_global_flags_after_subcommand() {
         let cli = Cli::try_parse_from([
-            "retro-uninstaller",
+            "smfl",
             "purge",
             "discord",
             "--dry-run",
@@ -181,8 +181,7 @@ mod tests {
 
     #[test]
     fn parses_scan_orphans_and_cyan_alias() {
-        let cli =
-            Cli::try_parse_from(["retro-uninstaller", "-c", "cyan", "scan", "--orphans"]).unwrap();
+        let cli = Cli::try_parse_from(["smfl", "-c", "cyan", "scan", "--orphans"]).unwrap();
 
         assert_eq!(cli.opts.color, Some(ColorChoice::Cyber));
         assert!(matches!(cli.command, Some(Command::Scan { orphans: true })));
@@ -190,10 +189,10 @@ mod tests {
 
     #[test]
     fn parses_no_subcommand_as_none_for_tui_launch() {
-        let cli = Cli::try_parse_from(["retro-uninstaller"]).unwrap();
+        let cli = Cli::try_parse_from(["smfl"]).unwrap();
         assert!(cli.command.is_none());
 
-        let tui_cli = Cli::try_parse_from(["retro-uninstaller", "tui", "/tmp"]).unwrap();
+        let tui_cli = Cli::try_parse_from(["smfl", "tui", "/tmp"]).unwrap();
         assert!(matches!(
             tui_cli.command,
             Some(Command::Tui { target: Some(t) }) if t == "/tmp"
@@ -202,7 +201,7 @@ mod tests {
 
     #[test]
     fn parses_restore_list_and_backups_prune_flags() {
-        let list_cli = Cli::try_parse_from(["retro-uninstaller", "restore", "--list"]).unwrap();
+        let list_cli = Cli::try_parse_from(["smfl", "restore", "--list"]).unwrap();
         assert!(matches!(
             list_cli.command,
             Some(Command::Restore {
@@ -212,7 +211,7 @@ mod tests {
         ));
 
         let prune_cli = Cli::try_parse_from([
-            "retro-uninstaller",
+            "smfl",
             "backups",
             "prune",
             "--keep",
