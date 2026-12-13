@@ -183,7 +183,7 @@ fn draw_header(
 
     let line = Line::from(vec![
         Span::styled(
-            format!(" retro-uninstaller v{} ", env!("CARGO_PKG_VERSION")),
+            format!(" smfl v{} ", env!("CARGO_PKG_VERSION")),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -1002,7 +1002,7 @@ fn draw_popup(
             let rect = centered_rect(78, 18, area);
             frame.render_widget(Clear, rect);
             let block = Block::default()
-                .title(" retro-uninstaller keybinds ")
+                .title(" smfl keybinds ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme.accent));
             let key_style = Style::default()
@@ -2275,7 +2275,7 @@ mod tests {
         st.popup = Popup::Help;
         term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let help_str = format!("{:?}", term.backend().buffer());
-        assert!(help_str.contains("retro-uninstaller keybinds"));
+        assert!(help_str.contains("smfl keybinds"));
         assert!(help_str.contains("Find / Search list"));
         assert!(help_str.contains("Lock / clear Find"));
         assert!(help_str.contains("Info / owner & refs"));
@@ -2289,7 +2289,7 @@ mod tests {
         let mut narrow_term = Terminal::new(narrow_backend).unwrap();
         narrow_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
         let narrow_help = format!("{:?}", narrow_term.backend().buffer());
-        assert!(narrow_help.contains("retro-uninstaller keybinds"));
+        assert!(narrow_help.contains("smfl keybinds"));
         assert!(narrow_help.contains("Press Esc, Enter, q, or ? to close"));
 
         // Verify idle '[Find: ] [f]' renders, blinking '|' toggles without '_', and locked omits cursor

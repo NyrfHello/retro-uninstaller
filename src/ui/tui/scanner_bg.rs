@@ -9,7 +9,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::disktree::size::path_size;
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::pkgmanager::flatpak::FlatpakAppEntry;
 use crate::pkgmanager::standalone::{StandaloneIndex, normalized_standalone_base};
@@ -229,7 +229,7 @@ fn make_leaf_or_push_dir(
     stack: &mut Vec<BuildFrame>,
 ) -> Result<Option<FsNode>> {
     if ctx.cancel.load(Ordering::Relaxed) {
-        return Err(RetroError::NotFound("scan cancelled".into()));
+        return Err(SmflError::NotFound("scan cancelled".into()));
     }
 
     let is_hidden = name.starts_with('.');
@@ -342,7 +342,7 @@ fn make_leaf_or_push_dir(
         Ok(entries) => {
             for entry_res in entries {
                 if ctx.cancel.load(Ordering::Relaxed) {
-                    return Err(RetroError::NotFound("scan cancelled".into()));
+                    return Err(SmflError::NotFound("scan cancelled".into()));
                 }
                 match entry_res {
                     Ok(entry) => {
@@ -445,7 +445,7 @@ fn scan_subtree_sync(
 
     while let Some(top) = stack.last_mut() {
         if ctx.cancel.load(Ordering::Relaxed) {
-            return Err(RetroError::NotFound("scan cancelled".into()));
+            return Err(SmflError::NotFound("scan cancelled".into()));
         }
         if let Some((child_path, child_name)) = top.pending.pop() {
             if let Some(leaf) =
@@ -465,7 +465,7 @@ fn scan_subtree_sync(
         }
     }
 
-    finished_root.ok_or_else(|| RetroError::NotFound("empty scan".into()))
+    finished_root.ok_or_else(|| SmflError::NotFound("empty scan".into()))
 }
 
 struct SubtreeJob {
@@ -562,7 +562,7 @@ pub fn scan_fs_sync(
     on_progress: &mut dyn FnMut(ScanProgress),
 ) -> Result<FsNode> {
     if !root.exists() {
-        return Err(RetroError::NotFound(format!(
+        return Err(SmflError::NotFound(format!(
             "path does not exist: {}",
             root.display()
         )));
@@ -603,7 +603,7 @@ pub fn scan_fs_sync(
             .unwrap_or(4)
             .clamp(2, MAX_SCAN_WORKERS)
             .min(total_jobs);
-        let first_err: Mutex<Option<RetroError>> = Mutex::new(None);
+        let first_err: Mutex<Option<SmflError>> = Mutex::new(None);
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -662,7 +662,7 @@ pub fn scan_fs_sync(
             return Err(err);
         }
         if ctx.cancel.load(Ordering::Relaxed) {
-            return Err(RetroError::NotFound("scan cancelled".into()));
+            return Err(SmflError::NotFound("scan cancelled".into()));
         }
     }
 

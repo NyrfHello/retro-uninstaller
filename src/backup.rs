@@ -15,12 +15,12 @@ use walkdir::WalkDir;
 use crate::cli::BackupsAction;
 use crate::commands::AppContext;
 use crate::disktree::size::{format_bytes, format_unix_timestamp};
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::safety::{SafetyGuard, normalize_lexical};
 use crate::ui::prompt::ask_yes_no;
 
-pub const MANIFEST_NAME: &str = ".retro-manifest.json";
+pub const MANIFEST_NAME: &str = ".smfl-manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,13 +158,13 @@ fn append_directory_filtered<W: std::io::Write>(
     {
         let entry = match entry_res {
             Ok(e) => e,
-            Err(err) => return Err(RetroError::Backup(err.to_string())),
+            Err(err) => return Err(SmflError::Backup(err.to_string())),
         };
         let path = entry.path();
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(RetroError::Io(e)),
+            Err(e) => return Err(SmflError::Io(e)),
         };
         let ft = meta.file_type();
         if !(ft.is_dir() || ft.is_file() || ft.is_symlink()) {
@@ -173,7 +173,7 @@ fn append_directory_filtered<W: std::io::Write>(
         }
         let rel = path
             .strip_prefix(walk_root)
-            .map_err(|e| RetroError::Backup(e.to_string()))?;
+            .map_err(|e| SmflError::Backup(e.to_string()))?;
         let archive_path_in_tar = if rel.as_os_str().is_empty() {
             PathBuf::from(archive_root)
         } else {
@@ -194,7 +194,7 @@ pub fn create_backup(
         let meta = match std::fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(RetroError::Io(e)),
+            Err(e) => return Err(SmflError::Io(e)),
         };
         let ft = meta.file_type();
         if !(ft.is_dir() || ft.is_file() || ft.is_symlink()) {
@@ -215,7 +215,7 @@ pub fn create_backup(
     }
 
     if items.is_empty() {
-        return Err(RetroError::Backup(
+        return Err(SmflError::Backup(
             "no existing paths available to back up".into(),
         ));
     }
@@ -256,7 +256,7 @@ fn write_backup_archive(
         entries: items.iter().map(|(_, e)| e.clone()).collect(),
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| RetroError::Backup(format!("failed to serialize manifest: {e}")))?;
+        .map_err(|e| SmflError::Backup(format!("failed to serialize manifest: {e}")))?;
 
     let mut header = Header::new_gnu();
     header.set_size(manifest_bytes.len() as u64);
@@ -288,14 +288,14 @@ fn parse_manifest_from_entry<R: Read>(entry: tar::Entry<'_, R>) -> Result<Backup
     let mut buf = Vec::new();
     entry.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(RetroError::Restore(
+        return Err(SmflError::Restore(
             "backup manifest exceeds maximum allowed size".into(),
         ));
     }
     let manifest: BackupManifest = serde_json::from_slice(&buf)
-        .map_err(|e| RetroError::Restore(format!("invalid backup manifest: {e}")))?;
+        .map_err(|e| SmflError::Restore(format!("invalid backup manifest: {e}")))?;
     if manifest.version != 1 {
-        return Err(RetroError::Restore(format!(
+        return Err(SmflError::Restore(format!(
             "unsupported backup manifest version {}",
             manifest.version
         )));
@@ -305,7 +305,7 @@ fn parse_manifest_from_entry<R: Read>(entry: tar::Entry<'_, R>) -> Result<Backup
 
 pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
     if !archive_path.exists() {
-        return Err(RetroError::NotFound(format!(
+        return Err(SmflError::NotFound(format!(
             "backup archive not found: {}",
             archive_path.display()
         )));
@@ -322,8 +322,8 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
         }
     }
 
-    Err(RetroError::Restore(
-        "backup archive is missing .retro-manifest.json".into(),
+    Err(SmflError::Restore(
+        "backup archive is missing .smfl-manifest.json".into(),
     ))
 }
 
@@ -338,8 +338,8 @@ fn inspect_backup_for_listing(archive_path: &Path) -> Result<BackupManifest> {
             return parse_manifest_from_entry(entry);
         }
     }
-    Err(RetroError::Restore(
-        "backup archive is missing .retro-manifest.json header".into(),
+    Err(SmflError::Restore(
+        "backup archive is missing .smfl-manifest.json header".into(),
     ))
 }
 
@@ -446,7 +446,7 @@ pub fn plan_backup_prune(
         .collect()
 }
 
-/// Executes `retro-uninstaller backups [list|prune]`.
+/// Executes `smfl backups [list|prune]`.
 pub fn execute_backups_cmd<R: BufRead, W: Write>(
     action: Option<BackupsAction>,
     ctx: &mut AppContext<'_, R, W>,
@@ -459,7 +459,7 @@ pub fn execute_backups_cmd<R: BufRead, W: Write>(
 
 /// Prints stored rollback backups and total storage size.
 pub fn list_backups_cmd<R: BufRead, W: Write>(ctx: &mut AppContext<'_, R, W>) -> Result<()> {
-    ctx.printer.banner("RETRO-UNINSTALLER BACKUPS")?;
+    ctx.printer.banner("SMFL BACKUPS")?;
     let backups = list_backups(ctx.paths)?;
     if backups.is_empty() {
         ctx.printer.info(&format!(
@@ -488,10 +488,9 @@ pub fn list_backups_cmd<R: BufRead, W: Write>(ctx: &mut AppContext<'_, R, W>) ->
         backups.len(),
         format_bytes(total_bytes)
     ))?;
+    ctx.printer.substep("Restore: smfl restore <archive>")?;
     ctx.printer
-        .substep("Restore: retro-uninstaller restore <archive>")?;
-    ctx.printer
-        .substep("Prune old backups: retro-uninstaller backups prune --keep 5")?;
+        .substep("Prune old backups: smfl backups prune --keep 5")?;
     Ok(())
 }
 
@@ -501,7 +500,7 @@ pub fn prune_backups_cmd<R: BufRead, W: Write>(
     older_than: Option<u64>,
     ctx: &mut AppContext<'_, R, W>,
 ) -> Result<()> {
-    ctx.printer.banner("RETRO-UNINSTALLER BACKUP PRUNE")?;
+    ctx.printer.banner("SMFL BACKUP PRUNE")?;
     let backups = list_backups(ctx.paths)?;
     if backups.is_empty() {
         ctx.printer.info("No rollback backups found to prune.")?;
@@ -580,36 +579,36 @@ fn map_archive_entry_dest(
     manifest: &BackupManifest,
 ) -> Result<(usize, PathBuf)> {
     if entry_path.is_absolute() {
-        return Err(RetroError::Restore(format!(
+        return Err(SmflError::Restore(format!(
             "archive contains absolute entry path: {}",
             entry_path.display()
         )));
     }
     let mut comps = entry_path.components();
     let Some(Component::Normal(first)) = comps.next() else {
-        return Err(RetroError::Restore("invalid archive entry path".into()));
+        return Err(SmflError::Restore("invalid archive entry path".into()));
     };
     if first != "items" {
-        return Err(RetroError::Restore(format!(
+        return Err(SmflError::Restore(format!(
             "unexpected archive root component in {}",
             entry_path.display()
         )));
     }
     let Some(Component::Normal(idx_os)) = comps.next() else {
-        return Err(RetroError::Restore(
+        return Err(SmflError::Restore(
             "missing item index in archive path".into(),
         ));
     };
     let idx: usize = idx_os
         .to_str()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| RetroError::Restore("invalid item index in archive path".into()))?;
+        .ok_or_else(|| SmflError::Restore("invalid item index in archive path".into()))?;
     let base = manifest
         .entries
         .get(idx)
-        .ok_or_else(|| RetroError::Restore(format!("unknown backup item index {idx}")))?;
+        .ok_or_else(|| SmflError::Restore(format!("unknown backup item index {idx}")))?;
     if base.archive_root != format!("items/{idx}") {
-        return Err(RetroError::Restore(format!(
+        return Err(SmflError::Restore(format!(
             "manifest archive_root '{}' does not match item index {idx}",
             base.archive_root
         )));
@@ -621,7 +620,7 @@ fn map_archive_entry_dest(
             Component::Normal(seg) => dest.push(seg),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(RetroError::Restore(format!(
+                return Err(SmflError::Restore(format!(
                     "unsafe path traversal component in archive entry {}",
                     entry_path.display()
                 )));
@@ -657,7 +656,7 @@ fn validate_archive_before_restore(
         // Block writing through any symlink created earlier inside the archive
         for ancestor in dest.ancestors().skip(1) {
             if virtual_symlinks.contains(ancestor) {
-                return Err(RetroError::SafetyViolation {
+                return Err(SmflError::SafetyViolation {
                     path: dest.clone(),
                     reason: format!(
                         "archive entry traverses symlink '{}' within archive",
@@ -672,7 +671,7 @@ fn validate_archive_before_restore(
             && let Ok(meta) = std::fs::symlink_metadata(&dest)
             && meta.file_type().is_symlink()
         {
-            return Err(RetroError::SafetyViolation {
+            return Err(SmflError::SafetyViolation {
                 path: dest,
                 reason: "refusing to restore directory over existing symlink".into(),
             });
@@ -683,16 +682,16 @@ fn validate_archive_before_restore(
             EntryType::Symlink => {
                 let target = entry
                     .link_name()?
-                    .ok_or_else(|| RetroError::Restore("symlink entry missing target".into()))?
+                    .ok_or_else(|| SmflError::Restore("symlink entry missing target".into()))?
                     .into_owned();
                 if target.to_string_lossy().contains('\0') {
-                    return Err(RetroError::Restore("symlink target contains NUL".into()));
+                    return Err(SmflError::Restore("symlink target contains NUL".into()));
                 }
                 guard.check_symlink_target(&dest, &target)?;
                 virtual_symlinks.insert(dest);
             }
             other => {
-                return Err(RetroError::Restore(format!(
+                return Err(SmflError::Restore(format!(
                     "unsupported tar entry type {other:?} at {}",
                     raw_path.display()
                 )));
@@ -781,7 +780,7 @@ pub fn restore_backup_with_policy(
     if policy == RestoreConflictPolicy::ErrorOnCollision {
         let collisions = detect_restore_collisions(archive_path, guard)?;
         if let Some(first) = collisions.first() {
-            return Err(RetroError::Restore(format!(
+            return Err(SmflError::Restore(format!(
                 "{} existing destination path(s) would be overwritten (e.g. {})",
                 collisions.len(),
                 first.display()
@@ -810,7 +809,7 @@ pub fn restore_backup_with_policy(
             EntryType::Directory => {
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
                     if meta.file_type().is_symlink() {
-                        return Err(RetroError::SafetyViolation {
+                        return Err(SmflError::SafetyViolation {
                             path: dest,
                             reason: "refusing to restore directory over existing symlink".into(),
                         });
@@ -840,7 +839,7 @@ pub fn restore_backup_with_policy(
             EntryType::Symlink => {
                 let target = entry
                     .link_name()?
-                    .ok_or_else(|| RetroError::Restore("symlink entry missing target".into()))?
+                    .ok_or_else(|| SmflError::Restore("symlink entry missing target".into()))?
                     .into_owned();
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -850,7 +849,7 @@ pub fn restore_backup_with_policy(
                 std::os::unix::fs::symlink(&target, &dest)?;
             }
             other => {
-                return Err(RetroError::Restore(format!(
+                return Err(SmflError::Restore(format!(
                     "unsupported tar entry type {other:?} at {}",
                     raw_path.display()
                 )));
@@ -1022,7 +1021,7 @@ mod tests {
         enc.finish().unwrap();
 
         let err = restore_backup(&evil_tar, &guard, false).unwrap_err();
-        assert!(matches!(err, RetroError::SafetyViolation { .. }));
+        assert!(matches!(err, SmflError::SafetyViolation { .. }));
     }
 
     #[test]

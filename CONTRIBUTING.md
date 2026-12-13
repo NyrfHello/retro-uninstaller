@@ -1,18 +1,18 @@
-# Contributing to `retro-uninstaller`
+# Contributing to `smfl`
 
-Thanks for checking out `retro-uninstaller`! Pull requests of any size (new package backends, residual scanners, packaging scripts, bug fixes, tests, or documentation improvements) are very welcome.
+Thanks for checking out `smfl`! Pull requests of any size (new package backends, residual scanners, packaging scripts, bug fixes, tests, or documentation improvements) are very welcome.
 
 ## Development Setup
 
 Requirements: Linux (`x86_64` or `aarch64`) and Rust `1.88+` (matching `rust-toolchain.toml`).
 
 ```bash
-git clone https://github.com/NyrfHello/retro-uninstaller.git
-cd retro-uninstaller
+git clone https://github.com/NyrfHello/smfl.git
+cd smfl
 
 make test   # run unit + integration tests
 make lint   # run cargo fmt --check and cargo clippy --all-targets -- -D warnings
-make build  # build target/release/retro-uninstaller
+make build  # build target/release/smfl
 ```
 
 ## Project Layout

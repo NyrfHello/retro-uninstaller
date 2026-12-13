@@ -31,9 +31,9 @@ pub fn execute<R: BufRead, W: Write>(
         };
     let file = resolved.as_path();
 
-    ctx.printer.banner("RETRO-UNINSTALLER RESTORE")?;
+    ctx.printer.banner("SMFL RESTORE")?;
     if file.is_dir() {
-        return Err(crate::error::RetroError::InvalidTarget(format!(
+        return Err(crate::error::SmflError::InvalidTarget(format!(
             "'{}' is a directory; expected a .tar.gz rollback archive",
             file.display()
         )));

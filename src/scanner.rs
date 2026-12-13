@@ -628,7 +628,7 @@ mod tests {
 
         std::fs::create_dir_all(paths.config_dir.join("ghost-app")).unwrap();
         std::fs::write(paths.config_dir.join("ghost-app/conf"), b"x").unwrap();
-        std::fs::create_dir_all(paths.config_dir.join("retro-uninstaller")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("smfl")).unwrap();
         std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
         std::fs::write(
             paths.data_dir.join("applications/ghost.desktop"),
@@ -653,7 +653,7 @@ mod tests {
             !health
                 .orphan_residuals
                 .iter()
-                .any(|a| a.path.ends_with("retro-uninstaller"))
+                .any(|a| a.path.ends_with("smfl"))
         );
         assert!(
             health
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_cleanable_caches_excludes_retro_uninstaller_backups() {
+    fn scan_cleanable_caches_excludes_smfl_backups() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
         let guard = SafetyGuard::new(&paths, &Config::default());
@@ -689,7 +689,7 @@ mod tests {
         assert!(
             !res.artifacts
                 .iter()
-                .any(|a| a.path.to_string_lossy().contains("retro-uninstaller"))
+                .any(|a| a.path.to_string_lossy().contains("smfl"))
         );
     }
 

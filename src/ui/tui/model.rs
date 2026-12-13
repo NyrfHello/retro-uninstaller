@@ -4990,7 +4990,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_trim_cache_never_targets_retro_uninstaller_backups() {
+    fn tui_trim_cache_never_targets_smfl_backups() {
         use crate::ui::tui::scanner_bg::scan_fs_sync;
         use std::sync::atomic::AtomicBool;
 

@@ -81,7 +81,7 @@ const DESKTOP_INFRA_ALLOWLIST: &[&str] = &[
     "qtshadercache",
     "radv_builtin_shaders",
     "remoteview",
-    "retro-uninstaller",
+    "smfl",
     "rustup",
     "session",
     "snapd",
@@ -245,7 +245,7 @@ pub(crate) fn scan_caches(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "retro-uninstaller" {
+        if name == "smfl" {
             continue;
         }
         if let Some(ref q) = query

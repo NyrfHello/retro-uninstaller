@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+### Changed (Breaking)
+- Renamed the project, crate, and binary from `retro-uninstaller` to **`smfl`** (*Storage Manager for Linux*), updating repository links to `NyrfHello/smfl`, config/cache paths (`~/.config/smfl`, `~/.cache/smfl`), env vars (`SMFL_VERSION`, `SMFL_INSTALL_MODE`), and release archive names (`smfl-linux-x86_64.tar.gz`, `smfl-linux-aarch64.tar.gz`).
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

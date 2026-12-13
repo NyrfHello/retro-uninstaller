@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::safety::SafetyGuard;
 
@@ -867,7 +867,7 @@ pub(crate) fn execute_uninstall_cmd(
         return Ok(format!("Would execute {joined}"));
     }
     let Some((prog, args)) = cmd.split_first() else {
-        return Err(RetroError::PackageManager {
+        return Err(SmflError::PackageManager {
             manager: manager.into(),
             message: "empty uninstall command".into(),
         });
@@ -875,7 +875,7 @@ pub(crate) fn execute_uninstall_cmd(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = runner.run_interactive(prog, &arg_refs)?;
     if code != 0 {
-        return Err(RetroError::PackageManager {
+        return Err(SmflError::PackageManager {
             manager: manager.into(),
             message: format!("command `{joined}` exited with status {code}"),
         });
@@ -965,7 +965,7 @@ pub fn uninstall_via_manager(
             return mgr.uninstall(pkg, runner, guard, dry_run);
         }
     }
-    Err(RetroError::PackageManager {
+    Err(SmflError::PackageManager {
         manager: pkg.manager.into(),
         message: "unknown package manager".into(),
     })

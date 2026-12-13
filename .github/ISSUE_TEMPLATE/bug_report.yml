@@ -20,7 +20,7 @@ body:
   - type: textarea
     id: version_output
     attributes:
-      label: Output of `retro-uninstaller version`
+      label: Output of `smfl version`
       render: text
   - type: textarea
     id: dry_run_output

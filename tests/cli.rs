@@ -3,7 +3,7 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 fn bin_cmd(home: &std::path::Path) -> Command {
-    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("retro-uninstaller");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("smfl");
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
@@ -31,7 +31,7 @@ fn help_and_version_commands_succeed() {
         .arg("version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("RETRO-UNINSTALLER"));
+        .stdout(predicate::str::contains("SMFL"));
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn tree_command_renders_directory_and_supports_navigation_and_trim_cache() {
         .write_stdin("1\n..\nt\ny\ne\n")
         .assert()
         .success()
-        .stdout(predicate::str::contains("RETRO-UNINSTALLER DISKTREE"))
+        .stdout(predicate::str::contains("SMFL DISKTREE"))
         .stdout(predicate::str::contains("runners"))
         .stdout(predicate::str::contains("wine.bin"))
         .stdout(predicate::str::contains("Trimmed"));
@@ -76,9 +76,9 @@ fn tree_package_mode_and_safety_refusal_on_protected_dir() {
         .stdout(predicate::str::contains("~/.cache/lutris"))
         .stdout(predicate::str::contains("DRY RUN"));
 
-    std::fs::create_dir_all(home.join(".config/retro-uninstaller")).unwrap();
+    std::fs::create_dir_all(home.join(".config/smfl")).unwrap();
     std::fs::write(
-        home.join(".config/retro-uninstaller/config.toml"),
+        home.join(".config/smfl/config.toml"),
         "[safelist]\nprotected = [\"~/.ssh\"]\n",
     )
     .unwrap();
@@ -104,12 +104,8 @@ fn scan_and_clean_report_orphans_and_preserve_backups() {
     std::fs::write(home.join(".config/orphan-app/cfg.toml"), b"abc").unwrap();
     std::fs::create_dir_all(home.join(".cache/old-app")).unwrap();
     std::fs::write(home.join(".cache/old-app/blob"), b"123456").unwrap();
-    std::fs::create_dir_all(home.join(".cache/retro-uninstaller/backups")).unwrap();
-    std::fs::write(
-        home.join(".cache/retro-uninstaller/backups/safe.tar.gz"),
-        b"keep",
-    )
-    .unwrap();
+    std::fs::create_dir_all(home.join(".cache/smfl/backups")).unwrap();
+    std::fs::write(home.join(".cache/smfl/backups/safe.tar.gz"), b"keep").unwrap();
 
     bin_cmd(home)
         .args(["scan", "--orphans"])
@@ -124,10 +120,7 @@ fn scan_and_clean_report_orphans_and_preserve_backups() {
         .stdout(predicate::str::contains("Complete!"));
 
     assert!(!home.join(".cache/old-app").exists());
-    assert!(
-        home.join(".cache/retro-uninstaller/backups/safe.tar.gz")
-            .exists()
-    );
+    assert!(home.join(".cache/smfl/backups/safe.tar.gz").exists());
 }
 
 #[test]

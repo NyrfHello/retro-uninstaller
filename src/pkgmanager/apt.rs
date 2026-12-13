@@ -355,7 +355,7 @@ mod tests {
             ("apt-mark", vec!["showmanual"], 0, "libfoo:i386\n"),
         ]);
 
-        let paths = SystemPaths::from_root(std::path::Path::new("/__retro_nonexistent__"));
+        let paths = SystemPaths::from_root(std::path::Path::new("/__smfl_nonexistent__"));
         let batch = list_batch_packages(&runner, &paths).unwrap();
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].name, "libfoo");
@@ -397,7 +397,7 @@ mod tests {
             ),
         ]);
 
-        let paths = SystemPaths::from_root(std::path::Path::new("/__retro_nonexistent__"));
+        let paths = SystemPaths::from_root(std::path::Path::new("/__smfl_nonexistent__"));
         let batch = list_batch_packages(&runner, &paths).unwrap();
         assert_eq!(batch.len(), 1);
         assert!(

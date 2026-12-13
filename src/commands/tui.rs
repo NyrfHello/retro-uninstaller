@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::AppContext;
 use crate::commands::tree::{looks_like_path, resolve_fs_path};
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::pkgmanager::find_matching_packages;
 use crate::safety::SafetyGuard;
 use crate::scanner::{ScanQuery, scan_package_residuals};
@@ -23,13 +23,13 @@ pub fn execute_with_hint<R: BufRead, W: Write>(
     ctx: &mut AppContext<'_, R, W>,
 ) -> Result<()> {
     if ctx.opts.dry_run {
-        return Err(RetroError::InvalidTarget(
+        return Err(SmflError::InvalidTarget(
             "--dry-run is not supported in interactive TUI mode; use `tree <target> --dry-run` or `purge <pkg> --dry-run`".into(),
         ));
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(RetroError::Environment(
-            "TUI mode requires an interactive terminal (TTY); use `retro-uninstaller tree <target> --ascii` or `retro-uninstaller --help`".into(),
+        return Err(SmflError::Environment(
+            "TUI mode requires an interactive terminal (TTY); use `smfl tree <target> --ascii` or `smfl --help`".into(),
         ));
     }
 

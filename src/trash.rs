@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::disktree::size::path_size;
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::safety::SafetyGuard;
 
@@ -52,7 +52,7 @@ pub fn check_trashable(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) 
 
     for tv in &trash_variants {
         if paths_overlap(&norm_target, tv) || paths_overlap(&canon_target, tv) {
-            return Err(RetroError::SafetyViolation {
+            return Err(SmflError::SafetyViolation {
                 path: target.to_path_buf(),
                 reason: "cannot move Trash directory or trashed items into Trash".into(),
             });
@@ -60,7 +60,7 @@ pub fn check_trashable(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) 
     }
     for bv in &backup_variants {
         if paths_overlap(&norm_target, bv) || paths_overlap(&canon_target, bv) {
-            return Err(RetroError::SafetyViolation {
+            return Err(SmflError::SafetyViolation {
                 path: target.to_path_buf(),
                 reason: "cannot trash rollback backups from Trash action".into(),
             });
@@ -104,7 +104,7 @@ pub fn move_to_trash(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) ->
     if let Err(err) = info_file.write_all(info_body.as_bytes()) {
         drop(info_file);
         let _ = fs::remove_file(&info_path);
-        return Err(RetroError::Io(err));
+        return Err(SmflError::Io(err));
     }
     drop(info_file);
 
@@ -195,7 +195,7 @@ pub fn restore_trash_item(
     let _ = paths;
     validate_trash_item_paths(item)?;
     if fs::symlink_metadata(&item.data_path).is_err() {
-        return Err(RetroError::NotFound(format!(
+        return Err(SmflError::NotFound(format!(
             "Trashed item '{}' no longer exists",
             item.data_path.display()
         )));
@@ -203,7 +203,7 @@ pub fn restore_trash_item(
 
     guard.check_restorable(&item.original_path)?;
     if fs::symlink_metadata(&item.original_path).is_ok() {
-        return Err(RetroError::Restore(format!(
+        return Err(SmflError::Restore(format!(
             "destination already exists: {}",
             item.original_path.display()
         )));
@@ -268,7 +268,7 @@ fn is_valid_trash_id(id: &str) -> bool {
 
 fn validate_trash_item_paths(item: &TrashItem) -> Result<()> {
     if !is_valid_trash_id(&item.id) {
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: item.data_path.clone(),
             reason: format!("invalid trash item id '{}'", item.id),
         });
@@ -286,7 +286,7 @@ fn validate_trash_item_paths(item: &TrashItem) -> Result<()> {
         || has_parent_dir(&item.data_path)
         || has_parent_dir(&item.info_path)
     {
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: item.data_path.clone(),
             reason: "refusing trash operation on path with traversal components".into(),
         });
@@ -302,7 +302,7 @@ fn validate_trash_item_paths(item: &TrashItem) -> Result<()> {
         == info_parent.and_then(|p| p.parent())
         && data_parent.and_then(|p| p.parent()).is_some();
     if !data_ok || !info_ok || !same_trash_root {
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: item.data_path.clone(),
             reason: "trash item paths must reside directly under Trash/{files,info}".into(),
         });
@@ -376,10 +376,10 @@ fn reserve_trash_slot(
         {
             Ok(f) => return Ok((id, data_path, info_path, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(RetroError::Io(e)),
+            Err(e) => return Err(SmflError::Io(e)),
         }
     }
-    Err(RetroError::InvalidTarget(format!(
+    Err(SmflError::InvalidTarget(format!(
         "too many filename collisions in Trash for '{base_name}'"
     )))
 }
@@ -414,7 +414,7 @@ fn move_entry_preserving_symlinks(
             }
             Ok(())
         }
-        Err(e) => Err(RetroError::Io(e)),
+        Err(e) => Err(SmflError::Io(e)),
     }
 }
 
@@ -447,7 +447,7 @@ fn copy_recursive_preserving_symlinks(src: &Path, dst: &Path) -> Result<()> {
         return Ok(());
     }
     if !meta.is_file() {
-        return Err(RetroError::SafetyViolation {
+        return Err(SmflError::SafetyViolation {
             path: src.to_path_buf(),
             reason: "refusing to copy non-regular special file (FIFO, socket, or device)".into(),
         });
@@ -462,7 +462,7 @@ fn remove_any(path: &Path) -> Result<()> {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => fs::remove_file(path)?,
         Ok(_) => fs::remove_dir_all(path)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(RetroError::Io(e)),
+        Err(e) => return Err(SmflError::Io(e)),
     }
     Ok(())
 }
@@ -802,7 +802,7 @@ mod tests {
         let sym_cache = dir.path().join("cache-alias");
         std::fs::create_dir_all(paths.backup_dir()).unwrap();
         std::os::unix::fs::symlink(&paths.cache_dir, &sym_cache).unwrap();
-        let aliased_backup = sym_cache.join("retro-uninstaller/backups");
+        let aliased_backup = sym_cache.join("smfl/backups");
         assert!(check_trashable(&aliased_backup, &paths, &guard).is_err());
 
         // 3. Non-ASCII UTF-8 filename roundtrip

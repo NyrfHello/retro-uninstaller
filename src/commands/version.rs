@@ -6,7 +6,7 @@ use crate::pkgmanager::detect_available;
 
 pub fn execute<R: BufRead, W: Write>(ctx: &mut AppContext<'_, R, W>) -> Result<()> {
     ctx.printer
-        .banner(&format!("RETRO-UNINSTALLER v{}", env!("CARGO_PKG_VERSION")))?;
+        .banner(&format!("SMFL v{}", env!("CARGO_PKG_VERSION")))?;
     ctx.printer.info(&format!(
         "Platform: {} ({})",
         std::env::consts::OS,

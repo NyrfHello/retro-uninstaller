@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::disktree::size::{format_bytes, path_size_with_seen, record_file_size};
-use crate::error::{Result, RetroError};
+use crate::error::{Result, SmflError};
 use crate::paths::SystemPaths;
 use crate::ui::theme::Palette;
 
@@ -48,9 +48,9 @@ impl DiskNode {
     ) -> Result<Self> {
         let meta = std::fs::symlink_metadata(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                RetroError::NotFound(format!("path does not exist: {}", path.display()))
+                SmflError::NotFound(format!("path does not exist: {}", path.display()))
             } else {
-                RetroError::Io(e)
+                SmflError::Io(e)
             }
         })?;
         let name = custom_name.unwrap_or_else(|| {
@@ -235,14 +235,12 @@ fn render_children(
     }
 }
 
-fn is_protected_retro_cache_dir(path: &Path, paths: &SystemPaths) -> bool {
-    let app_cache = paths.cache_dir.join("retro-uninstaller");
+fn is_protected_smfl_cache_dir(path: &Path, paths: &SystemPaths) -> bool {
+    let app_cache = paths.cache_dir.join("smfl");
     if path.starts_with(&app_cache) {
         return true;
     }
-    if path
-        .components()
-        .any(|c| c.as_os_str() == "retro-uninstaller")
+    if path.components().any(|c| c.as_os_str() == "smfl")
         && let (Ok(p_canon), Ok(app_canon)) = (
             std::fs::canonicalize(path),
             std::fs::canonicalize(&app_cache),
@@ -280,7 +278,7 @@ pub(crate) fn is_preserved_toolchain_cache(path: &Path, paths: &SystemPaths) -> 
 }
 
 pub(crate) fn is_cache_dir(path: &Path, is_dir: bool, paths: &SystemPaths) -> bool {
-    if !is_dir || is_protected_retro_cache_dir(path, paths) {
+    if !is_dir || is_protected_smfl_cache_dir(path, paths) {
         return false;
     }
     if path.starts_with(&paths.cache_dir) && path != paths.cache_dir {
@@ -298,7 +296,7 @@ pub(crate) fn is_cache_dir(path: &Path, is_dir: bool, paths: &SystemPaths) -> bo
 /// Scopes `Files` tab cache badges and `T` Trim Cache to `$XDG_CACHE_HOME` (excluding
 /// toolchain caches at any nesting depth) and known app/browser/sandbox cache directories.
 pub(crate) fn is_user_cache_dir(path: &Path, is_dir: bool, paths: &SystemPaths) -> bool {
-    if !is_dir || is_protected_retro_cache_dir(path, paths) {
+    if !is_dir || is_protected_smfl_cache_dir(path, paths) {
         return false;
     }
     if is_preserved_toolchain_cache(path, paths) {
@@ -494,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_cache_paths_excludes_retro_uninstaller_dir_and_regular_files() {
+    fn collect_cache_paths_excludes_smfl_dir_and_regular_files() {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
         std::fs::create_dir_all(paths.cache_dir.join("mesa")).unwrap();

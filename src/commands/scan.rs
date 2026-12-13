@@ -8,7 +8,7 @@ pub fn execute<R: BufRead, W: Write>(
     orphans_only: bool,
     ctx: &mut AppContext<'_, R, W>,
 ) -> Result<()> {
-    ctx.printer.banner("RETRO-UNINSTALLER SYSTEM SCAN")?;
+    ctx.printer.banner("SMFL SYSTEM SCAN")?;
     ctx.printer.info(if orphans_only {
         "Scanning for orphaned residuals and unused package dependencies..."
     } else {
@@ -82,7 +82,7 @@ pub fn execute<R: BufRead, W: Write>(
     }
 
     ctx.printer.info(
-        "Tip: Run 'retro-uninstaller purge <name>' or 'retro-uninstaller tree <path>' to inspect and clean specific entries.",
+        "Tip: Run 'smfl purge <name>' or 'smfl tree <path>' to inspect and clean specific entries.",
     )?;
     Ok(())
 }

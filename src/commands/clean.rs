@@ -14,7 +14,7 @@ pub fn execute<R: BufRead, W: Write>(
         None => None,
     };
 
-    ctx.printer.banner("RETRO-UNINSTALLER CACHE CLEANER")?;
+    ctx.printer.banner("SMFL CACHE CLEANER")?;
     ctx.printer.info("Scanning user cache directories...")?;
 
     let scan = scan_cleanable_caches(validated, ctx.paths, ctx.guard)?;
