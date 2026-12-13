@@ -1,8 +1,7 @@
 <div align="center">
-  <img width="560" height="168" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
+  <img width="400" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
 
   <p>
-    <strong>Storage Manager for Linux</strong><br />
     Find heavy apps in a size-sorted App List and remove leftovers cleanly with <code>.tar.gz</code> rollback.
   </p>
 
@@ -19,8 +18,14 @@
     <a href="#tui-keybindings">Keybindings</a> ·
     <a href="#safety-model">Safety</a>
   </p>
+</div>
 
-  <img width="1175" height="694" alt="tui" src="https://github.com/user-attachments/assets/79dbf520-5a6c-4ffc-83b7-bfae8c6c1652" />
+---
+
+## Preview
+
+<div align="center">
+  <img width="800" alt="smfl TUI preview" src="https://github.com/user-attachments/assets/79dbf520-5a6c-4ffc-83b7-bfae8c6c1652" />
 </div>
 
 ---
