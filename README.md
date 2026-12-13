@@ -1,4 +1,4 @@
-## smfl : storage manager for linux
+<img width="1280" height="640" alt="smfl" src="https://github.com/user-attachments/assets/626fcbe7-c3f1-4a53-8171-572fee6483f1" />
 
 **A simple Linux app uninstaller and junk-file remover with an instant, size-sorted App List: find heavy apps without diving through nested folders, and remove leftovers cleanly with `.tar.gz` rollback.**
 
@@ -19,6 +19,8 @@ When your Linux disk fills up, finding where heavy apps are hiding across `~/.lo
 
 2. **Uninstaller & Junk Remover (`purge`, `scan`, `clean`, `tree`, `restore`):** Removes system packages, wipes leftover configs, caches, launchers, and `systemd` units, and creates a `.tar.gz` rollback archive before deleting.
 
+<img width="1175" height="694" alt="tui" src="https://github.com/user-attachments/assets/79dbf520-5a6c-4ffc-83b7-bfae8c6c1652" />
+
 Want to test it risk-free first? `--dry-run` never modifies disk:
 
 ```bash
@@ -28,7 +30,7 @@ smfl purge discord --dry-run -t   # preview exact residual tree before deleting 
 
 ---
 
-## Why `smfl`?
+## Why`smfl`?
 
 - **Unified, size-sorted App List:** Spot heavy apps immediately in a single list sorted largest-first (accounting for `$HOME` data and AppImages) without diving through nested folders.
 
