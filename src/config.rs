@@ -8,12 +8,12 @@ use crate::safety::{SafetyGuard, write_atomic_non_symlink};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeName {
-    #[default]
-    #[serde(alias = "retro-green", alias = "green")]
+    #[serde(alias = "green")]
     Retro,
     Amber,
     #[serde(alias = "cyan")]
     Cyber,
+    #[default]
     Plain,
 }
 
@@ -28,7 +28,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeName::Retro,
+            theme: ThemeName::Plain,
             confirm_prompt: true,
             auto_backup: true,
         }
@@ -124,7 +124,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let paths = SystemPaths::from_root(dir.path());
         let cfg = Config::load(&paths).unwrap();
-        assert_eq!(cfg.general.theme, ThemeName::Retro);
+        assert_eq!(cfg.general.theme, ThemeName::Plain);
         assert!(cfg.general.confirm_prompt);
         assert!(cfg.general.auto_backup);
         assert_eq!(cfg.safelist.protected, vec!["/etc/fstab", "/etc/passwd"]);

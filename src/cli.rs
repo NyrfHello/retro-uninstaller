@@ -5,7 +5,7 @@ use crate::config::ThemeName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ColorChoice {
-    #[value(alias = "retro-green", alias = "green")]
+    #[value(alias = "green")]
     Retro,
     Amber,
     #[value(alias = "cyan")]
@@ -59,7 +59,7 @@ pub struct GlobalOpts {
     #[arg(short = 'v', long = "verbose", global = true)]
     pub verbose: bool,
 
-    /// Terminal theme: 'retro' ('green'), 'amber', 'cyber' ('cyan'), or 'plain'
+    /// Terminal theme: 'plain', 'retro' ('green'), 'amber', or 'cyber' ('cyan')
     #[arg(short = 'c', long = "color", global = true, value_enum)]
     pub color: Option<ColorChoice>,
 

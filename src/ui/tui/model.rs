@@ -541,7 +541,7 @@ impl TuiState {
             show_hidden: true,
             deep_scan: false,
             auto_backup,
-            theme: ThemeName::Retro,
+            theme: ThemeName::Plain,
             confirm_prompt: true,
             marked: BTreeSet::new(),
             marked_apps: BTreeSet::new(),

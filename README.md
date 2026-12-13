@@ -273,7 +273,7 @@ Options:
   -y, --yes               Skip confirmation prompts (CLI scripting mode)
   -t, --tree              Display DiskTree hierarchy before confirmation
   -v, --verbose           Show detailed scan logs and matched reasons
-  -c, --color <COLOR>     Theme: 'retro' ('green'), 'amber', 'cyber' ('cyan'), or 'plain'
+  -c, --color <COLOR>     Theme: 'plain', 'retro' ('green'), 'amber', or 'cyber' ('cyan')
       --config <CONFIG>   Path to custom config.toml
   -h, --help              Print help
   -V, --version           Print version
@@ -294,7 +294,7 @@ Command-Specific Flags:
 
 ```toml
 [general]
-theme = "retro"               # retro (or green), amber, cyber (or cyan), plain
+theme = "plain"               # plain, retro (or green), amber, cyber (or cyan)
 confirm_prompt = true         # prompt before CLI deletions
 auto_backup = true            # create rollback archives before purge/TUI deletions
 
