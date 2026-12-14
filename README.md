@@ -1,5 +1,5 @@
 <div align="center">
-  <h2> > ㅤꜱ ᴛ ᴏ ʀ ᴀ ɢ ᴇ ㅤ ᴍ ᴀ ɴ ᴀ ɢ ᴇ ʀ ㅤ ꜰ ᴏ ʀ ㅤ ʟ ɪ ɴ ᴜ xㅤ < </h2>
+  <h2> > ㅤꜱ ᴛ ᴏ ʀ ᴀ ɢ ᴇ ㅤ ᴍ ᴀ ɴ ᴀ ɢ ᴇ ʀ ㅤ 'ꜰ ᴏ ʀ' ㅤ ʟ ɪ ɴ ᴜ xㅤ < </h2>
 
   <img width="500" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
 
