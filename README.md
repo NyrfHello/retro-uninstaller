@@ -71,7 +71,7 @@ smfl purge discord --dry-run -t   # preview exact residual tree before deleting 
 <summary><strong>CLI Output Preview (<code>smfl purge discord</code>)</strong></summary>
 
 ```text
-[SMFL v0.2.0]
+[SMFL v0.2.1]
 -------------------------------------------------------------------------
 Target: discord (Detected via flatpak, pacman)
 -------------------------------------------------------------------------
@@ -144,7 +144,7 @@ bash install.sh
 ```
 
 * **Update:** Re-run `install.sh` outside a local git checkout.
-* **Pin a version / force source build:** Set `SMFL_VERSION=v0.2.0` or `SMFL_INSTALL_MODE=source`.
+* **Pin a version / force source build:** Set `SMFL_VERSION=v0.2.1` or `SMFL_INSTALL_MODE=source`.
 * **Uninstall:** Delete the installed binary (and optionally `~/.config/smfl` and `~/.local/share/smfl`):
   ```bash
   rm -f ~/.local/bin/smfl   # or: sudo rm -f /usr/local/bin/smfl
