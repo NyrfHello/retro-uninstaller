@@ -19,7 +19,7 @@ use crate::paths::SystemPaths;
 use crate::safety::SafetyGuard;
 
 pub(crate) use aliases::{
-    expand_installed_aliases, is_generic_launcher_exec, reverse_dns_app_token,
+    collapse_alnum, expand_installed_aliases, is_generic_launcher_exec, reverse_dns_app_token,
 };
 pub use inventory::{
     InstalledInventory, collect_installed_identifiers, collect_installed_inventory,

@@ -188,3 +188,58 @@ fn scan_apps_sync_resolves_mixed_case_dirs_skips_infra_and_dedups_flatpak_native
     assert_eq!(discord_hits[0].total_bytes, 1500);
     assert_eq!(discord_hits[0].packages.len(), 2);
 }
+
+#[test]
+fn scan_apps_sync_groups_spaced_xdg_dirs_via_collapsed_aliases() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let cfg = Config::default();
+    let guard = SafetyGuard::new(&paths, &cfg);
+
+    let subl_cfg = paths.config_dir.join("Sublime Text");
+    std::fs::create_dir_all(&subl_cfg).unwrap();
+    std::fs::write(subl_cfg.join("Session.sublime_session"), vec![b's'; 750]).unwrap();
+
+    struct SpacedRunner;
+    impl CommandRunner for SpacedRunner {
+        fn is_available(&self, program: &str) -> bool {
+            program == "pacman"
+        }
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+            match (program, args) {
+                ("pacman", ["-Qq"]) => Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "sublime-text\n".into(),
+                    stderr: String::new(),
+                }),
+                ("pacman", ["-Qi", "sublime-text"]) => Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "Name            : sublime-text\nInstalled Size  : 0 B\n".into(),
+                    stderr: String::new(),
+                }),
+                _ => Ok(CommandOutput {
+                    status_code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            }
+        }
+    }
+
+    let cancel = AtomicBool::new(false);
+    let apps = scan_apps_sync(
+        &paths,
+        &cfg,
+        &guard,
+        &SpacedRunner,
+        false,
+        &cancel,
+        &mut |_| {},
+    );
+    let subl = apps
+        .iter()
+        .find(|a| a.name == "sublime-text")
+        .expect("expected sublime-text grouped from ~/.config/Sublime Text");
+    assert!(!subl.is_orphan);
+    assert_eq!(subl.residual_bytes, 750);
+}

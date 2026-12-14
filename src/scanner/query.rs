@@ -102,7 +102,9 @@ impl ScanQuery {
             if norm == *term || rdns_tok == Some(term.as_str()) {
                 return true;
             }
-            if term.contains([' ', '-', '_']) {
+            if (term.contains([' ', '-', '_']) || norm.contains([' ', '-', '_']))
+                && !crate::pkgmanager::is_generic_launcher_exec(&norm_collapsed)
+            {
                 let term_collapsed: String =
                     term.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
                 if term_collapsed.len() >= 4 && norm_collapsed == term_collapsed {

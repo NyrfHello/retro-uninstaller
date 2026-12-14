@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::config::Config;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{
-    expand_installed_aliases, is_generic_launcher_exec, reverse_dns_app_token,
+    collapse_alnum, expand_installed_aliases, is_generic_launcher_exec, reverse_dns_app_token,
 };
 use crate::scanner::{desktop, xdg};
 
@@ -169,19 +169,27 @@ pub(super) fn discover_dir_candidates(
         } else {
             None
         };
+        let has_direct = inv.alias_to_pkgs.contains_key(&lower);
+        let companion_stem = xdg::strip_companion_dir_suffix(&lower);
+        let collapsed = collapse_alnum(&lower);
+        let companion_collapsed = companion_stem.and_then(collapse_alnum);
         let lookup_key = reverse_dns_app_token(&lower)
-            .filter(|tok| {
-                !inv.alias_to_pkgs.contains_key(&lower) && inv.alias_to_pkgs.contains_key(*tok)
+            .filter(|tok| !has_direct && inv.alias_to_pkgs.contains_key(*tok))
+            .or_else(|| {
+                snap_base.filter(|base| !has_direct && inv.alias_to_pkgs.contains_key(*base))
             })
             .or_else(|| {
-                snap_base.filter(|base| {
-                    !inv.alias_to_pkgs.contains_key(&lower) && inv.alias_to_pkgs.contains_key(*base)
-                })
+                companion_stem.filter(|stem| !has_direct && inv.alias_to_pkgs.contains_key(*stem))
             })
             .or_else(|| {
-                xdg::strip_companion_dir_suffix(&lower).filter(|stem| {
-                    !inv.alias_to_pkgs.contains_key(&lower) && inv.alias_to_pkgs.contains_key(*stem)
-                })
+                collapsed
+                    .as_deref()
+                    .filter(|c| !has_direct && inv.alias_to_pkgs.contains_key(*c))
+            })
+            .or_else(|| {
+                companion_collapsed
+                    .as_deref()
+                    .filter(|c| !has_direct && inv.alias_to_pkgs.contains_key(*c))
             })
             .unwrap_or(lower.as_str());
         if let Some(pkg_targets) = inv.alias_to_pkgs.get(lookup_key) {

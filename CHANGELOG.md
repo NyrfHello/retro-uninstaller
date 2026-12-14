@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.21] - 2026-12-14
+
+### Added
+- Structural separator-collapsed alphanumeric alias matching (`collapse_alnum`) across `expand_installed_aliases`, XDG orphan detection, App List directory discovery, and `ScanQuery::matches_name` so spaced, hyphenated, and CamelCase names (such as `sublime-text` / `Sublime Text` or `prismlauncher` / `Prism Launcher`) match automatically.
+- Cross-distro language/runtime package prefix stripping (`python-`, `python3-`, `ruby-`, `perl-`, `lua-`, `lua51-`, `lua53-`, `lua54-`, `luajit-`, `nodejs-`) and derivative distro prefixes (`nobara-`, `bazzite-`) with generic/short-token guards.
+
+### Changed
+- Expanded `PKG_VARIANT_SUFFIXES` (`-fresh`, `-still`, `-electron`, `-wayland`, `-x11`, `-gtk`, `-gtk3`, `-gtk4`, `-qt`, `-qt5`, `-qt6`, `-lts`, `-oss`, `-nogui`, `-headless`, rejecting generic stripped stems) and broadened `EXACT_APP_ALIASES` for cross-distro apps (`vscodium`, `codium`, `zed-editor`, `spotify-launcher`, `anki`, `davinci-resolve`, `virtualbox`, `vmware-*`, `docker-desktop`, `podman-desktop`, `teamspeak3`, `proton-vpn-gtk-app`, `betterbird`).
+
 ## [0.2.2] - 2026-12-14
 
 ### Added

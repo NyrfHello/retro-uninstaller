@@ -219,3 +219,74 @@ fn active_configs_from_aliases_tool_bins_companion_suffixes_and_infra_are_never_
         );
     }
 }
+
+#[test]
+fn spaced_xdg_dirs_and_runtime_prefixed_packages_match_queries_and_suppress_false_orphans() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let cfg = Config::default();
+    let guard = SafetyGuard::new(&paths, &cfg);
+
+    for rel in [
+        "Sublime Text",
+        "Prism Launcher",
+        "yt-dlp",
+        "TelegramDesktop",
+        "Ghost App",
+    ] {
+        std::fs::create_dir_all(paths.config_dir.join(rel)).unwrap();
+    }
+
+    let local_bin = paths.home.join(".local/bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_path = local_bin.join("prismlauncher");
+        std::fs::write(&bin_path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    struct StructuralPkgRunner;
+    impl CommandRunner for StructuralPkgRunner {
+        fn is_available(&self, program: &str) -> bool {
+            program == "pacman"
+        }
+        fn run(&self, program: &str, args: &[&str]) -> crate::error::Result<CommandOutput> {
+            if matches!((program, args), ("pacman", ["-Qq"])) {
+                return Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: "sublime-text\npython-yt-dlp\ntelegram-desktop\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let health = scan_system_health(&paths, &cfg, &guard, &StructuralPkgRunner, false).unwrap();
+    let orphan_names: Vec<String> = health
+        .orphan_residuals
+        .iter()
+        .filter_map(|a| a.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+
+    for expected_active in [
+        "Sublime Text",
+        "Prism Launcher",
+        "yt-dlp",
+        "TelegramDesktop",
+    ] {
+        assert!(
+            !orphan_names.iter().any(|n| n == expected_active),
+            "active dir '{expected_active}' must not be flagged orphan: {orphan_names:?}"
+        );
+    }
+    assert!(orphan_names.iter().any(|n| n == "Ghost App"));
+
+    assert!(ScanQuery::from_packages("prismlauncher", &[]).matches_name("Prism Launcher"));
+    assert!(ScanQuery::from_packages("sublime-text", &[]).matches_name("Sublime Text"));
+}

@@ -19,6 +19,21 @@ const PKG_VARIANT_SUFFIXES: &[&str] = &[
     "-esr",
     "-hg",
     "-svn",
+    "-fresh",
+    "-still",
+    "-electron",
+    "-wayland",
+    "-x11",
+    "-gtk",
+    "-gtk3",
+    "-gtk4",
+    "-qt",
+    "-qt5",
+    "-qt6",
+    "-lts",
+    "-oss",
+    "-nogui",
+    "-headless",
 ];
 
 const RDNS_PREFIXES: &[&str] = &[
@@ -152,6 +167,20 @@ const EXACT_APP_ALIASES: &[(&str, &[&str])] = &[
     ("zen-twilight", &["zen", "zen-browser"]),
     ("visual-studio-code", &["code"]),
     ("vscode", &["code"]),
+    ("vscodium", &["codium", "vscode-oss"]),
+    ("codium", &["vscodium", "vscode-oss"]),
+    ("zed-editor", &["zed"]),
+    ("spotify-launcher", &["spotify"]),
+    ("anki", &["anki2"]),
+    ("davinci-resolve", &["resolve"]),
+    ("virtualbox", &["virtualbox vm", "virtualbox vms"]),
+    ("vmware-workstation", &["vmware"]),
+    ("vmware-player", &["vmware"]),
+    ("docker-desktop", &["docker"]),
+    ("podman-desktop", &["podman"]),
+    ("teamspeak3", &["ts3client"]),
+    ("proton-vpn-gtk-app", &["protonvpn", "proton"]),
+    ("betterbird", &["betterbird", "thunderbird"]),
     ("hyprland", &["hypr"]),
     ("neovim", &["nvim"]),
     ("heroic-games-launcher", &["heroic"]),
@@ -220,7 +249,14 @@ fn is_generic_pkg_subtoken(tok: &str) -> bool {
 }
 
 fn expand_ecosystem_prefix_aliases(key: &str, out: &mut BTreeSet<String>) {
-    for distro in ["cachyos", "garuda", "endeavouros", "manjaro"] {
+    for distro in [
+        "cachyos",
+        "garuda",
+        "endeavouros",
+        "manjaro",
+        "nobara",
+        "bazzite",
+    ] {
         if key.starts_with(distro) && key.as_bytes().get(distro.len()) == Some(&b'-') {
             out.insert(distro.to_string());
         }
@@ -229,6 +265,18 @@ fn expand_ecosystem_prefix_aliases(key: &str, out: &mut BTreeSet<String>) {
         if let Some(rest) = key.strip_prefix(ime_prefix)
             && rest.len() >= 2
             && !is_generic_pkg_subtoken(rest)
+        {
+            out.insert(rest.to_string());
+        }
+    }
+    for runtime_prefix in [
+        "python-", "python3-", "ruby-", "perl-", "lua-", "lua51-", "lua53-", "lua54-", "luajit-",
+        "nodejs-",
+    ] {
+        if let Some(rest) = key.strip_prefix(runtime_prefix)
+            && rest.len() >= 4
+            && !is_generic_pkg_subtoken(rest)
+            && !is_generic_launcher_exec(rest)
         {
             out.insert(rest.to_string());
         }
@@ -255,10 +303,27 @@ fn expand_ecosystem_prefix_aliases(key: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Collapses separator-heavy identifiers (`sublime-text`, `Sublime Text`, `Code - OSS`)
+/// to lowercase ASCII alphanumerics when safe and non-generic (`len >= 4`).
+pub(crate) fn collapse_alnum(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if !lower.contains([' ', '-', '_']) {
+        return None;
+    }
+    let collapsed: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    (collapsed.len() >= 4
+        && !is_generic_pkg_subtoken(&collapsed)
+        && !is_generic_launcher_exec(&collapsed))
+    .then_some(collapsed)
+}
+
 /// Expands a lowercased installed package/binary identifier with its reverse-DNS app token,
 /// iteratively stripped packaging suffixes (e.g. `foo-bin-git` -> `foo-bin`, `foo`),
-/// ecosystem/library/IME prefixes (`fcitx5-mozc`, `libqalculate`, `qt6-virtualkeyboard`),
-/// and well-known XDG folder / browser aliases.
+/// ecosystem/library/IME/runtime prefixes (`fcitx5-mozc`, `python-yt-dlp`, `libqalculate`),
+/// well-known XDG folder / browser aliases, and separator-collapsed equivalents.
 pub(crate) fn expand_installed_aliases(id_lower: &str, out: &mut BTreeSet<String>) {
     out.insert(id_lower.to_string());
     let mut keys: Vec<&str> = vec![id_lower];
@@ -272,6 +337,8 @@ pub(crate) fn expand_installed_aliases(id_lower: &str, out: &mut BTreeSet<String
         for suffix in PKG_VARIANT_SUFFIXES {
             if let Some(stripped) = cur.strip_suffix(suffix)
                 && stripped.len() >= 2
+                && !is_generic_pkg_subtoken(stripped)
+                && !is_generic_launcher_exec(stripped)
             {
                 out.insert(stripped.to_string());
                 cur = stripped;
@@ -302,6 +369,14 @@ pub(crate) fn expand_installed_aliases(id_lower: &str, out: &mut BTreeSet<String
                     out.insert((*alias).to_string());
                 }
             }
+        }
+    }
+    let snapshot: Vec<String> = out.iter().cloned().collect();
+    for item in snapshot {
+        if !is_reverse_dns(&item)
+            && let Some(collapsed) = collapse_alnum(&item)
+        {
+            out.insert(collapsed);
         }
     }
 }
