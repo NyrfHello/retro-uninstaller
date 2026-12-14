@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::paths::SystemPaths;
 
-use super::{CommandRunner, PackageManager, flatpak};
+use super::{CommandRunner, PackageManager, flatpak, snap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathOwner {
@@ -13,10 +13,13 @@ pub struct PathOwner {
 }
 
 /// Returns `true` when querying OS package ownership is meaningful (outside `$HOME`,
-/// a symlink targeting a path outside `$HOME`, or inside `~/.var/app`).
+/// a symlink targeting a path outside `$HOME`, or inside `~/.var/app` or `~/snap`).
 pub fn should_query_system_owner(path: &Path, paths: &SystemPaths) -> bool {
     let var_app = paths.home.join(".var/app");
-    path.starts_with(&var_app) || !system_owner_candidates(path, paths).is_empty()
+    let snap_home = paths.home.join("snap");
+    path.starts_with(&var_app)
+        || path.starts_with(&snap_home)
+        || !system_owner_candidates(path, paths).is_empty()
 }
 
 fn system_owner_candidates(path: &Path, paths: &SystemPaths) -> Vec<(PathBuf, Option<PathBuf>)> {
@@ -52,6 +55,12 @@ pub fn find_path_owners(
     let mut seen: BTreeSet<(&'static str, String)> = BTreeSet::new();
 
     if let Some(owner) = find_flatpak_app_owner(path, runner, paths)
+        && seen.insert((owner.manager, owner.package.clone()))
+    {
+        owners.push(owner);
+    }
+
+    if let Some(owner) = find_snap_owner(path, runner, paths)
         && seen.insert((owner.manager, owner.package.clone()))
     {
         owners.push(owner);
@@ -93,6 +102,37 @@ fn find_flatpak_app_owner(
         package: pkg.canonical_id,
         via_path: None,
     })
+}
+
+fn find_snap_owner(
+    path: &Path,
+    runner: &dyn CommandRunner,
+    paths: &SystemPaths,
+) -> Option<PathOwner> {
+    if !runner.is_available("snap") {
+        return None;
+    }
+    let snap_roots = [
+        paths.home.join("snap"),
+        PathBuf::from("/snap"),
+        PathBuf::from("/var/lib/snapd/snap"),
+    ];
+    for root in &snap_roots {
+        if let Ok(rel) = path.strip_prefix(root)
+            && let Some(comp) = rel.components().next()
+            && let Some(snap_name) = comp.as_os_str().to_str()
+            && !snap_name.is_empty()
+            && !matches!(snap_name, "bin" | "README")
+        {
+            let pkg = snap::SnapManager.find_package(snap_name, runner, paths)?;
+            return Some(PathOwner {
+                manager: "snap",
+                package: pkg.canonical_id,
+                via_path: None,
+            });
+        }
+    }
+    None
 }
 
 fn push_owner(

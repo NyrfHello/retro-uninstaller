@@ -135,6 +135,15 @@ pub(crate) fn normalized_standalone_stems(entry_name: &str) -> Vec<String> {
     stems
 }
 
+fn alnum_match_key(raw: &str) -> Option<String> {
+    crate::pkgmanager::collapse_alnum(raw).or_else(|| {
+        (raw.len() >= 4
+            && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !crate::pkgmanager::is_generic_launcher_exec(raw))
+        .then(|| raw.to_string())
+    })
+}
+
 pub(super) fn matches_standalone_name(entry_name: &str, query_lower: &str) -> bool {
     let lower = entry_name.to_ascii_lowercase();
     if lower == query_lower {
@@ -149,5 +158,9 @@ pub(super) fn matches_standalone_name(entry_name: &str, query_lower: &str) -> bo
         return true;
     }
     let query_base = normalized_standalone_base(query_lower);
-    !query_base.is_empty() && query_base != query_lower && entry_base == query_base
+    if !query_base.is_empty() && query_base != query_lower && entry_base == query_base {
+        return true;
+    }
+    (entry_base.contains([' ', '-', '_']) || query_base.contains([' ', '-', '_']))
+        && alnum_match_key(&entry_base).is_some_and(|e| alnum_match_key(&query_base) == Some(e))
 }

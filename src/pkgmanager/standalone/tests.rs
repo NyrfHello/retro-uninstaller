@@ -187,6 +187,10 @@ fn standalone_normalization_recursion_vendor_filtering_and_strict_matching() {
         &paths
     ));
     assert!(is_system_non_standalone_exec(
+        Path::new("/var/lib/snapd/snap/bin/spotify"),
+        &paths
+    ));
+    assert!(is_system_non_standalone_exec(
         Path::new("/var/lib/flatpak/exports/bin/app"),
         &paths
     ));
@@ -194,4 +198,15 @@ fn standalone_normalization_recursion_vendor_filtering_and_strict_matching() {
         Path::new("/lib64/ld-linux.so.2"),
         &paths
     ));
+
+    // 7. Standalone name matching collapses separators cleanly (`Prism-Launcher` <-> `prismlauncher`)
+    let app_dir = paths.home.join("Applications");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let prism_appimage = app_dir.join("Prism-Launcher-x86_64.AppImage");
+    std::fs::write(&prism_appimage, b"app").unwrap();
+    let idx = StandaloneIndex::build(&paths);
+    let found = idx
+        .find_package("prismlauncher")
+        .expect("collapsed standalone query should match Prism-Launcher-x86_64.AppImage");
+    assert!(found.standalone_paths.contains(&prism_appimage));
 }

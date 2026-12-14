@@ -80,6 +80,7 @@ pub(super) fn is_system_non_standalone_exec(bin_path: &Path, paths: &SystemPaths
             || p.starts_with("/lib/")
             || p.starts_with("/lib64/")
             || p.starts_with("/snap/")
+            || p.starts_with("/var/lib/snapd/snap/")
             || p.starts_with("/var/lib/flatpak/")
             || p.starts_with("/nix/store/")
             || p.starts_with("/run/")

@@ -93,6 +93,7 @@ pub(crate) fn list_batch_packages(
 
         // Fast pure-Rust read of installed dpkg .list manifests when present
         let info_dir = paths.system_var.join("lib/dpkg/info");
+        let mut loaded_from_info = false;
         if let Ok(entries) = std::fs::read_dir(&info_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -106,6 +107,7 @@ pub(crate) fn list_batch_packages(
                 if let Some(&idx) = idx_by_name.get(pkg_name)
                     && let Ok(content) = std::fs::read_to_string(&p)
                 {
+                    loaded_from_info = true;
                     for line in content.lines() {
                         let t = line.trim();
                         record_filelist_path(t, &mut extra_sets[idx], Some(&mut desktop_sets[idx]));
@@ -117,30 +119,32 @@ pub(crate) fn list_batch_packages(
             }
         }
 
-        // Targeted dpkg-query -S lookups for desktop entries & /opt app bundles
-        for pattern in [
-            "/usr/share/applications/*.desktop",
-            "/usr/local/share/applications/*.desktop",
-            "/opt/*",
-        ] {
-            if let Ok(q_out) = runner.run("dpkg-query", &["-S", pattern])
-                && q_out.status_code == 0
-            {
-                for line in q_out.stdout.lines() {
-                    let Some((pkg_cols, path_part)) = line.split_once(':') else {
-                        continue;
-                    };
-                    let trimmed_path = path_part.trim();
-                    for raw_pkg in pkg_cols.split(',') {
-                        let pkg_name = raw_pkg.trim().split(':').next().unwrap_or("").trim();
-                        if let Some(&idx) = idx_by_name.get(pkg_name) {
-                            record_filelist_path(
-                                trimmed_path,
-                                &mut extra_sets[idx],
-                                Some(&mut desktop_sets[idx]),
-                            );
-                            if let Some(opt_rel) = extract_opt_bundle_rel(trimmed_path) {
-                                opt_sets[idx].insert(opt_rel);
+        // Targeted dpkg-query -S fallback when .list manifests are unavailable
+        if !loaded_from_info {
+            for pattern in [
+                "/usr/share/applications/*.desktop",
+                "/usr/local/share/applications/*.desktop",
+                "/opt/*",
+            ] {
+                if let Ok(q_out) = runner.run("dpkg-query", &["-S", pattern])
+                    && q_out.status_code == 0
+                {
+                    for line in q_out.stdout.lines() {
+                        let Some((pkg_cols, path_part)) = line.split_once(':') else {
+                            continue;
+                        };
+                        let trimmed_path = path_part.trim();
+                        for raw_pkg in pkg_cols.split(',') {
+                            let pkg_name = raw_pkg.trim().split(':').next().unwrap_or("").trim();
+                            if let Some(&idx) = idx_by_name.get(pkg_name) {
+                                record_filelist_path(
+                                    trimmed_path,
+                                    &mut extra_sets[idx],
+                                    Some(&mut desktop_sets[idx]),
+                                );
+                                if let Some(opt_rel) = extract_opt_bundle_rel(trimmed_path) {
+                                    opt_sets[idx].insert(opt_rel);
+                                }
                             }
                         }
                     }

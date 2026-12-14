@@ -113,3 +113,50 @@ fn list_batch_packages_populates_desktop_stems_and_filelists() {
         batch[0].extra_identifiers
     );
 }
+
+#[test]
+fn find_package_resolves_case_insensitively_and_batch_reads_dpkg_info_dir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let info_dir = paths.system_var.join("lib/dpkg/info");
+    std::fs::create_dir_all(&info_dir).unwrap();
+    std::fs::write(
+        info_dir.join("mytool:amd64.list"),
+        "/usr/local/bin/mytool\n/usr/share/applications/mytool.desktop\n",
+    )
+    .unwrap();
+
+    // Note: no `dpkg-query -S` stubs needed because `.list` manifests exist on disk
+    let runner = StubRunner(vec![
+        (
+            "dpkg-query",
+            vec![
+                "-W",
+                "-f=${db:Status-Status}\\t${Package}\\t${Installed-Size}\\n",
+            ],
+            0,
+            "installed\tmytool\t50\n",
+        ),
+        (
+            "dpkg-query",
+            vec!["-W", "-f=${db:Status-Status}\\t${Package}\\n"],
+            0,
+            "installed\tMyTool\n",
+        ),
+        (
+            "dpkg-query",
+            vec!["-W", "-f=${Status}\\t${Installed-Size}\\n", "MyTool"],
+            0,
+            "install ok installed\t10\n",
+        ),
+    ]);
+
+    let batch = list_batch_packages(&runner, &paths).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert!(batch[0].extra_identifiers.iter().any(|s| s == "mytool"));
+    assert!(batch[0].desktop_stems.iter().any(|s| s == "mytool"));
+
+    let found = AptManager.find_package("mytool", &runner, &paths).unwrap();
+    assert_eq!(found.canonical_id, "MyTool");
+    assert_eq!(found.installed_size_bytes, 10 * 1024);
+}

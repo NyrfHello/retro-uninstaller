@@ -197,8 +197,10 @@ pub(crate) fn record_filelist_path(
         {
             stems.insert(stem.to_string());
         }
-    } else if p.parent() == Some(Path::new("/usr/bin"))
-        && let Some(name) = p.file_name().and_then(|n| n.to_str())
+    } else if matches!(
+        p.parent().and_then(|d| d.to_str()),
+        Some("/usr/bin" | "/usr/sbin" | "/usr/games" | "/usr/local/bin" | "/bin" | "/sbin")
+    ) && let Some(name) = p.file_name().and_then(|n| n.to_str())
     {
         ids.insert(name.to_string());
     } else if let Some(rest) = trimmed.strip_prefix("/opt/") {

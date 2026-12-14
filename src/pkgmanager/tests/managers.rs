@@ -231,3 +231,75 @@ fn standalone_detects_downloads_appimage_and_which_a_path_executables() {
     let which_hits = standalone::find_path_executables("mytool", &paths);
     assert_eq!(which_hits, vec![u_bin, s_bin]);
 }
+
+#[test]
+fn rpm_multiarch_case_fallback_snap_sums_and_owners_and_zypper_orphans() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+
+    // Multi-revision .snap files sum cleanly
+    let snaps_dir = paths.system_var.join("lib/snapd/snaps");
+    std::fs::create_dir_all(&snaps_dir).unwrap();
+    std::fs::write(snaps_dir.join("firefox_101.snap"), vec![1u8; 400]).unwrap();
+    std::fs::write(snaps_dir.join("firefox_102.snap"), vec![2u8; 600]).unwrap();
+    let snap_home = paths.home.join("snap/firefox/common");
+    let snap_ghost = paths.home.join("snap/ghost/common");
+    std::fs::create_dir_all(&snap_home).unwrap();
+    std::fs::create_dir_all(&snap_ghost).unwrap();
+
+    let runner = FakeRunner::new(vec!["dnf", "zypper", "rpm", "pacman", "snap"])
+        .with_cmd("rpm", &["-qa", "--qf", "%{NAME}\\n"], 0, "Mesa\n")
+        .with_cmd("rpm", &["-q", "--qf", "%{SIZE}\\n", "Mesa"], 0, "1000\n2500\n")
+        .with_cmd("pacman", &["-Qq"], 0, "firefox\n")
+        .with_cmd(
+            "pacman",
+            &["-Qi", "firefox"],
+            0,
+            "Name : firefox\nInstalled Size : 10 MiB\n",
+        )
+        .with_cmd("snap", &["list"], 0, "Name Version Rev\nfirefox 130 102\n")
+        .with_cmd(
+            "zypper",
+            &["-q", "packages", "--unneeded"],
+            0,
+            "S | Repository | Name | Version | Arch\n--+--+--+--+--\ni | main | libunused1 | 1.0 | x86_64\ni+ | main | oldtool | 2.0 | noarch\n",
+        );
+
+    let dnf_pkg = dnf::DnfManager
+        .find_package("mesa", &runner, &paths)
+        .unwrap();
+    assert_eq!(dnf_pkg.canonical_id, "Mesa");
+    assert_eq!(dnf_pkg.installed_size_bytes, 3500);
+
+    let pac_pkg = pacman::PacmanManager
+        .find_package("Firefox", &runner, &paths)
+        .unwrap();
+    assert_eq!(pac_pkg.canonical_id, "firefox");
+
+    let snap_pkg = snap::SnapManager
+        .find_package("firefox", &runner, &paths)
+        .unwrap();
+    assert_eq!(snap_pkg.installed_size_bytes, 1000);
+
+    assert!(should_query_system_owner(&snap_home, &paths));
+    let owners = find_path_owners(&snap_home, &runner, &paths);
+    assert_eq!(
+        owners,
+        vec![PathOwner {
+            manager: "snap",
+            package: "firefox".into(),
+            via_path: None
+        }]
+    );
+    assert!(find_path_owners(&snap_ghost, &runner, &paths).is_empty());
+
+    let orphans = collect_manager_orphans(&runner);
+    assert!(orphans.contains(&("zypper".into(), "libunused1".into())));
+    assert!(orphans.contains(&("zypper".into(), "oldtool".into())));
+
+    let mut fl_ids = std::collections::BTreeSet::new();
+    record_filelist_path("/usr/games/nethack", &mut fl_ids, None);
+    record_filelist_path("/usr/local/bin/custom-cli", &mut fl_ids, None);
+    assert!(fl_ids.contains("nethack"));
+    assert!(fl_ids.contains("custom-cli"));
+}

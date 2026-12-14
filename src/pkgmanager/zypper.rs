@@ -42,6 +42,26 @@ impl PackageManager for ZypperManager {
         rpm_try_list_installed(runner)
     }
 
+    fn list_orphans(&self, runner: &dyn CommandRunner) -> Vec<String> {
+        let Ok(out) = runner.run("zypper", &["-q", "packages", "--unneeded"]) else {
+            return Vec::new();
+        };
+        if out.status_code != 0 {
+            return Vec::new();
+        }
+        let mut pkgs = Vec::new();
+        for line in out.stdout.lines() {
+            let cols: Vec<&str> = line.split('|').collect();
+            if cols.len() >= 3 && cols[0].trim().starts_with('i') {
+                let pkg = cols[2].trim();
+                if !pkg.is_empty() && pkg != "Name" && !pkgs.iter().any(|p| p == pkg) {
+                    pkgs.push(pkg.to_string());
+                }
+            }
+        }
+        pkgs
+    }
+
     fn uninstall(
         &self,
         pkg: &InstalledPackage,
