@@ -1,6 +1,6 @@
 [package]
 name = "smfl"
-version = "0.2.2"
+version = "0.2.21"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
