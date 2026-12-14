@@ -99,12 +99,23 @@ fn renders_restore_screen_and_restore_prune_manifest_popups() {
     st.popup = Popup::ConfirmRestore {
         summary: summary.clone(),
         collisions: vec![st.paths.config_dir.join("mimeapps.list")],
+        remove_after_restore: false,
         confirm_yes: false,
     };
     term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
     let restore_out = format!("{:?}", term.backend().buffer());
     assert!(restore_out.contains("Restore Rollback Archive"));
     assert!(restore_out.contains("Overwriting 1 existing destination(s)"));
+    assert!(restore_out.contains("[ ] remove after restoration"));
+
+    st.popup = Popup::ConfirmRestore {
+        summary: summary.clone(),
+        collisions: vec![],
+        remove_after_restore: true,
+        confirm_yes: true,
+    };
+    term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    assert!(format!("{:?}", term.backend().buffer()).contains("[x] remove after restoration"));
 
     st.popup = Popup::BackupManifest {
         summary: summary.clone(),

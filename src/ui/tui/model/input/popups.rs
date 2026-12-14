@@ -221,9 +221,17 @@ impl TuiState {
             }
             Popup::ConfirmRestore {
                 summary,
+                remove_after_restore,
                 confirm_yes,
                 ..
             } => {
+                if matches!(
+                    key.code,
+                    KeyCode::Char(' ') | KeyCode::Char('r') | KeyCode::Char('R')
+                ) {
+                    *remove_after_restore = !*remove_after_restore;
+                    return TuiEffect::None;
+                }
                 let mut dummy_scroll = 0;
                 match handle_simple_confirm_key(key.code, confirm_yes, &mut dummy_scroll, 0, 1) {
                     ConfirmAction::Close => {
@@ -231,7 +239,10 @@ impl TuiState {
                         TuiEffect::None
                     }
                     ConfirmAction::Confirm => {
-                        let eff = TuiEffect::ExecuteRestoreBackup(summary.clone());
+                        let eff = TuiEffect::ExecuteRestoreBackup {
+                            summary: summary.clone(),
+                            remove_after_restore: *remove_after_restore,
+                        };
                         self.popup = Popup::None;
                         eff
                     }
