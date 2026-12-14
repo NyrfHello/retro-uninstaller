@@ -1,23 +1,36 @@
 <div align="center">
-  <h1></h1>
-  <img width="500" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" /> 
+  <h2> > ㅤꜱ ᴛ ᴏ ʀ ᴀ ɢ ᴇ ㅤ ᴍ ᴀ ɴ ᴀ ɢ ᴇ ʀ ㅤ ꜰ ᴏ ʀ ㅤ ʟ ɪ ɴ ᴜ xㅤ < </h2>
+
+  <img width="500" alt="smfl-logo" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
 
   <p>
-    Find heavy apps in a size-sorted App List and remove leftovers cleanly with <code>.tar.gz</code> rollback.
+    Find heavy apps at a glance in a size-sorted App List, explore disk usage interactively, and remove leftover files with <code>.tar.gz</code> rollback.
   </p>
 
   <p>
+    <a href="https://github.com/NyrfHello/smfl/releases/latest"><img src="https://img.shields.io/github/v/release/NyrfHello/smfl?style=flat-square&label=release&color=blue" alt="Latest Release" /></a>
     <a href="https://github.com/NyrfHello/smfl/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NyrfHello/smfl/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square&logo=rust&logoColor=white" alt="Rust: 1.88+" /></a>
+    <a href="https://github.com/NyrfHello/smfl/stargazers"><img src="https://img.shields.io/github/stars/NyrfHello/smfl?style=flat-square" alt="GitHub Stars" /></a><br>
+    <a href="#supported-distributions"><img src="https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT" /></a>
-    <a href="https://github.com/NyrfHello/smfl"><img src="https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square" alt="Platform: Linux" /></a>
-    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square" alt="Rust: 1.88+" /></a>
+    <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square" alt="PRs Welcome" /></a>
   </p>
 
   <p>
+    <a href="#preview">Preview</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#supported-distributions">Distros</a> ·
     <a href="#installation">Install</a> ·
-    <a href="#quick-start">Quick Start</a> ·
+    <a href="#quick-start">Quick Start</a>
+    <br />
     <a href="#tui-keybindings">Keybindings</a> ·
-    <a href="#safety-model">Safety</a>
+    <a href="#command-line-reference">CLI Reference</a> ·
+    <a href="#configuration">Config</a> ·
+    <a href="#safety-model">Safety</a> ·
+    <a href="#roadmap">Roadmap</a> ·
+    <a href="CHANGELOG.md">Changelog</a> ·
+    <a href="CONTRIBUTING.md">Contributing</a>
   </p>
 </div>
 
