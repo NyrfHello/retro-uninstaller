@@ -26,27 +26,13 @@ impl PackageManager for PacmanManager {
         runner: &dyn CommandRunner,
         _paths: &SystemPaths,
     ) -> Option<InstalledPackage> {
-        let info = runner.run("pacman", &["-Qi", query]).ok()?;
-        if info.status_code != 0 {
-            return None;
+        if let Some(pkg) = pacman_find_exact(query, runner) {
+            return Some(pkg);
         }
-        let installed_size_bytes = parse_pacman_qi_size(&info.stdout);
-        let extra_identifiers = runner
-            .run("pacman", &["-Qlq", query])
-            .ok()
-            .filter(|o| o.status_code == 0)
-            .map(|o| extract_identifiers_from_filelist(&o.stdout))
-            .unwrap_or_default();
-
-        Some(InstalledPackage {
-            manager: self.name(),
-            canonical_id: query.to_string(),
-            display_name: query.to_string(),
-            extra_identifiers,
-            uninstall_cmd: maybe_sudo(&["pacman", "-Rns", "--noconfirm", query], runner),
-            standalone_paths: Vec::new(),
-            installed_size_bytes,
-        })
+        let canonical = try_lines_from_cmd(runner, "pacman", &["-Qq"])?
+            .into_iter()
+            .find(|n| n.eq_ignore_ascii_case(query) && n != query)?;
+        pacman_find_exact(&canonical, runner)
     }
 
     fn list_installed_names(
@@ -82,6 +68,30 @@ impl PackageManager for PacmanManager {
     fn removal_preview(&self, pkg: &InstalledPackage, runner: &dyn CommandRunner) -> Vec<String> {
         preview_remove(&pkg.canonical_id, runner)
     }
+}
+
+fn pacman_find_exact(query: &str, runner: &dyn CommandRunner) -> Option<InstalledPackage> {
+    let info = runner.run("pacman", &["-Qi", query]).ok()?;
+    if info.status_code != 0 {
+        return None;
+    }
+    let installed_size_bytes = parse_pacman_qi_size(&info.stdout);
+    let extra_identifiers = runner
+        .run("pacman", &["-Qlq", query])
+        .ok()
+        .filter(|o| o.status_code == 0)
+        .map(|o| extract_identifiers_from_filelist(&o.stdout))
+        .unwrap_or_default();
+
+    Some(InstalledPackage {
+        manager: "pacman",
+        canonical_id: query.to_string(),
+        display_name: query.to_string(),
+        extra_identifiers,
+        uninstall_cmd: maybe_sudo(&["pacman", "-Rns", "--noconfirm", query], runner),
+        standalone_paths: Vec::new(),
+        installed_size_bytes,
+    })
 }
 
 fn parse_pacman_qi_size(stdout: &str) -> u64 {

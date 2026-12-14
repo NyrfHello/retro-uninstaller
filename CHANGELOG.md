@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.22] - 2026-12-14
+
+### Added
+- Snap path ownership detection (`~/snap/<name>`, `/snap/<name>`, `/var/lib/snapd/snap/<name>`) in `find_path_owners` and `should_query_system_owner`, verified against installed snaps.
+- Zypper orphan package detection (`list_orphans` via `zypper -q packages --unneeded`).
+- Case-insensitive fallback lookup in `pacman`, `apt`, `dnf`, and `zypper` `find_package`, plus separator-collapsed matching in `StandaloneIndex` (`matches_standalone_name`).
+
+### Fixed
+- Sum all architecture entries in `rpm_find_package` instead of only the first line (`installed_size_bytes`).
+- Exclude `/var/lib/snapd/snap/` in `StandaloneIndex::is_system_non_standalone_exec` so Arch/Manjaro/CachyOS/Fedora Snap executables are not misclassified as standalone apps.
+- Record binaries under `/usr/sbin`, `/usr/games`, `/usr/local/bin`, `/bin`, and `/sbin` (in addition to `/usr/bin`) in `record_filelist_path`.
+- Sum all stored `.snap` revisions in `snap_installed_size` instead of counting only `.max()`.
+- Skip redundant `dpkg-query -S` subprocesses in `apt::list_batch_packages` when `/var/lib/dpkg/info/*.list` manifests are already loaded from disk.
+
 ## [0.2.21] - 2026-12-14
 
 ### Added

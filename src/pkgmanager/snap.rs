@@ -42,8 +42,7 @@ pub(crate) fn snap_installed_size(name: &str, paths: &SystemPaths) -> u64 {
                 None
             }
         })
-        .max()
-        .unwrap_or(0)
+        .fold(0u64, u64::saturating_add)
 }
 
 pub(crate) fn match_in_list(

@@ -6,7 +6,7 @@ use super::inventory::{
 use super::runner::{maybe_sudo, try_lines_from_cmd};
 use super::{BatchPkgInfo, CommandRunner, InstalledPackage};
 
-pub(crate) fn rpm_find_package(
+fn rpm_find_package_exact(
     manager: &'static str,
     remove_cmd: &[&str],
     query: &str,
@@ -20,9 +20,8 @@ pub(crate) fn rpm_find_package(
         installed_size_bytes = out
             .stdout
             .lines()
-            .next()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .fold(0u64, u64::saturating_add);
     } else {
         let info = runner.run("rpm", &["-q", query]).ok()?;
         if info.status_code != 0 {
@@ -47,6 +46,21 @@ pub(crate) fn rpm_find_package(
         standalone_paths: Vec::new(),
         installed_size_bytes,
     })
+}
+
+pub(crate) fn rpm_find_package(
+    manager: &'static str,
+    remove_cmd: &[&str],
+    query: &str,
+    runner: &dyn CommandRunner,
+) -> Option<InstalledPackage> {
+    if let Some(pkg) = rpm_find_package_exact(manager, remove_cmd, query, runner) {
+        return Some(pkg);
+    }
+    let canonical = rpm_try_list_installed(runner)?
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case(query) && n != query)?;
+    rpm_find_package_exact(manager, remove_cmd, &canonical, runner)
 }
 
 pub(crate) fn rpm_try_list_installed(runner: &dyn CommandRunner) -> Option<Vec<String>> {
