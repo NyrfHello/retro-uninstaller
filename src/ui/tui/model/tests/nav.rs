@@ -1,0 +1,316 @@
+use super::super::*;
+use super::helpers::*;
+use crate::config::Config;
+use crate::safety::SafetyGuard;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tempfile::TempDir;
+
+#[test]
+fn sorts_biggest_to_lowest_and_supports_ncdu_navigation_and_sorting_keys() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    let root = paths.home.join("work");
+    let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+    st.fs_scanning = false;
+    st.fs_tree = Some(sample_tree(&root));
+
+    let rows = st.visible_rows();
+    assert!(matches!(&rows[0], DisplayRow::FsChild { name, .. } if name == "sub"));
+
+    st.handle_key(key(KeyCode::Char('l')), &guard);
+    assert_eq!(st.fs_trail, vec![root.join("sub")]);
+    let sub_rows = st.visible_rows();
+    assert!(matches!(sub_rows[0], DisplayRow::Parent));
+    assert!(matches!(&sub_rows[1], DisplayRow::FsChild { name, .. } if name == "inner.bin"));
+
+    st.handle_key(key(KeyCode::Char('h')), &guard);
+    assert!(st.fs_trail.is_empty());
+
+    st.handle_key(key(KeyCode::Char('n')), &guard);
+    let by_name = st.visible_rows();
+    assert!(matches!(&by_name[0], DisplayRow::FsChild { name, .. } if name == ".cache"));
+
+    st.handle_key(key(KeyCode::Char('e')), &guard);
+    let no_hidden = st.visible_rows();
+    assert_eq!(no_hidden.len(), 2);
+}
+
+#[test]
+fn delete_key_enforces_safety_guard_and_requires_confirmation() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let mut cfg = Config::default();
+    cfg.safelist.protected.push("~/.ssh".into());
+    let guard = SafetyGuard::new(&paths, &cfg);
+
+    let mut st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths.clone());
+    st.fs_scanning = false;
+    st.fs_tree = Some(FsNode {
+        name: "home".into(),
+        path: paths.home.clone(),
+        apparent_size: 4000,
+        disk_usage: 4096,
+        item_count: 3,
+        mtime_secs: 100,
+        is_dir: true,
+        is_symlink: false,
+        is_hidden: false,
+        is_cache: false,
+        read_error: false,
+        children: vec![
+            FsNode {
+                name: ".ssh".into(),
+                path: paths.home.join(".ssh"),
+                apparent_size: 2000,
+                disk_usage: 2048,
+                item_count: 1,
+                mtime_secs: 100,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: true,
+                is_cache: false,
+                read_error: false,
+                children: vec![],
+            },
+            FsNode {
+                name: ".config".into(),
+                path: paths.config_dir.clone(),
+                apparent_size: 2000,
+                disk_usage: 2048,
+                item_count: 1,
+                mtime_secs: 100,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: true,
+                is_cache: false,
+                read_error: false,
+                children: vec![],
+            },
+        ],
+    });
+
+    // First item (.config) is unprotected by default and opens confirmation
+    let eff = st.handle_key(key(KeyCode::Char('d')), &guard);
+    assert!(matches!(eff, TuiEffect::None));
+    assert!(matches!(st.popup, Popup::ConfirmDelete { .. }));
+    st.handle_key(key(KeyCode::Esc), &guard);
+
+    // Second item (.ssh) is blocked via custom [safelist].protected
+    st.handle_key(key(KeyCode::Down), &guard);
+    let eff = st.handle_key(key(KeyCode::Char('d')), &guard);
+    assert!(matches!(eff, TuiEffect::None));
+    assert!(matches!(st.popup, Popup::Notice { is_error: true, .. }));
+}
+
+#[test]
+fn delete_confirmed_and_remove_deleted_paths_recalculates_sizes() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    let root = paths.config_dir.join("demo");
+    let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+    st.fs_scanning = false;
+    st.fs_tree = Some(sample_tree(&root));
+
+    st.handle_key(key(KeyCode::Char('d')), &guard);
+    assert!(matches!(
+        st.popup,
+        Popup::ConfirmDelete {
+            confirm_yes: false,
+            ..
+        }
+    ));
+    let eff = st.handle_key(key(KeyCode::Char('y')), &guard);
+    assert!(matches!(eff, TuiEffect::ExecuteDelete { .. }));
+
+    st.remove_deleted_paths(&[root.join("sub")]);
+    let tree = st.fs_tree.as_ref().unwrap();
+    assert_eq!(tree.apparent_size, 1000);
+    assert_eq!(tree.disk_usage, 1024);
+}
+
+#[test]
+fn supports_marking_tab_switch_filter_and_spawn_shell_keys() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    let root = paths.config_dir.join("demo");
+    let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+    st.fs_scanning = false;
+    st.fs_tree = Some(sample_tree(&root));
+
+    st.handle_key(key(KeyCode::Char(' ')), &guard);
+    assert!(st.marked.contains(&root.join("sub")));
+    assert_eq!(st.cursor, 1);
+
+    st.handle_key(key(KeyCode::Char('a')), &guard);
+    assert_eq!(st.size_mode, SizeMode::Apparent);
+
+    let eff = st.handle_key(key(KeyCode::Char('b')), &guard);
+    assert!(matches!(eff, TuiEffect::SpawnShell(p) if p == root));
+
+    let eff = st.handle_key(key(KeyCode::Tab), &guard);
+    assert_eq!(st.active_tab, ViewTab::Apps);
+    assert!(matches!(eff, TuiEffect::StartAppsScan));
+}
+
+#[test]
+fn esc_during_scan_cancels_instead_of_quitting_and_ctrl_u_respects_popups() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    let root = paths.config_dir.join("demo");
+    let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Esc), &guard),
+        TuiEffect::CancelScan
+    ));
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Char('q')), &guard),
+        TuiEffect::Quit
+    ));
+
+    st.fs_scanning = false;
+    st.fs_tree = Some(sample_tree(&root));
+    st.cursor = 2;
+    st.popup = Popup::Help;
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &guard,
+    );
+    assert_eq!(st.cursor, 2);
+}
+
+#[test]
+fn tab_switch_clears_marked_and_root_delete_clears_fs_tree() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    let root = paths.config_dir.join("demo");
+    let mut st = TuiState::new(root.clone(), ViewTab::Files, true, paths);
+    st.fs_scanning = false;
+    st.fs_tree = Some(sample_tree(&root));
+    st.marked.insert(root.join("sub"));
+
+    st.handle_key(key(KeyCode::Tab), &guard);
+    assert!(st.marked.is_empty());
+
+    st.remove_deleted_paths(&[root]);
+    assert!(st.fs_tree.is_none());
+
+    // Deleting a parent directory clears any marked descendants underneath it
+    let discord_cache = st.paths.cache_dir.join("discord");
+    let other_keep = st.paths.cache_dir.join("other/keep.bin");
+    st.marked.insert(discord_cache.join("Cache/a.bin"));
+    st.marked.insert(other_keep.clone());
+    st.remove_deleted_paths(&[discord_cache]);
+    assert_eq!(st.marked.len(), 1);
+    assert!(st.marked.contains(&other_keep));
+
+    // Marking native package uninstalled zeroes pkg_bytes so remove_deleted_paths drops empty orphan
+    st.apps.push(crate::ui::tui::scanner_bg::AppFootprint {
+        name: "pkg-only".into(),
+        manager: "pacman".into(),
+        is_orphan: false,
+        packages: vec![],
+        artifacts: vec![],
+        pkg_bytes: 50_000,
+        residual_bytes: 0,
+        total_bytes: 50_000,
+    });
+    st.mark_app_packages_uninstalled("pkg-only");
+    st.remove_deleted_paths(&[]);
+    assert!(!st.apps.iter().any(|a| a.name == "pkg-only"));
+
+    // Partial multi-manager uninstall preserves remaining packages and updates manager/pkg_bytes
+    st.apps.push(crate::ui::tui::scanner_bg::AppFootprint {
+        name: "multi".into(),
+        manager: "pacman,flatpak".into(),
+        is_orphan: false,
+        packages: vec![
+            crate::pkgmanager::InstalledPackage {
+                manager: "pacman",
+                canonical_id: "multi".into(),
+                display_name: "multi".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec![],
+                standalone_paths: vec![],
+                installed_size_bytes: 30_000,
+            },
+            crate::pkgmanager::InstalledPackage {
+                manager: "flatpak",
+                canonical_id: "org.example.Multi".into(),
+                display_name: "Multi".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec![],
+                standalone_paths: vec![],
+                installed_size_bytes: 70_000,
+            },
+        ],
+        artifacts: vec![],
+        pkg_bytes: 100_000,
+        residual_bytes: 5_000,
+        total_bytes: 105_000,
+    });
+    st.mark_package_uninstalled("multi", "pacman", "multi");
+    let rem = st.apps.iter().find(|a| a.name == "multi").unwrap();
+    assert_eq!(rem.manager, "flatpak");
+    assert!(!rem.is_orphan);
+    assert_eq!(rem.pkg_bytes, 70_000);
+    assert_eq!(rem.total_bytes, 75_000);
+    st.mark_package_uninstalled("multi", "flatpak", "org.example.Multi");
+    let orphan = st.apps.iter().find(|a| a.name == "multi").unwrap();
+    assert_eq!(orphan.manager, "orphan");
+    assert!(orphan.is_orphan);
+    assert_eq!(orphan.pkg_bytes, 0);
+    assert_eq!(orphan.total_bytes, 5_000);
+}
+
+#[test]
+fn tui_allows_deleting_files_inside_downloads_and_music() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+
+    for folder in ["Downloads", "Music"] {
+        let folder_path = paths.home.join(folder);
+        let file_path = folder_path.join("big.iso");
+        let mut st = TuiState::new(folder_path.clone(), ViewTab::Files, true, paths.clone());
+        st.fs_scanning = false;
+        st.fs_tree = Some(FsNode {
+            name: folder.into(),
+            path: folder_path,
+            apparent_size: 4096,
+            disk_usage: 4096,
+            item_count: 2,
+            mtime_secs: 0,
+            is_dir: true,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![FsNode {
+                name: "big.iso".into(),
+                path: file_path.clone(),
+                apparent_size: 4096,
+                disk_usage: 4096,
+                item_count: 1,
+                mtime_secs: 0,
+                is_dir: false,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: false,
+                read_error: false,
+                children: vec![],
+            }],
+        });
+
+        st.handle_key(key(KeyCode::Char('d')), &guard);
+        assert!(
+            matches!(st.popup, Popup::ConfirmDelete { ref targets, .. } if targets == &vec![file_path]),
+            "expected ConfirmDelete for {folder}"
+        );
+    }
+}
