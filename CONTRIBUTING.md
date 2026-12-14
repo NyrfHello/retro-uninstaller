@@ -7,8 +7,8 @@ Thanks for checking out `smfl`! Pull requests of any size (new package backends,
 Requirements: Linux (`x86_64` or `aarch64`) and Rust `1.88+` (matching `rust-toolchain.toml`).
 
 ```bash
-git clone https://github.com/NyrfHello/smfl.git
-cd smfl
+git clone https://github.com/NyrfHello/smfl-linux.git
+cd smfl-linux
 
 make test   # run unit + integration tests
 make lint   # run cargo fmt --check and cargo clippy --all-targets -- -D warnings

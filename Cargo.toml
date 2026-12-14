@@ -1,11 +1,11 @@
 [package]
 name = "smfl"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "Storage Manager for Linux: size-sorted App List, DiskTree TUI, and safe uninstaller with .tar.gz rollback"
-repository = "https://github.com/NyrfHello/smfl"
+repository = "https://github.com/NyrfHello/smfl-linux"
 readme = "README.md"
 keywords = ["linux", "uninstaller", "tui", "disk-usage", "cli"]
 categories = ["command-line-utilities", "filesystem"]
