@@ -6,7 +6,7 @@
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.1.x` (`main` / latest `v0.1.x` release) | Yes | Actively patched for security and safety fixes |
+| `0.2.x` (`main` / latest `v0.2.x` release) | Yes | Actively patched for security and safety fixes |
 | `alpha` / untagged snapshots | No | Please upgrade to `main` or the latest tagged release |
 
 ## Reporting a Vulnerability
@@ -15,7 +15,7 @@
 
 Report suspected vulnerabilities privately using GitHub Private Vulnerability Reporting:
 
-- **Report privately:** <https://github.com/NyrfHello/smfl/security/advisories/new>
+- **Report privately:** <https://github.com/NyrfHello/smfl-linux/security/advisories/new>
 
 When reporting, please include as much of the following as possible:
 

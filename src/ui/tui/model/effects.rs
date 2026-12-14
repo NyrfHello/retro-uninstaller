@@ -47,6 +47,7 @@ pub enum Popup {
     ConfirmRestore {
         summary: BackupSummary,
         collisions: Vec<PathBuf>,
+        remove_after_restore: bool,
         confirm_yes: bool,
     },
     ConfirmDeleteBackups {
@@ -125,7 +126,10 @@ pub enum TuiEffect {
     },
     LoadBackups,
     InspectBackupArchive(BackupSummary),
-    ExecuteRestoreBackup(BackupSummary),
+    ExecuteRestoreBackup {
+        summary: BackupSummary,
+        remove_after_restore: bool,
+    },
     ExecuteDeleteBackups(Vec<PathBuf>),
     LoadTrash,
     InspectPathOwner(PathBuf),

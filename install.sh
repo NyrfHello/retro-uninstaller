@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_SLUG="${SMFL_REPO_SLUG:-NyrfHello/smfl}"
+REPO_SLUG="${SMFL_REPO_SLUG:-NyrfHello/smfl-linux}"
 REPO_URL="${SMFL_REPO_URL:-https://github.com/${REPO_SLUG}.git}"
 RELEASE_BASE_URL="${SMFL_RELEASE_URL:-https://github.com/${REPO_SLUG}/releases}"
 SMFL_VERSION="${SMFL_VERSION:-}"

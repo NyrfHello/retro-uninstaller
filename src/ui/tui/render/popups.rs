@@ -166,6 +166,7 @@ pub(super) fn draw_popup(
         Popup::ConfirmRestore {
             summary,
             collisions,
+            remove_after_restore,
             confirm_yes,
         } => tools::draw_confirm_restore(
             frame,
@@ -175,6 +176,7 @@ pub(super) fn draw_popup(
             is_plain,
             summary,
             collisions,
+            *remove_after_restore,
             *confirm_yes,
         ),
         Popup::ConfirmDeleteBackups {

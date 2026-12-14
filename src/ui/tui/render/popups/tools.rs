@@ -96,8 +96,10 @@ pub(super) fn draw_confirm_restore(
     is_plain: bool,
     summary: &BackupSummary,
     collisions: &[PathBuf],
+    remove_after_restore: bool,
     confirm_yes: bool,
 ) {
+    let check = if remove_after_restore { "x" } else { " " };
     let mut lines = vec![
         Line::from(format!(
             "Restore '{}' ({} path(s), {})?",
@@ -109,10 +111,9 @@ pub(super) fn draw_confirm_restore(
             format!("Archive: {}", summary.file_name),
             Style::default().fg(theme.dim),
         ),
-        Line::styled(
-            "Removes this archive from Restore after restore succeeds.",
-            Style::default().fg(theme.dim),
-        ),
+        Line::from(format!(
+            "[{check}] remove after restoration (press 'r' or Space to toggle)"
+        )),
     ];
     if !collisions.is_empty() {
         lines.push(Line::styled(

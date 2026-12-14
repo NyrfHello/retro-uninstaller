@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-14
+
+### Added
+- Toggleable `remove after restoration` option in the TUI Restore confirmation modal (`ConfirmRestore`), bound to `r` and `Space` (enabled by default), with status feedback distinguishing removed vs. kept archives.
+
+### Changed
+- Updated repository URLs, badges, and installer slug across `Cargo.toml`, `install.sh`, `README.md`, `CONTRIBUTING.md`, and `SECURITY.md` to `NyrfHello/smfl-linux`.
+- Updated dependencies (`serde` `1.0.230`, `serde_json` `1.0.157`, `walkdir` `3.1.0`).
+
+### Fixed
+- Updated `walkdir::Metadata` inode and block-count handling in `disktree::size` and the TUI action worker for `walkdir` `3.1` compatibility (`walkdir::os::unix::MetadataExt`).
+
 ## [0.2.1] - 2026-12-14
 
 ### Added

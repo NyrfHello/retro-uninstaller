@@ -8,10 +8,10 @@
   </p>
 
   <p>
-    <a href="https://github.com/NyrfHello/smfl/releases/latest"><img src="https://img.shields.io/github/v/release/NyrfHello/smfl?style=flat-square&label=release&color=blue" alt="Latest Release" /></a>
-    <a href="https://github.com/NyrfHello/smfl/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NyrfHello/smfl/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <a href="https://github.com/NyrfHello/smfl-linux/releases/latest"><img src="https://img.shields.io/github/v/release/NyrfHello/smfl-linux?style=flat-square&label=release&color=blue" alt="Latest Release" /></a>
+    <a href="https://github.com/NyrfHello/smfl-linux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/NyrfHello/smfl-linux/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square&logo=rust&logoColor=white" alt="Rust: 1.88+" /></a>
-    <a href="https://github.com/NyrfHello/smfl/stargazers"><img src="https://img.shields.io/github/stars/NyrfHello/smfl?style=flat-square" alt="GitHub Stars" /></a><br>
+    <a href="https://github.com/NyrfHello/smfl-linux/stargazers"><img src="https://img.shields.io/github/stars/NyrfHello/smfl-linux?style=flat-square" alt="GitHub Stars" /></a><br>
     <a href="#supported-distributions"><img src="https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License: MIT" /></a>
     <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square" alt="PRs Welcome" /></a>
@@ -71,7 +71,7 @@ smfl purge discord --dry-run -t   # preview exact residual tree before deleting 
 <summary><strong>CLI Output Preview (<code>smfl purge discord</code>)</strong></summary>
 
 ```text
-[SMFL v0.2.1]
+[SMFL v0.2.2]
 -------------------------------------------------------------------------
 Target: discord (Detected via flatpak, pacman)
 -------------------------------------------------------------------------
@@ -138,13 +138,13 @@ Target: discord (Detected via flatpak, pacman)
 Downloads the SHA-256 verified static Linux binary (`x86_64` / `aarch64`) from the latest GitHub Release (or builds from source if no release tarball matches). Installs to `/usr/local/bin` when run as root (or when writable), otherwise `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NyrfHello/smfl/main/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/NyrfHello/smfl-linux/main/install.sh -o install.sh
 less install.sh   # inspect before running
 bash install.sh
 ```
 
 * **Update:** Re-run `install.sh` outside a local git checkout.
-* **Pin a version / force source build:** Set `SMFL_VERSION=v0.2.1` or `SMFL_INSTALL_MODE=source`.
+* **Pin a version / force source build:** Set `SMFL_VERSION=v0.2.2` or `SMFL_INSTALL_MODE=source`.
 * **Uninstall:** Delete the installed binary (and optionally `~/.config/smfl` and `~/.local/share/smfl`):
   ```bash
   rm -f ~/.local/bin/smfl   # or: sudo rm -f /usr/local/bin/smfl
@@ -156,14 +156,14 @@ bash install.sh
 ### Build and Install from Source (Cargo)
 
 ```bash
-cargo install --git https://github.com/NyrfHello/smfl
+cargo install --git https://github.com/NyrfHello/smfl-linux
 ```
 
 Or from a local clone:
 
 ```bash
-git clone https://github.com/NyrfHello/smfl.git
-cd smfl
+git clone https://github.com/NyrfHello/smfl-linux.git
+cd smfl-linux
 cargo install --path .
 ```
 
@@ -396,7 +396,7 @@ make lint
 make test
 ```
 
-Browse open [`good first issue`](https://github.com/NyrfHello/smfl/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or open an issue at [NyrfHello/smfl](https://github.com/NyrfHello/smfl/issues).
+Browse open [`good first issue`](https://github.com/NyrfHello/smfl-linux/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) tickets or open an issue at [NyrfHello/smfl-linux](https://github.com/NyrfHello/smfl-linux/issues).
 
 ---
 

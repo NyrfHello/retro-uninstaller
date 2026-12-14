@@ -61,8 +61,9 @@ pub(in crate::ui::tui::actions) fn execute_delete_backups_step(
     (deleted, None)
 }
 
-pub(in crate::ui::tui::actions) fn execute_restore_and_prune_archive_step(
+pub(in crate::ui::tui::actions) fn execute_restore_with_prune_option(
     archive_path: &std::path::Path,
+    remove_after_restore: bool,
     paths: &SystemPaths,
     guard: &SafetyGuard,
 ) -> (
@@ -75,6 +76,9 @@ pub(in crate::ui::tui::actions) fn execute_restore_and_prune_archive_step(
     let restored = report_opt.map(|r| r.restored_paths).unwrap_or_default();
     if let Some(err) = err_opt {
         return (restored, Vec::new(), None, Some(err));
+    }
+    if !remove_after_restore {
+        return (restored, Vec::new(), None, None);
     }
     let mut removed_archive = Vec::new();
     let prune_err = match guard.safe_remove(archive_path) {
@@ -92,9 +96,11 @@ pub(in crate::ui::tui::actions) fn execute_restore_and_prune_archive_step(
     (restored, removed_archive, backups_list, prune_err)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ui::tui) fn start_restore_backup_action(
     state: &mut TuiState,
     summary: backup::BackupSummary,
+    remove_after_restore: bool,
     paths: &SystemPaths,
     guard: &SafetyGuard,
     action_cancel: &mut Arc<AtomicBool>,
@@ -112,7 +118,12 @@ pub(in crate::ui::tui) fn start_restore_backup_action(
         action_rx,
         move |tx, _cancel| {
             let (restored, removed_archive, backups_list, err_opt) =
-                execute_restore_and_prune_archive_step(&summary.archive_path, &paths_c, &guard_c);
+                execute_restore_with_prune_option(
+                    &summary.archive_path,
+                    remove_after_restore,
+                    &paths_c,
+                    &guard_c,
+                );
             let _ = tx.send(done_msg(ActionOutcome::RestoreDone {
                 target: target_label,
                 restored,
@@ -175,9 +186,14 @@ pub(in crate::ui::tui::actions) fn apply_restore_done_outcome(
             message: msg,
             is_error: true,
         };
-    } else {
+    } else if !removed_archive.is_empty() {
         state.status_msg = format!(
             "Restored {} path(s) from '{target}' and removed archive",
+            restored.len()
+        );
+    } else {
+        state.status_msg = format!(
+            "Restored {} path(s) from '{target}' (archive kept)",
             restored.len()
         );
     }

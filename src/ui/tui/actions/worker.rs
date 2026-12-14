@@ -18,9 +18,36 @@ pub(super) fn done_msg(outcome: ActionOutcome) -> ActionMessage {
     ActionMessage::Done(Box::new(outcome))
 }
 
+fn measured_file_bytes(
+    len: u64,
+    #[cfg(unix)] blocks: u64,
+    #[cfg(unix)] nlink_dev_ino: (u64, u64, u64),
+    mode: SizeMode,
+    seen: &mut HashSet<(u64, u64)>,
+) -> u64 {
+    #[cfg(unix)]
+    {
+        let (nlink, dev, ino) = nlink_dev_ino;
+        if nlink > 1 && !seen.insert((dev, ino)) {
+            return 0;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = seen;
+    match mode {
+        SizeMode::Apparent => len,
+        #[cfg(unix)]
+        SizeMode::DiskUsage => blocks.saturating_mul(512),
+        #[cfg(not(unix))]
+        SizeMode::DiskUsage => len,
+    }
+}
+
 pub(super) fn measure_paths_unique(paths: &[PathBuf], mode: SizeMode) -> u64 {
     #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::MetadataExt as FsMetadataExt;
+    #[cfg(unix)]
+    use walkdir::os::unix::MetadataExt as WalkdirMetadataExt;
 
     let mut seen = HashSet::new();
     let mut total = 0u64;
@@ -29,19 +56,21 @@ pub(super) fn measure_paths_unique(paths: &[PathBuf], mode: SizeMode) -> u64 {
             continue;
         };
         if root_meta.file_type().is_symlink() || root_meta.is_file() {
-            #[cfg(unix)]
-            if root_meta.nlink() > 1 && !seen.insert((root_meta.dev(), root_meta.ino())) {
-                continue;
-            }
             if !root_meta.file_type().is_symlink() {
-                let sz = match mode {
-                    SizeMode::Apparent => root_meta.len(),
-                    #[cfg(unix)]
-                    SizeMode::DiskUsage => root_meta.blocks().saturating_mul(512),
-                    #[cfg(not(unix))]
-                    SizeMode::DiskUsage => root_meta.len(),
-                };
+                #[cfg(unix)]
+                let sz = measured_file_bytes(
+                    root_meta.len(),
+                    root_meta.blocks(),
+                    (root_meta.nlink(), root_meta.dev(), root_meta.ino()),
+                    mode,
+                    &mut seen,
+                );
+                #[cfg(not(unix))]
+                let sz = measured_file_bytes(root_meta.len(), mode, &mut seen);
                 total = total.saturating_add(sz);
+            } else {
+                #[cfg(unix)]
+                let _ = root_meta.nlink() > 1 && !seen.insert((root_meta.dev(), root_meta.ino()));
             }
             continue;
         }
@@ -54,16 +83,15 @@ pub(super) fn measure_paths_unique(paths: &[PathBuf], mode: SizeMode) -> u64 {
                 && meta.is_file()
             {
                 #[cfg(unix)]
-                if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
-                    continue;
-                }
-                let sz = match mode {
-                    SizeMode::Apparent => meta.len(),
-                    #[cfg(unix)]
-                    SizeMode::DiskUsage => meta.blocks().saturating_mul(512),
-                    #[cfg(not(unix))]
-                    SizeMode::DiskUsage => meta.len(),
-                };
+                let sz = measured_file_bytes(
+                    meta.len(),
+                    meta.blocks(),
+                    (meta.nlink(), meta.dev(), meta.ino()),
+                    mode,
+                    &mut seen,
+                );
+                #[cfg(not(unix))]
+                let sz = measured_file_bytes(meta.len(), mode, &mut seen);
                 total = total.saturating_add(sz);
             }
         }

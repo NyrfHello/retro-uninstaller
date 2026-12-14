@@ -14,8 +14,7 @@ pub(super) use health::{
 pub(super) use restore::{apply_backups_list_update, apply_restore_done_outcome};
 #[cfg(test)]
 pub(super) use restore::{
-    execute_delete_backups_step, execute_restore_and_prune_archive_step,
-    execute_restore_backup_step,
+    execute_delete_backups_step, execute_restore_backup_step, execute_restore_with_prune_option,
 };
 pub(in crate::ui::tui) use restore::{start_delete_backups_action, start_restore_backup_action};
 #[cfg(test)]

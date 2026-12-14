@@ -171,11 +171,40 @@ fn restore_screen_lists_backups_inspects_restores_deletes_and_prunes() {
     let eff_i = st.handle_key(key(KeyCode::Char('i')), &guard);
     assert!(matches!(eff_i, TuiEffect::InspectBackupArchive(_)));
 
-    // Enter opens ConfirmRestore, 'y' emits ExecuteRestoreBackup
+    // Enter opens ConfirmRestore, Space / 'r' toggle remove_after_restore, 'y' emits ExecuteRestoreBackup
     st.handle_key(key(KeyCode::Enter), &guard);
-    assert!(matches!(st.popup, Popup::ConfirmRestore { .. }));
+    assert!(matches!(
+        st.popup,
+        Popup::ConfirmRestore {
+            remove_after_restore: true,
+            ..
+        }
+    ));
+    st.handle_key(key(KeyCode::Char(' ')), &guard);
+    assert!(matches!(
+        st.popup,
+        Popup::ConfirmRestore {
+            remove_after_restore: false,
+            ..
+        }
+    ));
+    st.handle_key(key(KeyCode::Char('r')), &guard);
+    assert!(matches!(
+        st.popup,
+        Popup::ConfirmRestore {
+            remove_after_restore: true,
+            ..
+        }
+    ));
+    st.handle_key(key(KeyCode::Char(' ')), &guard);
     let eff_res = st.handle_key(key(KeyCode::Char('y')), &guard);
-    assert!(matches!(eff_res, TuiEffect::ExecuteRestoreBackup(_)));
+    assert!(matches!(
+        eff_res,
+        TuiEffect::ExecuteRestoreBackup {
+            remove_after_restore: false,
+            ..
+        }
+    ));
 
     // Space marks first archive, 'd' opens ConfirmDeleteBackups -> 'y' emits ExecuteDeleteBackups
     st.handle_key(key(KeyCode::Char(' ')), &guard);

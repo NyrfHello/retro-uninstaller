@@ -70,6 +70,7 @@ impl TuiState {
             self.popup = Popup::ConfirmRestore {
                 summary: summary.clone(),
                 collisions,
+                remove_after_restore: true,
                 confirm_yes: false,
             };
         }

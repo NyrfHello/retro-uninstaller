@@ -50,19 +50,40 @@ pub fn path_size(path: &Path) -> u64 {
     path_size_with_seen(path, &mut seen_inodes)
 }
 
-pub fn record_file_size(meta: &std::fs::Metadata, seen_inodes: &mut HashSet<(u64, u64)>) -> u64 {
+fn record_inode_len(
+    len: u64,
+    #[cfg(unix)] nlink_dev_ino: (u64, u64, u64),
+    seen_inodes: &mut HashSet<(u64, u64)>,
+) -> u64 {
     #[cfg(unix)]
     {
-        if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+        let (nlink, dev, ino) = nlink_dev_ino;
+        if nlink > 1 && !seen_inodes.insert((dev, ino)) {
             return 0;
         }
     }
     #[cfg(not(unix))]
     let _ = seen_inodes;
-    meta.len()
+    len
+}
+
+pub fn record_file_size(meta: &std::fs::Metadata, seen_inodes: &mut HashSet<(u64, u64)>) -> u64 {
+    #[cfg(unix)]
+    {
+        record_inode_len(
+            meta.len(),
+            (meta.nlink(), meta.dev(), meta.ino()),
+            seen_inodes,
+        )
+    }
+    #[cfg(not(unix))]
+    record_inode_len(meta.len(), seen_inodes)
 }
 
 pub fn path_size_with_seen(path: &Path, seen_inodes: &mut HashSet<(u64, u64)>) -> u64 {
+    #[cfg(unix)]
+    use walkdir::os::unix::MetadataExt as WalkdirMetadataExt;
+
     let Ok(root_meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
@@ -75,7 +96,15 @@ pub fn path_size_with_seen(path: &Path, seen_inodes: &mut HashSet<(u64, u64)>) -
         if let Ok(meta) = entry.metadata()
             && meta.is_file()
         {
-            total = total.saturating_add(record_file_size(&meta, seen_inodes));
+            #[cfg(unix)]
+            let added = record_inode_len(
+                meta.len(),
+                (meta.nlink(), meta.dev(), meta.ino()),
+                seen_inodes,
+            );
+            #[cfg(not(unix))]
+            let added = record_inode_len(meta.len(), seen_inodes);
+            total = total.saturating_add(added);
         }
     }
     total

@@ -121,10 +121,14 @@ pub(super) fn dispatch_effect(
             state.status_msg = "Inspecting backup archive...".into();
             ch.bg_rxs.push(spawn_bg_backup_inspect(summary));
         }
-        TuiEffect::ExecuteRestoreBackup(summary) => {
+        TuiEffect::ExecuteRestoreBackup {
+            summary,
+            remove_after_restore,
+        } => {
             start_restore_backup_action(
                 state,
                 summary,
+                remove_after_restore,
                 paths,
                 guard,
                 &mut ch.action_cancel,

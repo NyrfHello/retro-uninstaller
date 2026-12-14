@@ -1,7 +1,7 @@
 use super::super::ops::{
     apply_restore_done_outcome, execute_delete_backups_step, execute_health_clean_outcome,
     execute_health_clean_outcome_with_errors, execute_health_files_and_mimeapps_step,
-    execute_restore_and_prune_archive_step, execute_restore_backup_step,
+    execute_restore_backup_step, execute_restore_with_prune_option,
 };
 use super::super::worker::{finish_with_perm_denied, remove_targets_step};
 use super::super::*;
@@ -43,7 +43,7 @@ fn restore_action_steps_inspect_restore_and_delete_backups() {
     assert_eq!(deleted_cnt, 1);
     assert!(backup::list_backups(&paths).unwrap().is_empty());
 
-    // TUI restore-and-prune deletes the archive after restore succeeds and updates state.backups
+    // Keeping archive after restore leaves archive intact and updates status
     std::fs::write(&target, b"key=v2").unwrap();
     let archive2 =
         backup::create_backup("restorable2", std::slice::from_ref(&target), &paths).unwrap();
@@ -51,9 +51,29 @@ fn restore_action_steps_inspect_restore_and_delete_backups() {
 
     let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
     st.backups = backup::list_backups(&paths).unwrap();
+    let (restored_keep, rem_keep, list_keep, err_keep) =
+        execute_restore_with_prune_option(&archive2, false, &paths, &guard);
+    assert!(err_keep.is_none());
+    assert_eq!(restored_keep, vec![target.clone()]);
+    assert!(rem_keep.is_empty());
+    assert!(list_keep.is_none());
+    assert!(archive2.exists());
+    let _ = apply_restore_done_outcome(
+        &mut st,
+        "restorable2".into(),
+        restored_keep,
+        rem_keep,
+        list_keep,
+        None,
+    );
+    assert_eq!(st.backups.len(), 1);
+    assert!(st.status_msg.contains("archive kept"));
+
+    // Removing archive after restore deletes the archive and updates state.backups
+    std::fs::remove_file(&target).unwrap();
     st.marked_backups.insert(archive2.clone());
     let (restored2, removed_arc2, backups2, err2) =
-        execute_restore_and_prune_archive_step(&archive2, &paths, &guard);
+        execute_restore_with_prune_option(&archive2, true, &paths, &guard);
     assert!(err2.is_none());
     assert_eq!(restored2, vec![target.clone()]);
     assert_eq!(removed_arc2, vec![archive2.clone()]);
@@ -72,12 +92,12 @@ fn restore_action_steps_inspect_restore_and_delete_backups() {
     assert!(st.marked_backups.is_empty());
     assert!(st.status_msg.contains("removed archive"));
 
-    // Failed restore leaves corrupt archive untouched
+    // Failed restore leaves corrupt archive untouched even when remove_after_restore is true
     let corrupt = paths.backup_dir().join("corrupt.tar.gz");
     std::fs::create_dir_all(paths.backup_dir()).unwrap();
     std::fs::write(&corrupt, b"not-a-valid-tar-gz").unwrap();
     let (_r_fail, rem_fail, list_fail, err_fail) =
-        execute_restore_and_prune_archive_step(&corrupt, &paths, &guard);
+        execute_restore_with_prune_option(&corrupt, true, &paths, &guard);
     assert!(err_fail.is_some());
     assert!(rem_fail.is_empty());
     assert!(list_fail.is_none());
