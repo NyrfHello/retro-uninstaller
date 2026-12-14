@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::paths::SystemPaths;
-use crate::pkgmanager::reverse_dns_app_token;
 use crate::pkgmanager::standalone::{StandaloneIndex, normalized_standalone_stems};
+use crate::pkgmanager::{collapse_alnum, reverse_dns_app_token};
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
 use super::{is_desktop_infra_dir, strip_companion_dir_suffix};
@@ -115,18 +115,19 @@ fn is_known_installed(
     installed_ids: &BTreeSet<String>,
     path_bins: &BTreeSet<String>,
 ) -> bool {
-    if installed_ids.contains(name_lower) || path_bins.contains(name_lower) {
+    let has_id = |key: &str| installed_ids.contains(key) || path_bins.contains(key);
+    if has_id(name_lower) {
         return true;
     }
     if let Some(tok) = reverse_dns_app_token(name_lower)
-        && (installed_ids.contains(tok) || path_bins.contains(tok))
+        && has_id(tok)
     {
         return true;
     }
     if let Some(stem) = strip_companion_dir_suffix(name_lower)
-        && (installed_ids.contains(stem) || path_bins.contains(stem))
+        && (has_id(stem) || collapse_alnum(stem).is_some_and(|c| has_id(&c)))
     {
         return true;
     }
-    false
+    collapse_alnum(name_lower).is_some_and(|c| has_id(&c))
 }

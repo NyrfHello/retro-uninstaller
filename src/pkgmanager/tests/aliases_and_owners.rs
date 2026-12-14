@@ -271,3 +271,51 @@ fn remove_paths_with_sudo_checks_guardrails_and_runs_rm_rf() {
         format!("sudo rm -rf -- {target_str} /etc/a (+1 more)")
     );
 }
+
+#[test]
+fn structural_aliases_cover_separators_runtime_prefixes_and_variant_suffixes() {
+    assert_eq!(collapse_alnum("Sublime Text"), Some("sublimetext".into()));
+    assert_eq!(collapse_alnum("Code - OSS"), Some("codeoss".into()));
+    assert_eq!(collapse_alnum("qt"), None);
+    assert_eq!(collapse_alnum("wine"), None);
+
+    for (pkg, expected) in [
+        ("sublime-text", "sublimetext"),
+        ("telegram-desktop", "telegramdesktop"),
+        ("python-yt-dlp", "yt-dlp"),
+        ("python-yt-dlp", "ytdlp"),
+        ("python3-streamlink", "streamlink"),
+        ("nodejs-prettier", "prettier"),
+        ("ruby-jekyll", "jekyll"),
+        ("lua-luacheck", "luacheck"),
+        ("libreoffice-fresh", "libreoffice"),
+        ("libreoffice-still", "libreoffice"),
+        ("transmission-gtk", "transmission"),
+        ("virtualbox-qt", "virtualbox"),
+        ("code-oss", "code"),
+        ("vscodium", "vscode-oss"),
+        ("spotify-launcher", "spotify"),
+        ("anki", "anki2"),
+        ("zed-editor", "zed"),
+        ("teamspeak3", "ts3client"),
+    ] {
+        let mut out = BTreeSet::new();
+        expand_installed_aliases(pkg, &mut out);
+        assert!(
+            out.contains(expected),
+            "expected alias '{expected}' for '{pkg}', got: {out:?}"
+        );
+    }
+
+    let mut guard_out = BTreeSet::new();
+    expand_installed_aliases("python-qt", &mut guard_out);
+    expand_installed_aliases("ruby-doc", &mut guard_out);
+    expand_installed_aliases("nodejs-bin", &mut guard_out);
+    expand_installed_aliases("gtk-bin", &mut guard_out);
+    for blocked in ["qt", "doc", "bin", "gtk"] {
+        assert!(
+            !guard_out.contains(blocked),
+            "blocked generic token '{blocked}' leaked into {guard_out:?}"
+        );
+    }
+}
