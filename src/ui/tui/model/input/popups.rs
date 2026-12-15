@@ -85,15 +85,26 @@ impl TuiState {
             | Popup::Settings { .. }
             | Popup::ConfirmPurgeApp { .. }
             | Popup::ConfirmPurgeBatch { .. } => TuiEffect::None,
-            Popup::Help | Popup::Info(_) | Popup::Notice { .. } => {
+            Popup::Help => {
                 if matches!(
                     key.code,
-                    KeyCode::Esc
-                        | KeyCode::Enter
-                        | KeyCode::Char('q')
-                        | KeyCode::Char('?')
-                        | KeyCode::Char('i')
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?')
                 ) {
+                    self.popup = Popup::None;
+                }
+                TuiEffect::None
+            }
+            Popup::Info(_) => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i')
+                ) {
+                    self.popup = Popup::None;
+                }
+                TuiEffect::None
+            }
+            Popup::Notice { .. } => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                     self.popup = Popup::None;
                 }
                 TuiEffect::None

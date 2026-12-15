@@ -159,27 +159,18 @@ impl TuiState {
         }
 
         if !self.marked.is_empty() {
-            let mut targets = Vec::new();
-            let mut total_bytes = 0u64;
-            for p in &self.marked {
-                if let Err(msg) = self.check_trash_allowed(p, guard) {
-                    self.popup = Popup::Notice {
-                        title: "Safety Guardrail Blocked".into(),
-                        message: msg,
-                        is_error: true,
-                    };
-                    return TuiEffect::None;
-                }
-                total_bytes = total_bytes.saturating_add(self.size_for_path(p));
-                targets.push(p.clone());
+            let paths = self.paths.clone();
+            if let Some((targets, total_bytes)) = self.collect_validated_marked_targets(|p| {
+                crate::trash::check_trashable(p, &paths, guard).map_err(|e| e.to_string())
+            }) {
+                self.popup = Popup::ConfirmTrash {
+                    title: format!("{} marked item(s)", targets.len()),
+                    targets,
+                    total_bytes,
+                    confirm_yes: false,
+                    scroll: 0,
+                };
             }
-            self.popup = Popup::ConfirmTrash {
-                title: format!("{} marked item(s)", targets.len()),
-                targets,
-                total_bytes,
-                confirm_yes: false,
-                scroll: 0,
-            };
             return TuiEffect::None;
         }
 

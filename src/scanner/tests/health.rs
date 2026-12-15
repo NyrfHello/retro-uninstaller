@@ -187,9 +187,15 @@ fn scan_system_health_detects_broken_systemd_units_and_dangling_mimeapps() {
     let cfg = Config::default();
     let guard = SafetyGuard::new(&paths, &cfg);
 
-    // Create a real binary in paths.path_dirs[0] and a valid NoDisplay .desktop handler
+    // Create a real executable binary in paths.path_dirs[0] and a valid NoDisplay .desktop handler
     std::fs::create_dir_all(&paths.path_dirs[0]).unwrap();
-    std::fs::write(paths.path_dirs[0].join("valid-bin"), b"ok").unwrap();
+    let valid_bin = paths.path_dirs[0].join("valid-bin");
+    std::fs::write(&valid_bin, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&valid_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
     std::fs::write(
         paths.data_dir.join("applications/valid.desktop"),
@@ -259,4 +265,58 @@ fn scan_system_health_detects_broken_systemd_units_and_dangling_mimeapps() {
     assert!(!default_sec.contains("gone.desktop"));
     assert!(!updated.contains("deleted-app.desktop"));
     assert!(updated.contains("[Removed Associations]\ntext/html=gone.desktop;"));
+}
+
+#[test]
+fn failing_flatpak_skips_flatpak_desktop_checks_and_cli_scan_surfaces_warning() {
+    use crate::cli::GlobalOpts;
+    use crate::commands::AppContext;
+    use crate::ui::output::Printer;
+    use crate::ui::theme::Palette;
+    use std::io::Cursor;
+
+    struct FailingFlatpakRunner;
+    impl CommandRunner for FailingFlatpakRunner {
+        fn is_available(&self, program: &str) -> bool {
+            program == "flatpak"
+        }
+        fn run(&self, _program: &str, _args: &[&str]) -> Result<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: "flatpak daemon unavailable".into(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let cfg = Config::default();
+    let guard = SafetyGuard::new(&paths, &cfg);
+    std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+    std::fs::write(
+        paths.data_dir.join("applications/org.demo.Flat.desktop"),
+        "[Desktop Entry]\nName=Demo\nExec=flatpak run org.demo.Flat\n",
+    )
+    .unwrap();
+
+    let health = scan_system_health(&paths, &cfg, &guard, &FailingFlatpakRunner, false).unwrap();
+    assert_eq!(health.failed_managers, vec!["flatpak".to_string()]);
+    assert!(health.broken_desktops.is_empty());
+
+    let opts = GlobalOpts::default();
+    let mut input = Cursor::new(Vec::<u8>::new());
+    let mut output = Vec::new();
+    let mut ctx = AppContext {
+        paths: &paths,
+        config: &cfg,
+        opts: &opts,
+        guard: &guard,
+        runner: &FailingFlatpakRunner,
+        printer: Printer::new(&mut output, Palette::new(crate::config::ThemeName::Plain)),
+        reader: &mut input,
+    };
+    crate::commands::scan::execute(false, &mut ctx).unwrap();
+    let printed = String::from_utf8(output).unwrap();
+    assert!(printed.contains("Package manager query failed for: flatpak"));
 }

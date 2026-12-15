@@ -324,10 +324,24 @@ pub(super) fn draw_settings_popup(
         ),
         Style::default().fg(theme.dim),
     ));
-    lines.push(Line::styled(
-        "  [saved] options persist automatically to config.toml",
-        Style::default().fg(theme.dim),
-    ));
+    if state.status_msg.starts_with("Saved settings ")
+        || state.status_msg.starts_with("Config save failed:")
+    {
+        let status_color = if state.status_msg.starts_with("Config save failed:") {
+            theme.danger
+        } else {
+            theme.accent
+        };
+        lines.push(Line::styled(
+            format!("  {}", state.status_msg),
+            Style::default().fg(status_color),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "  [saved] options persist automatically to config.toml",
+            Style::default().fg(theme.dim),
+        ));
+    }
     lines.push(Line::styled(
         "  ↑↓/jk: Move  Enter/←→: Toggle  w: Save config  Esc/z: Close",
         Style::default().fg(theme.dim),

@@ -192,4 +192,25 @@ fn final_review_trash_traversal_canonical_self_utf8_and_special_files() {
     let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
     let dst_sock = files_dir.join("test.sock");
     assert!(copy_recursive_preserving_symlinks(&sock_path, &dst_sock).is_err());
+
+    // 5. parse_trashinfo rejects relative Path= instead of resolving against trash_root
+    std::fs::write(
+        info_dir.join("rel-path.trashinfo"),
+        "[Trash Info]\nPath=relative/file.txt\nDeletionDate=2026-12-08T00:00:00\n",
+    )
+    .unwrap();
+    std::fs::write(files_dir.join("rel-path"), b"data").unwrap();
+    assert!(list_trash(&paths).unwrap().is_empty());
+
+    // 6. Orphaned files/<id> without .trashinfo causes move_to_trash to pick a clean collision slot
+    std::fs::write(files_dir.join("orphan_slot.txt"), b"external").unwrap();
+    let clean_src = paths.home.join("./orphan_slot.txt");
+    std::fs::write(&clean_src, b"ours").unwrap();
+    let item_slot = move_to_trash(&clean_src, &paths, &guard).unwrap();
+    assert_eq!(item_slot.id, "orphan_slot.1.txt");
+    assert_eq!(item_slot.original_path, paths.home.join("orphan_slot.txt"));
+    assert_eq!(
+        std::fs::read(files_dir.join("orphan_slot.txt")).unwrap(),
+        b"external"
+    );
 }

@@ -220,4 +220,5 @@ pub struct SystemHealthScan {
     pub broken_mimeapps: Vec<ConfigReference>,
     pub dead_symlinks: Vec<Artifact>,
     pub manager_orphans: Vec<(String, String)>,
+    pub failed_managers: Vec<String>,
 }

@@ -5,7 +5,7 @@ use crate::paths::SystemPaths;
 use crate::safety::{SafetyGuard, write_atomic_non_symlink};
 use crate::scanner::ScanQuery;
 
-use super::ConfigReference;
+use super::{ConfigReference, user_mimeapps_paths};
 
 /// Splits a `mimeapps.list` RHS value list into (kept_tokens, removed_count) using a predicate.
 fn partition_by<F>(rhs: &str, mut should_remove: F) -> (Vec<&str>, usize)
@@ -60,7 +60,7 @@ where
     for (idx, line) in raw.lines().enumerate() {
         let line_number = idx + 1;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             new_lines.push(line.to_string());
             continue;
         }
@@ -127,49 +127,50 @@ pub fn clean_mimeapps_references(
     rewrite_mimeapps_filtered(mimeapps_path, guard, |_, _, _, tok| query.matches_name(tok))
 }
 
-/// Scans `~/.config/mimeapps.list` for default/added MIME handlers whose `.desktop` file is missing.
+/// Scans user `mimeapps.list` files for default/added MIME handlers whose `.desktop` file is missing.
 pub fn scan_broken_mimeapps(
     paths: &SystemPaths,
     known_desktop_ids: &std::collections::BTreeSet<String>,
 ) -> Vec<ConfigReference> {
-    let mimeapps = paths.config_dir.join("mimeapps.list");
-    let Ok(bytes) = std::fs::read(&mimeapps) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
-    let mut active_section = true;
-
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            active_section = !trimmed.eq_ignore_ascii_case("[Removed Associations]");
-            continue;
-        }
-        if !active_section {
-            continue;
-        }
-        let Some((_, rhs)) = trimmed.split_once('=') else {
+    for mimeapps in user_mimeapps_paths(paths) {
+        let Ok(bytes) = std::fs::read(&mimeapps) else {
             continue;
         };
-        let has_missing = rhs
-            .split(';')
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .any(|tok| {
-                let lower = tok.to_ascii_lowercase();
-                lower.ends_with(".desktop") && !known_desktop_ids.contains(&lower)
-            });
-        if has_missing {
-            out.push(ConfigReference {
-                path: mimeapps.clone(),
-                line_number: idx + 1,
-                line_preview: trimmed.to_string(),
-                is_mimeapps: true,
-            });
+        let text = String::from_utf8_lossy(&bytes);
+        let mut active_section = true;
+
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                active_section = !trimmed.eq_ignore_ascii_case("[Removed Associations]");
+                continue;
+            }
+            if !active_section {
+                continue;
+            }
+            let Some((_, rhs)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let has_missing = rhs
+                .split(';')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .any(|tok| {
+                    let lower = tok.to_ascii_lowercase();
+                    lower.ends_with(".desktop") && !known_desktop_ids.contains(&lower)
+                });
+            if has_missing {
+                out.push(ConfigReference {
+                    path: mimeapps.clone(),
+                    line_number: idx + 1,
+                    line_preview: trimmed.to_string(),
+                    is_mimeapps: true,
+                });
+            }
         }
     }
     out

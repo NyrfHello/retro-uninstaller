@@ -16,7 +16,7 @@ use crate::process::{
 use crate::scanner::references::{
     ConfigReference, clean_mimeapps_references, scan_config_references,
 };
-use crate::scanner::{Artifact, ScanQuery, scan_package_residuals};
+use crate::scanner::{ScanQuery, scan_package_residuals};
 
 pub(super) fn detect_and_report_running_processes<R: BufRead, W: Write>(
     terms: &[String],
@@ -111,28 +111,25 @@ pub(super) fn stop_running_processes_after_backup<R: BufRead, W: Write>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_native_uninstall_phase<R: BufRead, W: Write>(
     query_str: &str,
     skip_native: bool,
     installed: &[InstalledPackage],
-    pre_residuals: &[Artifact],
     direct_procs: &[RunningProcess],
     proc_terms: &[String],
     stop_attempted: &mut bool,
     ctx: &mut AppContext<'_, R, W>,
-) -> Result<bool> {
-    let mut residuals_backed_up = false;
+) -> Result<()> {
     ctx.printer.phase(1, "Native Uninstallation")?;
     if skip_native {
         ctx.printer
             .substep("Skipped native package manager uninstall (--skip-native)")?;
-        return Ok(false);
+        return Ok(());
     }
     if installed.is_empty() {
         ctx.printer
             .substep("No active native package found; scanning for leftover residuals.")?;
-        return Ok(false);
+        return Ok(());
     }
 
     for pkg_entry in installed {
@@ -194,18 +191,20 @@ pub(super) fn run_native_uninstall_phase<R: BufRead, W: Write>(
                         ctx.paths.display_path(&archive)
                     ))?;
                 }
-                if !residuals_backed_up && !pre_residuals.is_empty() {
-                    let pre_paths: Vec<PathBuf> =
-                        pre_residuals.iter().map(|a| a.path.clone()).collect();
-                    if let BackupOutcome::Created(archive) =
-                        backup::create_backup_checked(query_str, &pre_paths, ctx.paths)?
+                if pkg_entry.manager == "snap" {
+                    let snap_dir = ctx.paths.home.join("snap").join(&pkg_entry.canonical_id);
+                    if std::fs::symlink_metadata(&snap_dir).is_ok()
+                        && let BackupOutcome::Created(archive) = backup::create_backup_checked(
+                            &format!("{query_str}-snap"),
+                            std::slice::from_ref(&snap_dir),
+                            ctx.paths,
+                        )?
                     {
                         ctx.printer.plus(&format!(
                             "Creating safety rollback point in {}",
                             ctx.paths.display_path(&archive)
                         ))?;
                     }
-                    residuals_backed_up = true;
                 }
             }
             if !ctx.opts.dry_run && !direct_procs.is_empty() {
@@ -221,7 +220,7 @@ pub(super) fn run_native_uninstall_phase<R: BufRead, W: Write>(
             ))?;
         }
     }
-    Ok(residuals_backed_up)
+    Ok(())
 }
 
 pub(super) fn handle_config_references<R: BufRead, W: Write>(
@@ -238,11 +237,20 @@ pub(super) fn handle_config_references<R: BufRead, W: Write>(
     let manual_refs: Vec<_> = refs.iter().filter(|r| !r.is_mimeapps).collect();
 
     if !mime_refs.is_empty() {
+        let mut mime_paths: Vec<PathBuf> = Vec::new();
+        for r in &mime_refs {
+            if !mime_paths.contains(&r.path) {
+                mime_paths.push(r.path.clone());
+            }
+        }
+        let mime_display: Vec<String> = mime_paths
+            .iter()
+            .map(|p| ctx.paths.display_path(p))
+            .collect();
         ctx.printer.warn(&format!(
             "Found {} handler entry/entries in {}:",
             mime_refs.len(),
-            ctx.paths
-                .display_path(&ctx.paths.config_dir.join("mimeapps.list"))
+            mime_display.join(", ")
         ))?;
         for r in &mime_refs {
             ctx.printer.substep(&format!(
@@ -252,12 +260,11 @@ pub(super) fn handle_config_references<R: BufRead, W: Write>(
                 r.line_preview
             ))?;
         }
-        let mimeapps_path = ctx.paths.config_dir.join("mimeapps.list");
         if ctx.opts.dry_run {
             ctx.printer.info(&format!(
                 "[DRY RUN] Would clean {} handler entry/entries from {}",
                 mime_refs.len(),
-                ctx.paths.display_path(&mimeapps_path)
+                mime_display.join(", ")
             ))?;
         } else {
             let clean = if ctx.should_confirm() {
@@ -268,7 +275,7 @@ pub(super) fn handle_config_references<R: BufRead, W: Write>(
                     &format!(
                         "Remove matching '{}' handler entries from {}?",
                         query_str,
-                        ctx.paths.display_path(&mimeapps_path)
+                        mime_display.join(", ")
                     ),
                     false,
                     &palette,
@@ -280,7 +287,7 @@ pub(super) fn handle_config_references<R: BufRead, W: Write>(
                 if ctx.should_backup()
                     && let BackupOutcome::Created(arc) = backup::create_backup_checked(
                         &format!("{query_str}-mimeapps"),
-                        std::slice::from_ref(&mimeapps_path),
+                        &mime_paths,
                         ctx.paths,
                     )?
                 {
@@ -289,15 +296,17 @@ pub(super) fn handle_config_references<R: BufRead, W: Write>(
                         ctx.paths.display_path(&arc)
                     ))?;
                 }
-                match clean_mimeapps_references(&mimeapps_path, scan_query, ctx.guard) {
-                    Ok(removed) if removed > 0 => {
-                        ctx.printer.plus(&format!(
-                            "Removed {removed} handler entry/entries from {}",
-                            ctx.paths.display_path(&mimeapps_path)
-                        ))?;
+                for mimeapps_path in &mime_paths {
+                    match clean_mimeapps_references(mimeapps_path, scan_query, ctx.guard) {
+                        Ok(removed) if removed > 0 => {
+                            ctx.printer.plus(&format!(
+                                "Removed {removed} handler entry/entries from {}",
+                                ctx.paths.display_path(mimeapps_path)
+                            ))?;
+                        }
+                        Ok(_) => {}
+                        Err(err) => ctx.printer.warn(&err.to_string())?,
                     }
-                    Ok(_) => {}
-                    Err(err) => ctx.printer.warn(&err.to_string())?,
                 }
             }
         }

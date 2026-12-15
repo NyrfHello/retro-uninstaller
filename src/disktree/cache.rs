@@ -28,24 +28,50 @@ pub(crate) fn is_preserved_toolchain_cache(path: &Path, paths: &SystemPaths) -> 
         "cargo",
         "rustup",
         "uv",
+        "go",
         "go-build",
         "pip",
+        "pipx",
+        "virtualenvs",
+        "mise",
+        "conda",
         "npm",
         "pnpm",
         "yarn",
+        "bun",
+        "deno",
+        "gradle",
         "ccache",
         "bazel",
     ];
-    if let Ok(rel) = path.strip_prefix(&paths.cache_dir)
+    for base in [
+        &paths.cache_dir,
+        &paths.data_dir,
+        &paths.config_dir,
+        &paths.state_dir,
+    ] {
+        if let Ok(rel) = path.strip_prefix(base)
+            && let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str())
+        {
+            return TOOLCHAINS.iter().any(|tc| tc.eq_ignore_ascii_case(first));
+        }
+    }
+    if let Ok(rel) = path.strip_prefix(&paths.home)
         && let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str())
     {
-        return TOOLCHAINS.iter().any(|tc| tc.eq_ignore_ascii_case(first));
+        return matches!(
+            first.to_ascii_lowercase().as_str(),
+            ".cargo" | ".rustup" | ".npm" | ".pyenv" | ".nvm" | ".conda" | ".m2" | ".gradle"
+        );
     }
     false
 }
 
 pub(crate) fn is_cache_dir(path: &Path, is_dir: bool, paths: &SystemPaths) -> bool {
     if !is_dir || is_protected_smfl_cache_dir(path, paths) {
+        return false;
+    }
+    if is_preserved_toolchain_cache(path, paths) {
         return false;
     }
     if path.starts_with(&paths.cache_dir) && path != paths.cache_dir {

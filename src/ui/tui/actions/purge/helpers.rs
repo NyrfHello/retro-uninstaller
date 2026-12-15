@@ -6,7 +6,9 @@ use crate::pkgmanager::{CommandRunner, RealCommandRunner, pacman};
 use crate::process::{RunningProcess, find_running_processes, stop_processes};
 use crate::safety::SafetyGuard;
 use crate::scanner::ScanQuery;
-use crate::scanner::references::{ConfigReference, clean_mimeapps_references};
+use crate::scanner::references::{
+    ConfigReference, clean_mimeapps_references, scan_config_references,
+};
 use crate::ui::tui::model::{Popup, TuiState};
 use crate::ui::tui::scanner_bg::AppFootprint;
 
@@ -53,6 +55,27 @@ pub(in crate::ui::tui) fn collect_purge_preflight(
         }
     }
     (procs, required_by, removal_preview)
+}
+
+pub(in crate::ui::tui) fn collect_purge_config_refs(
+    apps: &[AppFootprint],
+    app_names: &[String],
+    paths: &SystemPaths,
+) -> Vec<ConfigReference> {
+    let mut references: Vec<ConfigReference> = Vec::new();
+    for app in apps.iter().filter(|a| app_names.contains(&a.name)) {
+        let q = ScanQuery::from_packages(&app.name, &app.packages);
+        for r in scan_config_references(&q, paths) {
+            if !references.iter().any(|existing| {
+                existing.path == r.path
+                    && existing.line_number == r.line_number
+                    && existing.line_preview == r.line_preview
+            }) {
+                references.push(r);
+            }
+        }
+    }
+    references
 }
 
 pub(in crate::ui::tui::actions) fn collect_purge_paths(
@@ -131,6 +154,19 @@ pub(in crate::ui::tui::actions) fn retain_non_failed_manager_paths(
     });
 }
 
+pub(in crate::ui::tui::actions) fn retain_only_standalone_paths(
+    paths_vec: &mut Vec<PathBuf>,
+    app: &AppFootprint,
+) {
+    let standalone: Vec<&PathBuf> = app
+        .packages
+        .iter()
+        .filter(|p| p.manager == "standalone")
+        .flat_map(|p| p.standalone_paths.iter())
+        .collect();
+    paths_vec.retain(|p| standalone.iter().any(|sp| p.starts_with(sp)));
+}
+
 pub(in crate::ui::tui::actions) fn apply_mime_cleanup_for_apps(
     apps: &[&AppFootprint],
     mut remaining_refs: Vec<ConfigReference>,
@@ -141,13 +177,23 @@ pub(in crate::ui::tui::actions) fn apply_mime_cleanup_for_apps(
     state: &mut TuiState,
 ) -> Option<String> {
     if clean_mimeapps {
-        let mimeapps_path = paths.config_dir.join("mimeapps.list");
+        let mut mime_paths: Vec<PathBuf> = Vec::new();
+        for r in remaining_refs.iter().filter(|r| r.is_mimeapps) {
+            if !mime_paths.contains(&r.path) {
+                mime_paths.push(r.path.clone());
+            }
+        }
+        if mime_paths.is_empty() {
+            mime_paths.push(paths.config_dir.join("mimeapps.list"));
+        }
         let mut total_cleaned = 0usize;
-        for app in apps {
-            let scan_query = ScanQuery::from_packages(&app.name, &app.packages);
-            match clean_mimeapps_references(&mimeapps_path, &scan_query, guard) {
-                Ok(cnt) => total_cleaned += cnt,
-                Err(err) => return Some(err.to_string()),
+        for mimeapps_path in &mime_paths {
+            for app in apps {
+                let scan_query = ScanQuery::from_packages(&app.name, &app.packages);
+                match clean_mimeapps_references(mimeapps_path, &scan_query, guard) {
+                    Ok(cnt) => total_cleaned += cnt,
+                    Err(err) => return Some(err.to_string()),
+                }
             }
         }
         if total_cleaned > 0 {

@@ -11,7 +11,8 @@ pub use manage::{
     plan_backup_prune, prune_backups_cmd,
 };
 pub use restore::{
-    RestoreConflictPolicy, detect_restore_collisions, restore_backup, restore_backup_with_policy,
+    PreparedRestore, RestoreConflictPolicy, detect_restore_collisions, prepare_restore,
+    restore_backup, restore_backup_with_policy, restore_prepared,
 };
 
 #[cfg(test)]

@@ -313,4 +313,70 @@ fn root_scan_esc_climbs_to_slash_without_rescan_and_tilde_or_artifact_reuses_tre
     let back_eff = st.handle_key(key(KeyCode::Esc), &guard);
     assert!(matches!(back_eff, TuiEffect::None));
     assert_eq!(st.active_tab, ViewTab::Apps);
+
+    // Navigating into a hidden path while show_hidden=false enables show_hidden and records cursor history
+    let mut hid_st = TuiState::new(paths.home.clone(), ViewTab::Files, true, paths.clone());
+    hid_st.fs_scanning = false;
+    hid_st.show_hidden = false;
+    let hidden_cfg = paths.home.join(".config");
+    let hidden_leaf = hidden_cfg.join("demo");
+    hid_st.fs_tree = Some(FsNode {
+        name: "home".into(),
+        path: paths.home.clone(),
+        apparent_size: 200,
+        disk_usage: 200,
+        item_count: 4,
+        mtime_secs: 0,
+        is_dir: true,
+        is_symlink: false,
+        is_hidden: false,
+        is_cache: false,
+        read_error: false,
+        children: vec![
+            FsNode {
+                name: "visible".into(),
+                path: paths.home.join("visible"),
+                apparent_size: 150,
+                disk_usage: 150,
+                item_count: 1,
+                mtime_secs: 0,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: false,
+                is_cache: false,
+                read_error: false,
+                children: vec![],
+            },
+            FsNode {
+                name: ".config".into(),
+                path: hidden_cfg.clone(),
+                apparent_size: 50,
+                disk_usage: 50,
+                item_count: 2,
+                mtime_secs: 0,
+                is_dir: true,
+                is_symlink: false,
+                is_hidden: true,
+                is_cache: false,
+                read_error: false,
+                children: vec![FsNode {
+                    name: "demo".into(),
+                    path: hidden_leaf.clone(),
+                    apparent_size: 50,
+                    disk_usage: 50,
+                    item_count: 1,
+                    mtime_secs: 0,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_hidden: false,
+                    is_cache: false,
+                    read_error: false,
+                    children: vec![],
+                }],
+            },
+        ],
+    });
+    assert!(hid_st.navigate_to_fs_path(&hidden_leaf));
+    assert!(hid_st.show_hidden);
+    assert_eq!(hid_st.fs_cursor_history, vec![1, 1]);
 }

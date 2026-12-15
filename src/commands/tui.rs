@@ -84,14 +84,17 @@ fn resolve_launch_target<R: BufRead, W: Write>(
                 (resolve_fs_path(raw, ctx.paths)?, ViewTab::Files, None)
             }
         }
-        Some(raw) if Path::new(raw).exists() => {
+        Some(raw) if std::fs::symlink_metadata(raw).is_ok() => {
             (resolve_fs_path(raw, ctx.paths)?, ViewTab::Files, None)
         }
-        Some(pkg_name) => (
-            ctx.paths.home.clone(),
-            ViewTab::Apps,
-            Some(pkg_name.to_string()),
-        ),
+        Some(pkg_name) => {
+            let query_str = SafetyGuard::validate_package_query(pkg_name)?;
+            (
+                ctx.paths.home.clone(),
+                ViewTab::Apps,
+                Some(query_str.to_string()),
+            )
+        }
     })
 }
 
@@ -148,5 +151,8 @@ mod tests {
         assert_eq!(tab, ViewTab::Files);
         assert_eq!(root, paths.home);
         assert!(app.is_none());
+
+        assert!(resolve_launch_target(Some("-rf"), false, &ctx).is_err());
+        assert!(resolve_launch_target(Some("foo*"), false, &ctx).is_err());
     }
 }

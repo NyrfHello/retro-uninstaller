@@ -195,7 +195,13 @@ fn scan_query_does_not_split_version_dots_and_orphans_skip_appimages_and_chromiu
 
     // Quoted exec with spaces that exists vs uninstalled flatpak desktop entry
     std::fs::create_dir_all(paths.system_opt.join("My App")).unwrap();
-    std::fs::write(paths.system_opt.join("My App/run"), b"bin").unwrap();
+    let run_bin = paths.system_opt.join("My App/run");
+    std::fs::write(&run_bin, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&run_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
     std::fs::write(
         paths.data_dir.join("applications/myapp.desktop"),

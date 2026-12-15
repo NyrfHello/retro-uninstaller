@@ -52,7 +52,6 @@ pub(in crate::ui::tui) fn handle_action_outcome(
         ActionOutcome::PurgeBackupReady {
             app,
             all_paths,
-            reclaimed,
             backup_note,
             purge_native,
             stop_procs,
@@ -72,7 +71,6 @@ pub(in crate::ui::tui) fn handle_action_outcome(
                     state,
                     app,
                     all_paths,
-                    reclaimed,
                     backup_note,
                     purge_native,
                     stop_procs,
@@ -118,7 +116,6 @@ pub(in crate::ui::tui) fn handle_action_outcome(
         ActionOutcome::BatchBackupReady {
             apps,
             app_paths,
-            reclaimed,
             backup_notes,
             purge_native,
             stop_procs,
@@ -138,7 +135,6 @@ pub(in crate::ui::tui) fn handle_action_outcome(
                     state,
                     apps,
                     app_paths,
-                    reclaimed,
                     backup_notes,
                     purge_native,
                     stop_procs,

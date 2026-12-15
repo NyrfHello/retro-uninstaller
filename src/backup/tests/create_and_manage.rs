@@ -133,6 +133,7 @@ fn list_backups_and_plan_backup_prune_preserve_newest_and_recent_archives() {
             created_unix_secs: ts,
             entry_count: 1,
             archive_size_bytes: 100,
+            inspect_error: None,
         })
         .collect();
 
@@ -166,14 +167,16 @@ fn inspect_backup_for_listing_reads_manifest_and_errors_on_corrupt_archive() {
     let corrupt = paths.backup_dir().join("corrupt.tar.gz");
     std::fs::write(&corrupt, b"not-a-valid-gzip-archive").unwrap();
     assert!(inspect_backup_for_listing(&corrupt).is_err());
-    // list_backups tolerates a corrupt file via fallback metadata (target = file_name, 0 entries)
+    // list_backups flags a corrupt file with inspect_error while preserving fallback metadata
     let listed = list_backups(&paths).unwrap();
     assert_eq!(listed.len(), 2);
     let fallback = listed.iter().find(|b| b.archive_path == corrupt).unwrap();
     assert_eq!(fallback.target, "corrupt.tar.gz");
     assert_eq!(fallback.entry_count, 0);
+    assert!(fallback.inspect_error.is_some());
     let valid = listed.iter().find(|b| b.archive_path == arc).unwrap();
     assert_eq!(valid.entry_count, 1);
+    assert!(valid.inspect_error.is_none());
 }
 
 #[test]
@@ -244,4 +247,75 @@ fn list_and_summary_include_legacy_cache_backups_while_writing_under_data_dir() 
     let (count, bytes) = backup_storage_summary(&paths);
     assert_eq!(count, 2);
     assert!(bytes >= b"legacy-placeholder".len() as u64);
+}
+
+#[test]
+fn create_backup_atomic_reservation_skips_dangling_symlink_and_list_cmd_flags_corrupt() {
+    use crate::cli::GlobalOpts;
+    use crate::commands::AppContext;
+    use crate::pkgmanager::{CommandOutput, CommandRunner};
+    use crate::ui::output::Printer;
+    use crate::ui::theme::Palette;
+    use std::io::Cursor;
+
+    struct DummyRunner;
+    impl CommandRunner for DummyRunner {
+        fn is_available(&self, _p: &str) -> bool {
+            false
+        }
+        fn run(&self, _p: &str, _a: &[&str]) -> crate::error::Result<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    std::fs::create_dir_all(paths.backup_dir()).unwrap();
+
+    // Even if a dangling symlink exists at a candidate archive name, atomic create_new skips it
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let src = paths.config_dir.join("atom");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("f.txt"), b"ok").unwrap();
+    for ts in [now, now + 1] {
+        let trap = paths.backup_dir().join(format!("atom-{ts}.tar.gz"));
+        symlink(dir.path().join("outside-trap"), &trap).unwrap();
+    }
+    let arc = create_backup("atom", std::slice::from_ref(&src), &paths).unwrap();
+    assert!(arc.exists());
+    assert!(
+        !std::fs::symlink_metadata(&arc)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Corrupt archive is flagged in list_backups_cmd rather than shown as "(0 path(s))"
+    let corrupt = paths.backup_dir().join("bad-archive.tar.gz");
+    std::fs::write(&corrupt, b"corrupt").unwrap();
+    let cfg = Config::default();
+    let guard = SafetyGuard::new(&paths, &cfg);
+    let opts = GlobalOpts::default();
+    let mut input = Cursor::new(Vec::<u8>::new());
+    let mut output = Vec::new();
+    let mut ctx = AppContext {
+        paths: &paths,
+        config: &cfg,
+        opts: &opts,
+        guard: &guard,
+        runner: &DummyRunner,
+        printer: Printer::new(&mut output, Palette::new(crate::config::ThemeName::Plain)),
+        reader: &mut input,
+    };
+    list_backups_cmd(&mut ctx).unwrap();
+    let printed = String::from_utf8(output).unwrap();
+    assert!(printed.contains("[CORRUPT/UNREADABLE:"));
+    assert!(printed.contains("could not be read"));
 }

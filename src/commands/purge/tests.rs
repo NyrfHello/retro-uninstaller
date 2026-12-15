@@ -189,3 +189,52 @@ fn purge_does_not_kill_processes_when_user_declines_purge() {
         runner.kill_calls.lock().unwrap()
     );
 }
+
+#[test]
+fn purge_defers_residual_backup_when_phase2_aborts() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let cfg = Config::default();
+    let guard = SafetyGuard::new(&paths, &cfg);
+    std::fs::create_dir_all(paths.config_dir.join("lutris")).unwrap();
+    std::fs::write(paths.config_dir.join("lutris/cfg.ini"), b"keep").unwrap();
+
+    let runner = FakePurgeRunner::new(vec!["pacman", "pgrep"])
+        .with_cmd(
+            "pacman",
+            &["-Qi", "lutris"],
+            0,
+            "Name : lutris\nInstalled Size : 10 MiB\n",
+        )
+        .with_cmd("pacman", &["-Qlq", "lutris"], 0, "/usr/bin/lutris\n")
+        .with_cmd(
+            "pgrep",
+            &["-fa", "-i", "--", "lutris"],
+            0,
+            "8123 /usr/bin/lutris\n",
+        );
+
+    let opts = GlobalOpts {
+        backup: true,
+        ..GlobalOpts::default()
+    };
+    // Confirm native uninstall (y), decline SIGTERM (n), decline Phase 2 residuals (n)
+    let mut input = Cursor::new(b"y\nn\nn\n".to_vec());
+    let mut output = Vec::new();
+    let mut ctx = AppContext {
+        paths: &paths,
+        config: &cfg,
+        opts: &opts,
+        guard: &guard,
+        runner: &runner,
+        printer: Printer::new(&mut output, Palette::new(ThemeName::Plain)),
+        reader: &mut input,
+    };
+
+    execute("lutris", false, &mut ctx).unwrap();
+    assert!(paths.config_dir.join("lutris/cfg.ini").exists());
+    assert!(
+        crate::backup::list_backups(&paths).unwrap().is_empty(),
+        "aborted Phase 2 must not leave residual backup archive"
+    );
+}

@@ -66,19 +66,44 @@ pub struct Config {
 impl Config {
     pub fn load(paths: &SystemPaths) -> Result<Self> {
         let config_path = paths.app_config_file();
-        if !config_path.exists() {
-            if paths.custom_config_file.is_some() {
-                return Err(SmflError::NotFound(format!(
-                    "config file not found: {}",
-                    config_path.display()
-                )));
+        match std::fs::symlink_metadata(&config_path) {
+            Ok(_) => Self::load_from(&config_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if paths.custom_config_file.is_some() {
+                    return Err(SmflError::NotFound(format!(
+                        "config file not found: {}",
+                        config_path.display()
+                    )));
+                }
+                Ok(Self::default())
             }
-            return Ok(Self::default());
+            Err(e) => Err(SmflError::Io(e)),
         }
-        Self::load_from(&config_path)
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SmflError::NotFound(format!(
+                    "config file not found: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(SmflError::Io(e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(SmflError::SafetyViolation {
+                path: path.to_path_buf(),
+                reason: format!("refusing to load symlink config {}", path.display()),
+            });
+        }
+        if !meta.is_file() {
+            return Err(SmflError::InvalidTarget(format!(
+                "config path '{}' is not a regular file",
+                path.display()
+            )));
+        }
         let raw = std::fs::read_to_string(path)?;
         toml::from_str(&raw).map_err(|source| SmflError::ConfigParse {
             path: path.to_path_buf(),
@@ -197,9 +222,21 @@ protected = ["~/Vault"]
         {
             let sym_cfg = dir.path().join("sym-config.toml");
             std::os::unix::fs::symlink(paths.app_config_file(), &sym_cfg).unwrap();
-            let mut sym_paths = paths;
+            let mut sym_paths = paths.clone();
             sym_paths.custom_config_file = Some(sym_cfg);
             assert!(cfg.save(&sym_paths).is_err());
+            assert!(Config::load(&sym_paths).is_err());
+
+            // Dangling symlink must also be refused rather than silently ignored
+            let dangling_cfg = dir.path().join("dangling.toml");
+            std::os::unix::fs::symlink(dir.path().join("missing-target.toml"), &dangling_cfg)
+                .unwrap();
+            let mut dangling_paths = paths;
+            dangling_paths.custom_config_file = Some(dangling_cfg);
+            assert!(matches!(
+                Config::load(&dangling_paths).unwrap_err(),
+                SmflError::SafetyViolation { .. }
+            ));
         }
     }
 }

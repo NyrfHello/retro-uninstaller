@@ -306,4 +306,91 @@ fn esc_and_h_from_apps_and_inspected_artifact_stay_or_return_to_apps() {
     st.handle_key(key(KeyCode::Esc), &guard);
     assert_eq!(st.active_tab, ViewTab::Apps);
     assert!(st.selected_app_name.is_none());
+
+    // Entering an out-of-tree AppArtifact preserves prior scan_root & fs_tree and restores them on Esc
+    let out_dir = dir.path().join("opt/outapp");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let orig_root = st.paths.home.clone();
+    let mut st2 = TuiState::new(orig_root.clone(), ViewTab::Files, true, st.paths.clone());
+    st2.fs_scanning = false;
+    st2.fs_tree = Some(FsNode {
+        name: "home".into(),
+        path: orig_root.clone(),
+        apparent_size: 123,
+        disk_usage: 123,
+        item_count: 1,
+        mtime_secs: 0,
+        is_dir: true,
+        is_symlink: false,
+        is_hidden: false,
+        is_cache: false,
+        read_error: false,
+        children: vec![],
+    });
+    st2.apps_loaded = true;
+    st2.apps = vec![AppFootprint {
+        name: "outapp".into(),
+        manager: "standalone".into(),
+        is_orphan: false,
+        packages: vec![],
+        artifacts: vec![Artifact {
+            category: ArtifactCategory::System,
+            path: out_dir.clone(),
+            size_bytes: 512,
+            reason: "opt".into(),
+        }],
+        pkg_bytes: 0,
+        residual_bytes: 512,
+        total_bytes: 512,
+    }];
+    st2.handle_key(key(KeyCode::Tab), &guard); // -> Apps
+    st2.handle_key(key(KeyCode::Enter), &guard); // -> outapp (cursor 0 is Parent '..')
+    st2.handle_key(key(KeyCode::Down), &guard); // -> out_dir artifact
+    let dive_eff = st2.handle_key(key(KeyCode::Enter), &guard); // -> out_dir in Files
+    assert_eq!(st2.scan_root, out_dir);
+    assert!(matches!(dive_eff, TuiEffect::StartFsScan(p) if p == out_dir));
+
+    // Deleting a path inside saved orig_root while holding saved_fs_context prunes saved tree too
+    st2.saved_fs_context
+        .as_mut()
+        .unwrap()
+        .fs_tree
+        .as_mut()
+        .unwrap()
+        .children
+        .push(FsNode {
+            name: "stale".into(),
+            path: orig_root.join("stale"),
+            apparent_size: 10,
+            disk_usage: 10,
+            item_count: 1,
+            mtime_secs: 0,
+            is_dir: false,
+            is_symlink: false,
+            is_hidden: false,
+            is_cache: false,
+            read_error: false,
+            children: vec![],
+        });
+    st2.remove_deleted_paths(&[orig_root.join("stale")]);
+    assert!(
+        st2.saved_fs_context
+            .as_ref()
+            .unwrap()
+            .fs_tree
+            .as_ref()
+            .unwrap()
+            .children
+            .is_empty()
+    );
+
+    // Esc back while still scanning out_dir cancels temp scan and restores prior scan_root & fs_tree
+    let esc_eff = st2.handle_key(key(KeyCode::Esc), &guard);
+    assert!(matches!(esc_eff, TuiEffect::CancelScan));
+    st2.fs_scanning = false; // simulated CancelScan handled before pressing Esc again
+    let ret_eff = st2.handle_key(key(KeyCode::Esc), &guard);
+    assert!(matches!(ret_eff, TuiEffect::None));
+    assert_eq!(st2.active_tab, ViewTab::Apps);
+    assert_eq!(st2.scan_root, orig_root);
+    assert!(st2.fs_tree.as_ref().is_some_and(|t| t.path == orig_root));
 }

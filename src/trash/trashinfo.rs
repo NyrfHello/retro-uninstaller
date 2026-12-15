@@ -92,14 +92,11 @@ pub(super) fn parse_trashinfo(raw: &str, trash_root: &Path) -> Option<(PathBuf, 
             match k.trim() {
                 "Path" => {
                     let p = decode_trash_path(v.trim())?;
-                    if p == Path::new(".") || p == Path::new("..") {
+                    if !p.is_absolute() || p == Path::new(".") || p == Path::new("..") {
                         return None;
                     }
-                    orig_path = Some(if p.is_absolute() {
-                        p
-                    } else {
-                        trash_root.join(p)
-                    });
+                    let _ = trash_root;
+                    orig_path = Some(p);
                 }
                 "DeletionDate" => deletion_date = v.trim().to_string(),
                 _ => {}

@@ -20,21 +20,38 @@ pub(super) fn apps_need_sudo(
     if is_effective_root() {
         return false;
     }
+    let needs_system_path_sudo = |p: &std::path::Path| {
+        let usr_local = paths.system_local_bin.parent();
+        p.starts_with(&paths.system_etc)
+            || p.starts_with(&paths.system_opt)
+            || p.starts_with(&paths.system_var)
+            || p.starts_with(&paths.system_usr_share)
+            || usr_local.is_some_and(|local| p.starts_with(local))
+    };
     if purge_native
         && apps.iter().any(|a| {
-            a.packages
-                .iter()
-                .any(|p| matches!(p.manager, "pacman" | "apt" | "dnf" | "zypper" | "snap"))
+            a.packages.iter().any(|p| {
+                p.manager != "standalone"
+                    && (p.uninstall_cmd.first().map(String::as_str) == Some("sudo")
+                        || matches!(
+                            p.manager,
+                            "pacman" | "apt" | "dnf" | "zypper" | "snap" | "aur"
+                        ))
+            })
         })
     {
         return true;
     }
     apps.iter().any(|a| {
-        a.artifacts.iter().any(|art| {
-            art.path.starts_with(&paths.system_etc)
-                || art.path.starts_with(&paths.system_opt)
-                || art.path.starts_with(&paths.system_var)
-        })
+        let has_non_standalone = a.packages.iter().any(|p| p.manager != "standalone");
+        a.artifacts
+            .iter()
+            .any(|art| needs_system_path_sudo(&art.path))
+            || ((purge_native || !has_non_standalone)
+                && a.packages
+                    .iter()
+                    .flat_map(|p| p.standalone_paths.iter())
+                    .any(|sp| needs_system_path_sudo(sp)))
     })
 }
 
@@ -49,7 +66,10 @@ pub(super) fn sudo_commands_preview(apps: &[&AppFootprint], purge_native: bool) 
             p.manager != "standalone"
                 && !p.uninstall_cmd.is_empty()
                 && (p.uninstall_cmd.first().map(String::as_str) == Some("sudo")
-                    || matches!(p.manager, "pacman" | "apt" | "dnf" | "zypper" | "snap"))
+                    || matches!(
+                        p.manager,
+                        "pacman" | "apt" | "dnf" | "zypper" | "snap" | "aur"
+                    ))
         })
         .map(|p| p.uninstall_cmd.join(" "))
         .collect();

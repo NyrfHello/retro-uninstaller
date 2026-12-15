@@ -79,5 +79,36 @@ fn clean_mimeapps_preserves_other_handlers_and_skips_symlinks() {
         let link = paths.config_dir.join("sym-mimeapps.list");
         std::os::unix::fs::symlink(&mimeapps, &link).unwrap();
         assert!(clean_mimeapps_references(&link, &query, &guard).is_err());
+
+        // Symlinked fish/hypr configs, ~/.local/share/applications/mimeapps.list, and ';' INI comments
+        let dotfiles_repo = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles_repo).unwrap();
+        std::fs::write(dotfiles_repo.join("real.fish"), "alias dc discord\n").unwrap();
+        std::fs::write(dotfiles_repo.join("real.conf"), "exec-once = discord\n").unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("fish/conf.d")).unwrap();
+        std::fs::create_dir_all(paths.config_dir.join("hypr")).unwrap();
+        std::os::unix::fs::symlink(
+            dotfiles_repo.join("real.fish"),
+            paths.config_dir.join("fish/conf.d/linked.fish"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dotfiles_repo.join("real.conf"),
+            paths.config_dir.join("hypr/linked.conf"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
+        let data_mime = paths.data_dir.join("applications/mimeapps.list");
+        std::fs::write(
+            &data_mime,
+            "[Default Applications]\n; text/plain=discord.desktop;\ntext/html=discord.desktop;\n",
+        )
+        .unwrap();
+        let refs = scan_config_references(&query, &paths);
+        assert!(refs.iter().any(|r| r.path.ends_with("linked.fish")));
+        assert!(refs.iter().any(|r| r.path.ends_with("linked.conf")));
+        let data_mime_hits: Vec<_> = refs.iter().filter(|r| r.path == data_mime).collect();
+        assert_eq!(data_mime_hits.len(), 1);
+        assert_eq!(data_mime_hits[0].line_number, 3);
     }
 }

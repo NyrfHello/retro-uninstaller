@@ -99,6 +99,28 @@ pub(super) fn measure_paths_unique(paths: &[PathBuf], mode: SizeMode) -> u64 {
     total
 }
 
+pub(super) fn measure_reclaimed_bytes(
+    pre_bytes: u64,
+    targets: &[PathBuf],
+    removed: &[PathBuf],
+    mode: SizeMode,
+) -> u64 {
+    if removed.is_empty() {
+        return 0;
+    }
+    let removed_set: HashSet<&PathBuf> = removed.iter().collect();
+    let remaining: Vec<PathBuf> = targets
+        .iter()
+        .filter(|p| !removed_set.contains(p))
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        pre_bytes
+    } else {
+        pre_bytes.saturating_sub(measure_paths_unique(&remaining, mode))
+    }
+}
+
 pub(super) fn validate_targets_deletable(
     state: &mut TuiState,
     targets: &[PathBuf],
@@ -132,6 +154,7 @@ pub(super) fn spawn_action_worker<F>(
     let cancel = Arc::new(AtomicBool::new(false));
     *action_cancel = Arc::clone(&cancel);
     state.action_running = true;
+    state.action_quit_warned = false;
     state.action_title = title.to_string();
     state.action_detail = detail.to_string();
     state.action_progress = (0, total);

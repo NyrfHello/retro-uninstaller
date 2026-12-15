@@ -72,19 +72,12 @@ pub fn execute<R: BufRead, W: Write>(
     let direct_procs = detect_and_report_running_processes(&scan_query.terms, ctx)?;
     let mut stop_attempted = false;
 
-    // Layer 3: Native package removal (backup standalone + residuals cleanly BEFORE stopping/uninstalling)
-    let pre_residuals =
-        if !ctx.opts.dry_run && !direct_procs.is_empty() && !skip_native && !installed.is_empty() {
-            scan_package_residuals(&scan_query, ctx.paths, ctx.config, ctx.guard, ctx.opts.deep)?
-                .artifacts
-        } else {
-            Vec::new()
-        };
-    let mut residuals_backed_up = run_native_uninstall_phase(
+    // Layer 3: Native package removal (backup standalone paths cleanly BEFORE stopping/uninstalling;
+    // residual archives are deferred until Phase 2 selection so aborted purges leave no unused archives).
+    run_native_uninstall_phase(
         query_str,
         skip_native,
         &installed,
-        &pre_residuals,
         &direct_procs,
         &scan_query.terms,
         &mut stop_attempted,
@@ -125,8 +118,7 @@ pub fn execute<R: BufRead, W: Write>(
             if selected.is_empty() {
                 ctx.printer.warn("Aborted. No files were modified.")?;
             } else {
-                let need_backup = ctx.should_backup() && !residuals_backed_up;
-                perform_backup_if_enabled(query_str, &selected, need_backup, ctx)?;
+                perform_backup_if_enabled(query_str, &selected, ctx.should_backup(), ctx)?;
                 if !stop_attempted && !direct_procs.is_empty() {
                     stop_running_processes_after_backup(
                         &direct_procs,
@@ -136,7 +128,6 @@ pub fn execute<R: BufRead, W: Write>(
                     )?;
                 }
                 let reclaimed = remove_selected_paths(&selected, ctx)?;
-                residuals_backed_up = true;
                 ctx.printer.success(&format!(
                     "Complete! Reclaimed {} of disk space. System is clean.",
                     format_bytes(reclaimed)
@@ -144,7 +135,6 @@ pub fn execute<R: BufRead, W: Write>(
             }
         }
     }
-    let _ = residuals_backed_up;
 
     // Layer 5 (Part B): Audit mimeapps.list handlers and shell/WM dotfile references
     let initial_refs = scan_config_references(&scan_query, ctx.paths);

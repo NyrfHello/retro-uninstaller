@@ -95,6 +95,7 @@ pub(super) fn reserve_trash_slot(
     files_dir: &Path,
     info_dir: &Path,
     base_name: &str,
+    is_dir: bool,
 ) -> Result<(String, PathBuf, PathBuf, fs::File)> {
     let (stem, ext) = split_stem_ext(base_name);
     for idx in 0..10_000u32 {
@@ -110,19 +111,50 @@ pub(super) fn reserve_trash_slot(
             continue;
         }
         let info_path = info_dir.join(format!("{id}.trashinfo"));
-        match OpenOptions::new()
+        let info_file = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&info_path)
         {
-            Ok(f) => return Ok((id, data_path, info_path, f)),
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(SmflError::Io(e)),
+        };
+
+        let data_reserve = if is_dir {
+            fs::create_dir(&data_path)
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&data_path)
+                .map(|_| ())
+        };
+        match data_reserve {
+            Ok(()) => return Ok((id, data_path, info_path, info_file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                drop(info_file);
+                let _ = fs::remove_file(&info_path);
+                continue;
+            }
+            Err(e) => {
+                drop(info_file);
+                let _ = fs::remove_file(&info_path);
+                return Err(SmflError::Io(e));
+            }
         }
     }
     Err(SmflError::InvalidTarget(format!(
         "too many filename collisions in Trash for '{base_name}'"
     )))
+}
+
+pub(super) fn remove_reserved_placeholder(data_path: &Path, is_dir: bool) {
+    if is_dir {
+        let _ = fs::remove_dir(data_path);
+    } else {
+        let _ = fs::remove_file(data_path);
+    }
 }
 
 fn split_stem_ext(name: &str) -> (&str, Option<&str>) {
@@ -169,7 +201,39 @@ pub(super) fn copy_recursive_preserving_symlinks(src: &Path, dst: &Path) -> Resu
         let link_target = fs::read_link(src)?;
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(link_target, dst)?;
+            if fs::symlink_metadata(dst).is_ok() {
+                let parent = dst.parent().ok_or_else(|| {
+                    SmflError::InvalidTarget(format!(
+                        "invalid symlink destination {}",
+                        dst.display()
+                    ))
+                })?;
+                let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("link");
+                let pid = std::process::id();
+                let mut tmp_link = None;
+                for attempt in 0..32u32 {
+                    let cand = parent.join(format!(".{name}.smfl-link.{pid}.{attempt}"));
+                    match std::os::unix::fs::symlink(&link_target, &cand) {
+                        Ok(()) => {
+                            tmp_link = Some(cand);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(SmflError::Io(e)),
+                    }
+                }
+                let tmp = tmp_link.ok_or_else(|| {
+                    SmflError::InvalidTarget(
+                        "failed creating temporary symlink during trash move".into(),
+                    )
+                })?;
+                if let Err(err) = fs::rename(&tmp, dst) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(SmflError::Io(err));
+                }
+            } else {
+                std::os::unix::fs::symlink(link_target, dst)?;
+            }
         }
         #[cfg(not(unix))]
         {

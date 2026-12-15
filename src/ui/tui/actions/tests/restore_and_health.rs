@@ -350,3 +350,72 @@ fn remove_targets_step_continues_past_errors_and_perm_denied_opens_sudo_confirm(
             if targets == &vec![root_path]
     ));
 }
+
+#[test]
+fn bg_prepare_workers_offload_restore_collisions_path_owner_and_purge_preflight() {
+    use crate::scanner::{Artifact, ArtifactCategory};
+    use crate::ui::tui::scanner_bg::AppFootprint;
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    let target = paths.config_dir.join("collide.conf");
+    std::fs::write(&target, b"existing").unwrap();
+    let arc = backup::create_backup("collide", std::slice::from_ref(&target), &paths).unwrap();
+    let summary = backup::list_backups(&paths).unwrap().remove(0);
+    assert_eq!(summary.archive_path, arc);
+
+    let prep_rx = spawn_bg_restore_prepare(1, summary.clone(), guard.clone());
+    assert!(matches!(
+        prep_rx.recv().unwrap(),
+        BgLoadMessage::RestorePrepared { req_id: 1, collisions: Ok(cols), .. } if cols == vec![target.clone()]
+    ));
+
+    // Vanished archive must report Err instead of opening ConfirmRestore with empty collisions
+    std::fs::remove_file(&arc).unwrap();
+    let missing_rx = spawn_bg_restore_prepare(2, summary, guard);
+    assert!(matches!(
+        missing_rx.recv().unwrap(),
+        BgLoadMessage::RestorePrepared {
+            req_id: 2,
+            collisions: Err(_),
+            ..
+        }
+    ));
+
+    let owner_rx = spawn_bg_path_owner(target.clone(), paths.clone());
+    assert!(matches!(
+        owner_rx.recv().unwrap(),
+        BgLoadMessage::PathOwnerLoaded { target_path, .. } if target_path == target
+    ));
+
+    let demo = AppFootprint {
+        name: "demo".into(),
+        manager: "standalone".into(),
+        is_orphan: false,
+        packages: vec![],
+        artifacts: vec![Artifact {
+            category: ArtifactCategory::Config,
+            path: target,
+            size_bytes: 8,
+            reason: "cfg".into(),
+        }],
+        pkg_bytes: 0,
+        residual_bytes: 8,
+        total_bytes: 8,
+    };
+    let apps = vec![demo];
+    let single_rx = spawn_bg_purge_prepare(3, apps.clone(), "demo".into(), paths.clone());
+    assert!(matches!(
+        single_rx.recv().unwrap(),
+        BgLoadMessage::PurgePrepared { req_id: 3, app_name, .. } if app_name == "demo"
+    ));
+
+    let batch_rx = spawn_bg_batch_purge_prepare(4, apps, vec!["demo".into()], paths);
+    assert!(matches!(
+        batch_rx.recv().unwrap(),
+        BgLoadMessage::BatchPurgePrepared { req_id: 4, app_names, .. } if app_names == vec!["demo".to_string()]
+    ));
+}

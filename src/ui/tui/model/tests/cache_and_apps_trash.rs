@@ -17,6 +17,8 @@ fn files_trim_cache_ignores_project_system_and_nested_toolchain_caches() {
     let project_cache = paths.home.join("Projects/webapp/cache");
     let sys_cache = paths.system_var.join("cache/apt");
     let nested_pip_cache = paths.cache_dir.join("pip/http/cache");
+    let share_uv_cache = paths.data_dir.join("uv/cache");
+    let cfg_yarn_cache = paths.config_dir.join("yarn/cache");
     let user_cache = paths.cache_dir.join("chromium");
     let browser_gpu_cache = paths.config_dir.join("chromium/Default/GPUCache");
 
@@ -24,6 +26,8 @@ fn files_trim_cache_ignores_project_system_and_nested_toolchain_caches() {
         &project_cache,
         &sys_cache,
         &nested_pip_cache,
+        &share_uv_cache,
+        &cfg_yarn_cache,
         &user_cache,
         &browser_gpu_cache,
     ] {
@@ -57,11 +61,46 @@ fn files_trim_cache_ignores_project_system_and_nested_toolchain_caches() {
                 !targets.contains(&nested_pip_cache),
                 "nested toolchain cache must not be trimmed: {targets:?}"
             );
+            assert!(
+                !targets.contains(&share_uv_cache),
+                "~/.local/share toolchain cache must not be trimmed: {targets:?}"
+            );
+            assert!(
+                !targets.contains(&cfg_yarn_cache),
+                "~/.config toolchain cache must not be trimmed: {targets:?}"
+            );
             assert!(targets.contains(&user_cache));
             assert!(targets.contains(&browser_gpu_cache));
         }
         other => panic!("expected ConfirmDelete, got {other:?}"),
     }
+
+    // ViewTab::Apps Trim Cache also enforces is_preserved_toolchain_cache
+    st.handle_key(key(KeyCode::Esc), &guard);
+    let mut apps_st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+    apps_st.apps_scanning = false;
+    apps_st.selected_app_name = Some("uv".into());
+    apps_st.apps = vec![crate::ui::tui::scanner_bg::AppFootprint {
+        name: "uv".into(),
+        manager: "pacman".into(),
+        is_orphan: false,
+        packages: vec![],
+        artifacts: vec![crate::scanner::Artifact {
+            category: crate::scanner::ArtifactCategory::Cache,
+            path: share_uv_cache.clone(),
+            size_bytes: 256,
+            reason: "uv cache".into(),
+        }],
+        pkg_bytes: 0,
+        residual_bytes: 256,
+        total_bytes: 256,
+    }];
+    apps_st.handle_key(key(KeyCode::Char('T')), &guard);
+    assert!(
+        !matches!(apps_st.popup, Popup::ConfirmDelete { .. }),
+        "Apps Trim Cache must preserve toolchain cache, got {:?}",
+        apps_st.popup
+    );
 
     // Also ensure triggering T directly inside ~/.cache/pip does NOT trim nested caches!
     st.handle_key(key(KeyCode::Esc), &guard);
@@ -240,6 +279,7 @@ fn apps_top_level_ctrl_f_skips_deep_and_non_files_find_supports_unicode_and_ente
         target: "ÜberApp".into(),
         entry_count: 1,
         archive_size_bytes: 128,
+        inspect_error: None,
     }];
     st.active_screen = Some(ToolScreen::Restore);
     st.filter_query = "überapp".into();

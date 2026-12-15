@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::config::Config;
 use crate::error::Result;
 use crate::paths::SystemPaths;
-use crate::pkgmanager::{RealCommandRunner, find_path_owners};
 use crate::safety::SafetyGuard;
 use crate::ui::theme::Palette;
 use crate::ui::tui::actions::{
-    collect_purge_preflight, run_sudo_remove_action, spawn_bg_backup_inspect,
-    spawn_bg_backups_load, spawn_bg_trash_load, start_batch_purge_action, start_delete_action,
+    run_sudo_remove_action, spawn_bg_backup_inspect, spawn_bg_backups_load,
+    spawn_bg_batch_purge_prepare, spawn_bg_path_owner, spawn_bg_purge_prepare,
+    spawn_bg_restore_prepare, spawn_bg_trash_load, start_batch_purge_action, start_delete_action,
     start_delete_backups_action, start_empty_trash_action, start_health_clean_action,
     start_purge_app_action, start_restore_backup_action, start_trash_action,
     start_trash_delete_action, start_trash_restore_action, trigger_fs_rescan,
@@ -63,6 +63,17 @@ pub(super) fn dispatch_effect(
                 state.status_msg = "Scan aborted.".into();
             }
         }
+        TuiEffect::CancelFsScan => {
+            ch.fs_cancel.store(true, Ordering::Relaxed);
+            ch.fs_rx = None;
+            state.fs_scanning = false;
+            state.pending_fs_target = None;
+        }
+        TuiEffect::CancelAppsScan => {
+            ch.apps_cancel.store(true, Ordering::Relaxed);
+            ch.apps_rx = None;
+            state.apps_scanning = false;
+        }
         TuiEffect::StartFsScan(new_root) => {
             ch.fs_cancel.store(true, Ordering::Relaxed);
             ch.fs_cancel = Arc::new(AtomicBool::new(false));
@@ -75,17 +86,7 @@ pub(super) fn dispatch_effect(
             ));
         }
         TuiEffect::StartAppsScan => {
-            ch.apps_cancel.store(true, Ordering::Relaxed);
-            ch.apps_cancel = Arc::new(AtomicBool::new(false));
-            state.apps_scanning = true;
-            state.apps_progress = Default::default();
-            ch.apps_rx = Some(spawn_apps_scan(
-                paths.clone(),
-                active_config.clone(),
-                guard.clone(),
-                state.deep_scan,
-                Arc::clone(&ch.apps_cancel),
-            ));
+            trigger_apps_rescan(state, paths, active_config, guard, ch);
         }
         TuiEffect::StartHealthScan => {
             ch.health_cancel.store(true, Ordering::Relaxed);
@@ -114,12 +115,20 @@ pub(super) fn dispatch_effect(
             )?;
         }
         TuiEffect::LoadBackups => {
+            ch.next_prep_req_id();
             state.status_msg = "Loading rollback backups...".into();
             ch.bg_rxs.push(spawn_bg_backups_load(paths.clone()));
         }
         TuiEffect::InspectBackupArchive(summary) => {
+            ch.next_prep_req_id();
             state.status_msg = "Inspecting backup archive...".into();
             ch.bg_rxs.push(spawn_bg_backup_inspect(summary));
+        }
+        TuiEffect::PrepareRestoreBackup(summary) => {
+            let req_id = ch.next_prep_req_id();
+            state.status_msg = format!("Inspecting restore paths in {}...", summary.file_name);
+            ch.bg_rxs
+                .push(spawn_bg_restore_prepare(req_id, summary, guard.clone()));
         }
         TuiEffect::ExecuteRestoreBackup {
             summary,
@@ -146,6 +155,7 @@ pub(super) fn dispatch_effect(
             );
         }
         TuiEffect::LoadTrash => {
+            ch.next_prep_req_id();
             state.status_msg = "Loading Trash...".into();
             ch.bg_rxs.push(spawn_bg_trash_load(paths.clone()));
         }
@@ -190,28 +200,41 @@ pub(super) fn dispatch_effect(
             );
         }
         TuiEffect::InspectPathOwner(target_path) => {
-            let runner = RealCommandRunner::from_paths(paths);
-            let owners = find_path_owners(&target_path, &runner, paths);
-            if let Popup::Info(ref mut info) = state.popup
-                && let Some(ref mut relations) = info.relations
-            {
-                relations.owners = owners;
-            }
+            state.status_msg = "Inspecting package owner...".into();
+            ch.bg_rxs
+                .push(spawn_bg_path_owner(target_path, paths.clone()));
         }
         TuiEffect::PreparePurgeApp { app_name } => {
-            let (procs, required_by, removal_preview) =
-                collect_purge_preflight(&state.apps, std::slice::from_ref(&app_name), paths);
-            state.open_confirm_purge_app_with_deps(&app_name, procs, required_by, removal_preview);
+            let req_id = ch.next_prep_req_id();
+            state.status_msg = format!("Preparing purge for {app_name}...");
+            let apps = state
+                .apps
+                .iter()
+                .filter(|a| a.name == app_name)
+                .cloned()
+                .collect();
+            ch.bg_rxs.push(spawn_bg_purge_prepare(
+                req_id,
+                apps,
+                app_name,
+                paths.clone(),
+            ));
         }
         TuiEffect::PrepareBatchPurge { app_names } => {
-            let (procs, required_by, removal_preview) =
-                collect_purge_preflight(&state.apps, &app_names, paths);
-            state.open_confirm_purge_batch_with_deps(
-                &app_names,
-                procs,
-                required_by,
-                removal_preview,
-            );
+            let req_id = ch.next_prep_req_id();
+            state.status_msg = format!("Preparing purge for {} app(s)...", app_names.len());
+            let apps = state
+                .apps
+                .iter()
+                .filter(|a| app_names.contains(&a.name))
+                .cloned()
+                .collect();
+            ch.bg_rxs.push(spawn_bg_batch_purge_prepare(
+                req_id,
+                apps,
+                app_names,
+                paths.clone(),
+            ));
         }
         TuiEffect::ExecuteDelete {
             targets,
@@ -285,18 +308,24 @@ pub(super) fn dispatch_effect(
             theme,
             confirm_prompt,
         } => {
-            *active_palette = Palette::new(theme);
-            active_config.general.auto_backup = auto_backup;
-            active_config.general.theme = theme;
-            active_config.general.confirm_prompt = confirm_prompt;
-            match active_config.save(paths) {
+            let mut next_config = active_config.clone();
+            next_config.general.auto_backup = auto_backup;
+            next_config.general.theme = theme;
+            next_config.general.confirm_prompt = confirm_prompt;
+            match next_config.save(paths) {
                 Ok(()) => {
+                    *active_config = next_config;
+                    *active_palette = Palette::new(theme);
                     state.status_msg = format!(
                         "Saved settings to {}",
                         paths.display_path(&paths.app_config_file())
                     );
                 }
                 Err(err) => {
+                    state.auto_backup = active_config.general.auto_backup;
+                    state.theme = active_config.general.theme;
+                    state.confirm_prompt = active_config.general.confirm_prompt;
+                    state.status_msg = format!("Config save failed: {err}");
                     state.popup = Popup::Notice {
                         title: "Config Save Failed".into(),
                         message: err.to_string(),
@@ -319,10 +348,41 @@ pub(super) fn dispatch_effect(
                     message: format!("Failed to start '{shell}': {err}"),
                     is_error: true,
                 };
-            } else if state.active_tab == ViewTab::Files {
-                trigger_fs_rescan(state, paths, &mut ch.fs_cancel, &mut ch.fs_rx);
+            } else {
+                match state.active_tab {
+                    ViewTab::Files => {
+                        trigger_fs_rescan(state, paths, &mut ch.fs_cancel, &mut ch.fs_rx);
+                        if !state.apps_scanning {
+                            state.apps_loaded = false;
+                        }
+                    }
+                    ViewTab::Apps => {
+                        state.apps_loaded = false;
+                        trigger_apps_rescan(state, paths, active_config, guard, ch);
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+fn trigger_apps_rescan(
+    state: &mut TuiState,
+    paths: &SystemPaths,
+    active_config: &Config,
+    guard: &SafetyGuard,
+    ch: &mut TuiChannels,
+) {
+    ch.apps_cancel.store(true, Ordering::Relaxed);
+    ch.apps_cancel = Arc::new(AtomicBool::new(false));
+    state.apps_scanning = true;
+    state.apps_progress = Default::default();
+    ch.apps_rx = Some(spawn_apps_scan(
+        paths.clone(),
+        active_config.clone(),
+        guard.clone(),
+        state.deep_scan,
+        Arc::clone(&ch.apps_cancel),
+    ));
 }

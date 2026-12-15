@@ -14,12 +14,13 @@ use crate::ui::tui::model::TuiState;
 use crate::ui::tui::scanner_bg::AppFootprint;
 
 use super::super::worker::{
-    done_msg, measure_paths_unique, remove_targets_step, run_backup_step, run_suspended,
-    spawn_action_worker, validate_targets_deletable,
+    done_msg, measure_paths_unique, measure_reclaimed_bytes, remove_targets_step, run_backup_step,
+    run_suspended, spawn_action_worker, validate_targets_deletable,
 };
 use super::super::{ActionMessage, ActionOutcome};
 use super::helpers::{
-    collect_purge_paths, retain_non_failed_manager_paths, stop_app_processes_after_backup,
+    collect_purge_paths, retain_non_failed_manager_paths, retain_only_standalone_paths,
+    stop_app_processes_after_backup,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -45,7 +46,6 @@ pub(in crate::ui::tui) fn start_batch_purge_action(
         }
         app_paths.push(p);
     }
-    let size_mode = state.size_mode;
     if do_backup && app_paths.iter().any(|p| !p.is_empty()) {
         let paths_c = paths.clone();
         let total = apps.len();
@@ -57,15 +57,12 @@ pub(in crate::ui::tui) fn start_batch_purge_action(
             action_cancel,
             action_rx,
             move |tx, cancel| {
-                let flat: Vec<PathBuf> = app_paths.iter().flatten().cloned().collect();
-                let reclaimed = measure_paths_unique(&flat, size_mode);
                 let mut backup_notes = Vec::with_capacity(apps.len());
                 for (idx, (app, targets)) in apps.iter().zip(&app_paths).enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         let _ = tx.send(done_msg(ActionOutcome::BatchBackupReady {
                             apps,
                             app_paths,
-                            reclaimed: 0,
                             backup_notes,
                             purge_native,
                             stop_procs,
@@ -92,7 +89,6 @@ pub(in crate::ui::tui) fn start_batch_purge_action(
                             let _ = tx.send(done_msg(ActionOutcome::BatchBackupReady {
                                 apps,
                                 app_paths,
-                                reclaimed: 0,
                                 backup_notes,
                                 purge_native,
                                 stop_procs,
@@ -107,7 +103,6 @@ pub(in crate::ui::tui) fn start_batch_purge_action(
                 let _ = tx.send(done_msg(ActionOutcome::BatchBackupReady {
                     apps,
                     app_paths,
-                    reclaimed,
                     backup_notes,
                     purge_native,
                     stop_procs,
@@ -120,15 +115,12 @@ pub(in crate::ui::tui) fn start_batch_purge_action(
         return Ok(());
     }
 
-    let flat: Vec<PathBuf> = app_paths.iter().flatten().cloned().collect();
-    let reclaimed = measure_paths_unique(&flat, size_mode);
     let backup_notes = vec![String::new(); apps.len()];
     continue_batch_after_backup(
         term,
         state,
         apps,
         app_paths,
-        reclaimed,
         backup_notes,
         purge_native,
         stop_procs,
@@ -147,7 +139,6 @@ pub(in crate::ui::tui::actions) fn continue_batch_after_backup(
     state: &mut TuiState,
     apps: Vec<AppFootprint>,
     mut app_paths: Vec<Vec<PathBuf>>,
-    reclaimed: u64,
     backup_notes: Vec<String>,
     purge_native: bool,
     stop_procs: Vec<RunningProcess>,
@@ -193,8 +184,13 @@ pub(in crate::ui::tui::actions) fn continue_batch_after_backup(
                     }
                 }
             }
+            let app_has_standalone = app.packages.iter().any(|p| p.manager == "standalone");
             if app_had_native && app_pkg_failed[idx] && app_succeeded_native == 0 {
-                app_paths[idx].clear();
+                if app_has_standalone {
+                    retain_only_standalone_paths(&mut app_paths[idx], app);
+                } else {
+                    app_paths[idx].clear();
+                }
             } else if !app_failed_mgrs.is_empty() {
                 retain_non_failed_manager_paths(&mut app_paths[idx], &app_failed_mgrs, paths);
             }
@@ -214,6 +210,8 @@ pub(in crate::ui::tui::actions) fn continue_batch_after_backup(
         action_cancel,
         action_rx,
         move |tx, cancel| {
+            let flat_attempted: Vec<PathBuf> = app_paths.iter().flatten().cloned().collect();
+            let pre_bytes = measure_paths_unique(&flat_attempted, size_mode);
             let mut purged_apps = Vec::with_capacity(apps.len());
             let mut succeeded_apps = Vec::new();
             let mut removed_all = Vec::new();
@@ -222,11 +220,17 @@ pub(in crate::ui::tui::actions) fn continue_batch_after_backup(
             for ((app, targets), pkg_failed) in apps.into_iter().zip(app_paths).zip(app_pkg_failed)
             {
                 if cancel.load(Ordering::Relaxed) {
+                    let reclaimed_actual = measure_reclaimed_bytes(
+                        pre_bytes,
+                        &flat_attempted,
+                        &removed_all,
+                        size_mode,
+                    );
                     let _ = tx.send(done_msg(ActionOutcome::BatchRemoveDone {
                         purged_apps,
                         removed_all,
                         perm_denied: perm_denied_all,
-                        reclaimed: reclaimed.saturating_add(uninstalled_bytes),
+                        reclaimed: reclaimed_actual.saturating_add(uninstalled_bytes),
                         backup_count,
                         succeeded_apps,
                         references,
@@ -263,11 +267,8 @@ pub(in crate::ui::tui::actions) fn continue_batch_after_backup(
                     file_errors.push(msg);
                 }
             }
-            let reclaimed_actual = if perm_denied_all.is_empty() {
-                reclaimed
-            } else {
-                reclaimed.saturating_sub(measure_paths_unique(&perm_denied_all, size_mode))
-            };
+            let reclaimed_actual =
+                measure_reclaimed_bytes(pre_bytes, &flat_attempted, &removed_all, size_mode);
             let combined_err = if file_errors.is_empty() {
                 None
             } else {

@@ -19,8 +19,8 @@ pub(super) use restore::{
 pub(in crate::ui::tui) use restore::{start_delete_backups_action, start_restore_backup_action};
 #[cfg(test)]
 pub(super) use trash::{
-    execute_empty_trash_step, execute_trash_delete_step, execute_trash_restore_step,
-    execute_trash_targets_step,
+    execute_empty_trash_step, execute_trash_delete_items, execute_trash_restore_items,
+    execute_trash_targets_items,
 };
 pub(in crate::ui::tui) use trash::{
     start_empty_trash_action, start_trash_action, start_trash_delete_action,

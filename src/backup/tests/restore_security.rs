@@ -367,3 +367,62 @@ fn restore_blocks_over_escaped_symlink_and_does_not_chmod_colliding_symlink() {
     assert_eq!(victim_mode, 0o700);
     assert_eq!(victim_sub_mode, 0o700);
 }
+
+#[test]
+fn restore_blocks_preexisting_symlink_parent_chain_within_root_and_symlink_archive() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+
+    let app_root = paths.config_dir.join("chain_app");
+    let outside_dir = paths.home.join("outside_target");
+    std::fs::create_dir_all(&app_root).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let evil_tar = dir.path().join("chain.tar.gz");
+    {
+        let file = File::create(&evil_tar).unwrap();
+        let mut builder = Builder::new(GzEncoder::new(file, Compression::default()));
+        let manifest = BackupManifest {
+            version: 1,
+            target: "chain".into(),
+            created_unix_secs: 0,
+            entries: vec![BackupEntry {
+                archive_root: "items/0".into(),
+                original_path: app_root.clone(),
+                is_dir: true,
+                is_symlink: false,
+            }],
+        };
+        let mb = serde_json::to_vec(&manifest).unwrap();
+        let mut mh = Header::new_gnu();
+        mh.set_size(mb.len() as u64);
+        mh.set_mode(0o644);
+        mh.set_cksum();
+        builder
+            .append_data(&mut mh, MANIFEST_NAME, mb.as_slice())
+            .unwrap();
+
+        let payload = b"escaped";
+        let mut fh = Header::new_gnu();
+        fh.set_size(payload.len() as u64);
+        fh.set_mode(0o644);
+        fh.set_cksum();
+        builder
+            .append_data(&mut fh, "items/0/slot/sub/file.txt", payload.as_slice())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    // Existing symlink on disk inside app_root must be rejected BEFORE creating subdirs/files
+    symlink(&outside_dir, app_root.join("slot")).unwrap();
+    assert!(restore_backup(&evil_tar, &guard, true).is_err());
+    assert!(restore_backup(&evil_tar, &guard, false).is_err());
+    assert!(!outside_dir.join("sub").exists());
+
+    // Symlink archive itself must also be refused
+    let link_tar = dir.path().join("link-archive.tar.gz");
+    symlink(&evil_tar, &link_tar).unwrap();
+    assert!(inspect_backup(&link_tar).is_err());
+    assert!(prepare_restore(&link_tar, &guard).is_err());
+}

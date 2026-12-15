@@ -75,9 +75,14 @@ impl TuiState {
         app: &'a AppFootprint,
         filter: &'a ParsedFilter,
     ) -> impl Iterator<Item = &'a Artifact> {
-        app.artifacts
-            .iter()
-            .filter(move |a| filter.matches_artifact(a, self.fs_tree.as_ref(), self.filter_deep))
+        app.artifacts.iter().filter(move |a| {
+            filter.matches_artifact(
+                a,
+                self.fs_tree.as_ref(),
+                |p| self.cached_path_kind(p),
+                self.filter_deep,
+            )
+        })
     }
 
     fn filtered_apps<'a>(

@@ -25,7 +25,7 @@ pub(super) fn make_leaf_or_push_dir(
     ctx: &WalkCtx<'_>,
     stack: &mut Vec<BuildFrame>,
 ) -> Result<Option<FsNode>> {
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.is_cancelled() {
         return Err(SmflError::NotFound("scan cancelled".into()));
     }
 
@@ -138,7 +138,7 @@ pub(super) fn make_leaf_or_push_dir(
     match std::fs::read_dir(&path) {
         Ok(entries) => {
             for entry_res in entries {
-                if ctx.cancel.load(Ordering::Relaxed) {
+                if ctx.is_cancelled() {
                     return Err(SmflError::NotFound("scan cancelled".into()));
                 }
                 match entry_res {
@@ -241,7 +241,7 @@ pub(super) fn scan_subtree_sync(
     }
 
     while let Some(top) = stack.last_mut() {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             return Err(SmflError::NotFound("scan cancelled".into()));
         }
         if let Some((child_path, child_name)) = top.pending.pop() {

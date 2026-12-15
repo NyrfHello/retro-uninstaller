@@ -23,7 +23,7 @@ pub use query::{Artifact, ArtifactCategory, ScanQuery, ScanResult, SystemHealthS
 pub(crate) struct ScanCollector<'a> {
     guard: &'a SafetyGuard,
     seen: BTreeSet<PathBuf>,
-    artifacts: Vec<Artifact>,
+    items: Vec<(PathBuf, Artifact)>,
     skipped_protected: Vec<(PathBuf, String)>,
 }
 
@@ -32,7 +32,7 @@ impl<'a> ScanCollector<'a> {
         Self {
             guard,
             seen: BTreeSet::new(),
-            artifacts: Vec::new(),
+            items: Vec::new(),
             skipped_protected: Vec::new(),
         }
     }
@@ -47,33 +47,41 @@ impl<'a> ScanCollector<'a> {
         {
             return;
         }
-        self.seen.insert(dedup_key);
         if let Err(err) = self.guard.check_deletable(&path) {
             self.skipped_protected.push((path, err.to_string()));
             return;
         }
+        // If descendants were inserted before this ancestor, replace them with the ancestor entry.
+        self.seen
+            .retain(|existing| !existing.starts_with(&dedup_key));
+        self.items
+            .retain(|(existing_key, _)| !existing_key.starts_with(&dedup_key));
+        self.seen.insert(dedup_key.clone());
         let size_bytes = path_size(&path);
-        self.artifacts.push(Artifact {
-            category,
-            path,
-            size_bytes,
-            reason: reason.into(),
-        });
+        self.items.push((
+            dedup_key,
+            Artifact {
+                category,
+                path,
+                size_bytes,
+                reason: reason.into(),
+            },
+        ));
     }
 
-    pub fn finish(mut self) -> ScanResult {
-        self.artifacts.sort_by(|a, b| {
+    pub fn finish(self) -> ScanResult {
+        let mut artifacts: Vec<Artifact> = self.items.into_iter().map(|(_, a)| a).collect();
+        artifacts.sort_by(|a, b| {
             a.category
                 .cmp(&b.category)
                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))
                 .then_with(|| a.path.cmp(&b.path))
         });
-        let total_bytes = self
-            .artifacts
+        let total_bytes = artifacts
             .iter()
             .fold(0u64, |acc, a| acc.saturating_add(a.size_bytes));
         ScanResult {
-            artifacts: self.artifacts,
+            artifacts,
             skipped_protected: self.skipped_protected,
             total_bytes,
         }
@@ -240,6 +248,11 @@ pub fn scan_system_health(
     );
     let orphan_residuals = orphan_collector.finish().artifacts;
     let manager_orphans = collect_manager_orphans(runner);
+    let failed_managers: Vec<String> = inventory
+        .failed_managers
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     if orphans_only {
         return Ok(SystemHealthScan {
@@ -249,11 +262,17 @@ pub fn scan_system_health(
             broken_mimeapps: Vec::new(),
             dead_symlinks: Vec::new(),
             manager_orphans,
+            failed_managers,
         });
     }
 
     let mut desktop_collector = ScanCollector::new(guard);
-    desktop::scan_broken(paths, installed_ids, &mut desktop_collector);
+    desktop::scan_broken(
+        paths,
+        installed_ids,
+        inventory.flatpak_ok,
+        &mut desktop_collector,
+    );
 
     let mut systemd_collector = ScanCollector::new(guard);
     systemd::scan_broken_units(paths, &mut systemd_collector);
@@ -271,6 +290,7 @@ pub fn scan_system_health(
         broken_mimeapps,
         dead_symlinks: link_collector.finish().artifacts,
         manager_orphans,
+        failed_managers,
     })
 }
 
@@ -284,32 +304,32 @@ pub fn scan_cleanable_caches(
     Ok(collector.finish())
 }
 
-/// Scans `~/.config/mimeapps.list` for broken `.desktop` handler references.
+/// Scans user `mimeapps.list` files for broken `.desktop` handler references.
 pub fn scan_broken_mimeapps_for_paths(paths: &SystemPaths) -> Vec<references::ConfigReference> {
     let known = desktop::collect_known_desktop_ids(paths);
     references::scan_broken_mimeapps(paths, &known)
 }
 
-/// Removes dangling `.desktop` handlers on the specified 1-based lines of `~/.config/mimeapps.list`.
-pub fn clean_broken_mimeapps_for_paths(
+/// Removes dangling `.desktop` handlers on the specified 1-based lines of `mimeapps_path`.
+pub fn clean_broken_mimeapps_for_file(
+    mimeapps_path: &Path,
     paths: &SystemPaths,
     broken_lines: &[usize],
     guard: &SafetyGuard,
 ) -> Result<usize> {
-    let mimeapps = paths.config_dir.join("mimeapps.list");
     let known = desktop::collect_known_desktop_ids(paths);
-    references::clean_broken_mimeapps_lines(&mimeapps, broken_lines, &known, guard)
+    references::clean_broken_mimeapps_lines(mimeapps_path, broken_lines, &known, guard)
 }
 
-/// Removes dangling `.desktop` handlers matching `(mime_key, token)` entries in `~/.config/mimeapps.list`.
-pub fn clean_broken_mimeapps_entries_for_paths(
+/// Removes dangling `.desktop` handlers matching `(mime_key, token)` entries in `mimeapps_path`.
+pub fn clean_broken_mimeapps_entries_for_file(
+    mimeapps_path: &Path,
     paths: &SystemPaths,
     targets: &[(String, Vec<String>)],
     guard: &SafetyGuard,
 ) -> Result<usize> {
-    let mimeapps = paths.config_dir.join("mimeapps.list");
     let known = desktop::collect_known_desktop_ids(paths);
-    references::clean_broken_mimeapps_entries(&mimeapps, targets, &known, guard)
+    references::clean_broken_mimeapps_entries(mimeapps_path, targets, &known, guard)
 }
 
 #[cfg(test)]

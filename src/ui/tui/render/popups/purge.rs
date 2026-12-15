@@ -114,7 +114,7 @@ pub(super) fn draw_confirm_purge_app(
         if app.artifacts.len() > MAX_ARTS {
             lines.push(Line::styled(
                 format!(
-                    "  ... showing {}..{} of {} (↑↓/PgUpDn scroll)",
+                    "  ... showing {}..{} of {} (↑↓/j/PgUpDn scroll)",
                     start + 1,
                     end,
                     app.artifacts.len()
@@ -225,7 +225,7 @@ pub(super) fn draw_confirm_purge_batch(
     if apps.len() > MAX_APPS {
         lines.push(Line::styled(
             format!(
-                "  ... showing {}..{} of {} (↑↓/PgUpDn scroll)",
+                "  ... showing {}..{} of {} (↑↓/j/PgUpDn scroll)",
                 start + 1,
                 end,
                 apps.len()

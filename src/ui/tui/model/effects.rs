@@ -117,6 +117,8 @@ pub enum TuiEffect {
     None,
     Quit,
     CancelScan,
+    CancelFsScan,
+    CancelAppsScan,
     StartFsScan(PathBuf),
     StartAppsScan,
     StartHealthScan,
@@ -126,6 +128,7 @@ pub enum TuiEffect {
     },
     LoadBackups,
     InspectBackupArchive(BackupSummary),
+    PrepareRestoreBackup(BackupSummary),
     ExecuteRestoreBackup {
         summary: BackupSummary,
         remove_after_restore: bool,

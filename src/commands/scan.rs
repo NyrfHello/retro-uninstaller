@@ -17,6 +17,13 @@ pub fn execute<R: BufRead, W: Write>(
 
     let report = scan_system_health(ctx.paths, ctx.config, ctx.guard, ctx.runner, orphans_only)?;
 
+    if !report.failed_managers.is_empty() {
+        ctx.printer.warn(&format!(
+            "Package manager query failed for: {} (orphan/Flatpak checks skipped for safety).",
+            report.failed_managers.join(", ")
+        ))?;
+    }
+
     let mut combined = Vec::new();
     combined.extend(report.orphan_residuals);
     combined.extend(report.broken_desktops.clone());
@@ -25,8 +32,14 @@ pub fn execute<R: BufRead, W: Write>(
 
     if combined.is_empty() && report.broken_mimeapps.is_empty() && report.manager_orphans.is_empty()
     {
-        ctx.printer
-            .success("No orphaned residuals, broken launchers, or dead links found.")?;
+        if report.failed_managers.is_empty() {
+            ctx.printer
+                .success("No orphaned residuals, broken launchers, or dead links found.")?;
+        } else {
+            ctx.printer.info(
+                "No remaining broken launchers or dead links found (some orphan checks were skipped).",
+            )?;
+        }
         return Ok(());
     }
 

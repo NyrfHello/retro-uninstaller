@@ -21,6 +21,17 @@ pub struct ConfigReference {
     pub is_mimeapps: bool,
 }
 
+/// Returns all user `mimeapps.list` paths per the XDG MIME Apps specification.
+pub(crate) fn user_mimeapps_paths(paths: &SystemPaths) -> Vec<PathBuf> {
+    let primary = paths.config_dir.join("mimeapps.list");
+    let legacy = paths.data_dir.join("applications/mimeapps.list");
+    if legacy != primary {
+        vec![primary, legacy]
+    } else {
+        vec![primary]
+    }
+}
+
 /// Collects user shell and WM config file paths checked for references (excluding `mimeapps.list`).
 pub(crate) fn user_dotfile_paths(paths: &SystemPaths) -> Vec<PathBuf> {
     let mut files = vec![
@@ -39,9 +50,11 @@ pub(crate) fn user_dotfile_paths(paths: &SystemPaths) -> Vec<PathBuf> {
                 .into_iter()
                 .flatten()
             {
-                if entry.file_type().is_file()
-                    && entry.path().extension().and_then(|e| e.to_str()) == Some(ext)
-                {
+                let ft = entry.file_type();
+                let is_reg = ft.is_file()
+                    || (ft.is_symlink()
+                        && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()));
+                if is_reg && entry.path().extension().and_then(|e| e.to_str()) == Some(ext) {
                     files.push(entry.path().to_path_buf());
                 }
             }
@@ -54,8 +67,9 @@ pub(crate) fn user_dotfile_paths(paths: &SystemPaths) -> Vec<PathBuf> {
 /// for non-comment references matching `query`. Never mutates user files.
 pub fn scan_config_references(query: &ScanQuery, paths: &SystemPaths) -> Vec<ConfigReference> {
     let mut out = Vec::new();
-    let mimeapps = paths.config_dir.join("mimeapps.list");
-    scan_file_lines(&mimeapps, query, true, &mut out);
+    for mimeapps in user_mimeapps_paths(paths) {
+        scan_file_lines(&mimeapps, query, true, &mut out);
+    }
 
     for dotfile in user_dotfile_paths(paths) {
         scan_file_lines(&dotfile, query, false, &mut out);
@@ -75,7 +89,10 @@ fn scan_file_lines(
     let text = String::from_utf8_lossy(&bytes);
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || (is_mimeapps && trimmed.starts_with(';'))
+        {
             continue;
         }
         if is_mimeapps && trimmed.starts_with('[') {

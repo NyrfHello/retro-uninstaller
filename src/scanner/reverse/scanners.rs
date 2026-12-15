@@ -4,7 +4,7 @@ use walkdir::WalkDir;
 
 use crate::paths::SystemPaths;
 use crate::scanner::desktop::{extract_exec_cmd_and_args, parse_desktop_file};
-use crate::scanner::references::user_dotfile_paths;
+use crate::scanner::references::{user_dotfile_paths, user_mimeapps_paths};
 
 use super::matcher::TargetMatcher;
 use super::{PathReference, ReferenceSource};
@@ -123,8 +123,9 @@ pub(super) fn scan_systemd_units(
             let Ok(raw) = std::fs::read_to_string(path) else {
                 continue;
             };
+            let logical_lines = crate::scanner::systemd::logical_unit_lines(&raw);
             let mut keys = Vec::new();
-            for line in raw.lines() {
+            for line in &logical_lines {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                     continue;
@@ -223,30 +224,35 @@ pub(super) fn scan_dotfiles(
         }
     }
 
-    let mimeapps = paths.config_dir.join("mimeapps.list");
-    if let Ok(bytes) = std::fs::read(&mimeapps) {
-        let text = String::from_utf8_lossy(&bytes);
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-                continue;
-            }
-            let desktop_hit = matcher.desktop_filename.as_ref().is_some_and(|fname| {
-                trimmed
-                    .split_once('=')
-                    .map(|(_, rhs)| {
-                        rhs.split(';')
-                            .map(str::trim)
-                            .any(|t| t.eq_ignore_ascii_case(fname))
-                    })
-                    .unwrap_or(false)
-            });
-            if desktop_hit || matcher.matches_dotfile_line(trimmed) {
-                out.push(PathReference {
-                    source: ReferenceSource::MimeApps,
-                    origin: mimeapps.clone(),
-                    detail: format!("line {}: {trimmed}", idx + 1),
+    for mimeapps in user_mimeapps_paths(paths) {
+        if let Ok(bytes) = std::fs::read(&mimeapps) {
+            let text = String::from_utf8_lossy(&bytes);
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with(';')
+                    || trimmed.starts_with('[')
+                {
+                    continue;
+                }
+                let desktop_hit = matcher.desktop_filename.as_ref().is_some_and(|fname| {
+                    trimmed
+                        .split_once('=')
+                        .map(|(_, rhs)| {
+                            rhs.split(';')
+                                .map(str::trim)
+                                .any(|t| t.eq_ignore_ascii_case(fname))
+                        })
+                        .unwrap_or(false)
                 });
+                if desktop_hit || matcher.matches_dotfile_line(trimmed) {
+                    out.push(PathReference {
+                        source: ReferenceSource::MimeApps,
+                        origin: mimeapps.clone(),
+                        detail: format!("line {}: {trimmed}", idx + 1),
+                    });
+                }
             }
         }
     }
