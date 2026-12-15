@@ -7,6 +7,7 @@ use crate::config::ThemeName;
 use crate::paths::SystemPaths;
 use crate::trash::TrashItem;
 use crate::ui::tui::scanner_bg::{AppFootprint, AppsScanProgress, FsNode, ScanProgress};
+use crate::update::UpdateInfo;
 
 mod effects;
 mod filter;
@@ -101,6 +102,7 @@ pub struct TuiState {
     pub filter_query: String,
     pub search_cursor_on: bool,
     pub popup: Popup,
+    pub pending_update: Option<UpdateInfo>,
     pub status_msg: String,
     pub paths: SystemPaths,
     pub spinner_tick: usize,
@@ -174,6 +176,7 @@ impl TuiState {
             filter_query: String::new(),
             search_cursor_on: true,
             popup: Popup::None,
+            pending_update: None,
             status_msg: String::new(),
             paths,
             spinner_tick: 0,

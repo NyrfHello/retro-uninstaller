@@ -11,6 +11,7 @@ pub mod safety;
 pub mod scanner;
 pub mod trash;
 pub mod ui;
+pub mod update;
 
 use std::io::{BufRead, IsTerminal, Write};
 

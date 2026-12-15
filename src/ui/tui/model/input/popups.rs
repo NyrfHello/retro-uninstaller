@@ -358,6 +358,34 @@ impl TuiState {
                 }
                 ConfirmAction::Continue => TuiEffect::None,
             },
+            Popup::UpdateAvailable {
+                info, select_yes, ..
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.popup = Popup::None;
+                    TuiEffect::DismissUpdate
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *select_yes = !*select_yes;
+                    TuiEffect::None
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => TuiEffect::OpenChangelog,
+                KeyCode::Enter => {
+                    if *select_yes {
+                        let chosen = info.clone();
+                        self.popup = Popup::None;
+                        TuiEffect::ExecuteSelfUpdate(chosen)
+                    } else {
+                        self.popup = Popup::None;
+                        TuiEffect::DismissUpdate
+                    }
+                }
+                _ => TuiEffect::None,
+            },
         }
     }
 }

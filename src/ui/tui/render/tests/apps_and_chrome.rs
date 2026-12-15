@@ -399,3 +399,48 @@ fn renders_aur_and_usr_local_sudo_notice_long_manager_tags_and_narrow_status_bre
     let modal = format!("{:?}", wide_term.backend().buffer());
     assert!(modal.contains("Uses sudo"));
 }
+
+#[test]
+fn renders_update_available_modal_with_dynamic_width_buttons_and_changelog_note() {
+    use crate::update::UpdateInfo;
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths);
+    st.apps_scanning = false;
+    st.popup = Popup::UpdateAvailable {
+        info: UpdateInfo {
+            new_version: "0.9.0".into(),
+            installed_version: "0.2.23".into(),
+            download_url: "https://example.invalid/smfl-linux-x86_64.tar.gz".into(),
+            asset_size_bytes: Some(1_468_006),
+            sha256_url: None,
+        },
+        select_yes: true,
+        note: Some(
+            "Changelog: https://github.com/NyrfHello/smfl-linux/blob/main/CHANGELOG.md".into(),
+        ),
+    };
+
+    let pal = Palette::new(ThemeName::Retro);
+    let mut ls = ListState::default();
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    let out = format!("{:?}", term.backend().buffer());
+    assert!(out.contains("Update Available"));
+    assert!(out.contains("smfl v0.9.0 is out (installed: v0.2.23)"));
+    assert!(out.contains("Update size: 1.4 MiB"));
+    assert!(out.contains("[ Yes ]"));
+    assert!(out.contains("[ Later ]"));
+    assert!(out.contains("Press [c] to view changelog"));
+    assert!(out.contains("Esc later"));
+    assert!(out.contains("CHANGELOG.md"));
+
+    // Narrow 52x20 and extreme 36x14 terminals render without panic or clipping buttons
+    let mut narrow = Terminal::new(TestBackend::new(52, 20)).unwrap();
+    narrow.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    let mut tiny = Terminal::new(TestBackend::new(36, 14)).unwrap();
+    tiny.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    let tiny_out = format!("{:?}", tiny.backend().buffer());
+    assert!(tiny_out.contains("[ Yes ]") && tiny_out.contains("[ Later ]"));
+}

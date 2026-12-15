@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.24] - 2026-12-15
+
+### Added
+- **Non-blocking background TUI update check:** Spawns a background check (`https://api.github.com/repos/NyrfHello/smfl-linux/releases/latest`, 2s `curl` timeout) on interactive TUI startup, comparing SemVer against `CARGO_PKG_VERSION`, matching the Linux release tarball for `std::env::consts::ARCH` (`x86_64` / `aarch64`), formatting human-readable asset size (e.g. `1.4 MiB`, fallback `unknown`), honoring `SMFL_NO_UPDATE_CHECK=1`, and caching a 24h cooldown timestamp at `$XDG_CACHE_HOME/smfl/update-check` (`~/.cache/smfl/update-check`). Non-interactive CLI subcommands never run update checks.
+- **Update Available TUI modal (`Popup::UpdateAvailable`) & safe self-update:** Rounded dynamic-width centered overlay showing new vs installed version, update size, `[ Yes ]` / `[ Later ]` toggle (`←`/`→`/`h`/`l`/`Tab`), `[c]` changelog launcher via detached `xdg-open` (`Stdio::null()`, falling back to displaying the changelog URL if unavailable), 24h cooldown persistence on `Esc`/`[ Later ]`, package-manager notice when the parent directory of `current_exe()` is not writable, and atomic sibling temp-file extraction (`tar` + `flate2`, optional `SHA256SUMS.txt` verification via `sha256sum`, `chmod 0o755`, `std::fs::rename`) after cleanly leaving TUI raw mode / alternate screen.
+
 ## [0.2.23] - 2026-12-15
 
 ### Changed

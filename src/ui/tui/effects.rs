@@ -363,6 +363,44 @@ pub(super) fn dispatch_effect(
                 }
             }
         }
+        TuiEffect::DismissUpdate => {
+            let _ = crate::update::record_update_cooldown(paths);
+        }
+        TuiEffect::OpenChangelog => match crate::update::open_changelog() {
+            Ok(()) => {
+                state.status_msg = format!("Opened changelog: {}", crate::update::CHANGELOG_URL);
+            }
+            Err(_) => {
+                let fallback = format!("Changelog: {}", crate::update::CHANGELOG_URL);
+                state.status_msg = fallback.clone();
+                if let Popup::UpdateAvailable { ref mut note, .. } = state.popup {
+                    *note = Some(fallback);
+                }
+            }
+        },
+        TuiEffect::ExecuteSelfUpdate(info) => match crate::update::exe_target_and_dir() {
+            Ok((target_exe, exe_dir)) if crate::update::is_dir_writable(&exe_dir) => {
+                ch.cancel_all();
+                term.suspend()?;
+                *running = false;
+                crate::update::perform_self_update(&info, &target_exe, &exe_dir)?;
+            }
+            Ok((_, exe_dir)) => {
+                let _ = crate::update::record_update_cooldown(paths);
+                state.popup = Popup::Notice {
+                    title: "Update via Package Manager".into(),
+                    message: crate::update::package_manager_update_notice(&exe_dir),
+                    is_error: false,
+                };
+            }
+            Err(err) => {
+                state.popup = Popup::Notice {
+                    title: "Update Failed".into(),
+                    message: err.to_string(),
+                    is_error: true,
+                };
+            }
+        },
     }
     Ok(())
 }
