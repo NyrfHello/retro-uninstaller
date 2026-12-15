@@ -6,6 +6,7 @@ use crate::process::RunningProcess;
 use crate::scanner::references::ConfigReference;
 use crate::trash::TrashItem;
 use crate::ui::tui::scanner_bg::AppFootprint;
+use crate::update::UpdateInfo;
 
 use super::types::{HealthEntry, ItemInfo};
 
@@ -110,6 +111,11 @@ pub enum Popup {
     Settings {
         cursor: usize,
     },
+    UpdateAvailable {
+        info: UpdateInfo,
+        select_yes: bool,
+        note: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -183,4 +189,7 @@ pub enum TuiEffect {
         confirm_prompt: bool,
     },
     SpawnShell(PathBuf),
+    DismissUpdate,
+    OpenChangelog,
+    ExecuteSelfUpdate(UpdateInfo),
 }

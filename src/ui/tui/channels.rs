@@ -16,6 +16,7 @@ use crate::ui::tui::scanner_bg::{
     AppsScanMessage, HealthScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan,
 };
 use crate::ui::tui::terminal::TerminalGuard;
+use crate::update::{UpdateInfo, spawn_update_check};
 
 pub(super) struct TuiChannels {
     pub(super) fs_cancel: Arc<AtomicBool>,
@@ -27,6 +28,7 @@ pub(super) struct TuiChannels {
     pub(super) action_cancel: Arc<AtomicBool>,
     pub(super) action_rx: Option<Receiver<ActionMessage>>,
     pub(super) bg_rxs: Vec<Receiver<BgLoadMessage>>,
+    pub(super) update_rx: Option<Receiver<Option<UpdateInfo>>>,
     pub(super) latest_prep_req_id: u64,
     pub(super) pending_app: Option<String>,
 }
@@ -69,6 +71,7 @@ impl TuiChannels {
             action_cancel: Arc::new(AtomicBool::new(false)),
             action_rx: None,
             bg_rxs: Vec::new(),
+            update_rx: spawn_update_check(paths.clone()),
             latest_prep_req_id: 0,
             pending_app: initial_app_filter,
         }
@@ -99,7 +102,39 @@ impl TuiChannels {
         needs_redraw |= self.poll_health_scan(state);
         needs_redraw |= self.poll_bg_loads(state);
         needs_redraw |= self.poll_actions(term, state, paths, guard)?;
+        needs_redraw |= self.poll_update_check(state);
         Ok(needs_redraw)
+    }
+
+    fn poll_update_check(&mut self, state: &mut TuiState) -> bool {
+        let mut needs_redraw = false;
+        if let Some(ref rx) = self.update_rx {
+            match rx.try_recv() {
+                Ok(Some(info)) => {
+                    state.pending_update = Some(info);
+                    self.update_rx = None;
+                    needs_redraw = true;
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if state.pending_update.is_some()
+            && matches!(state.popup, Popup::None)
+            && !state.action_running
+            && !state.filter_active
+            && let Some(info) = state.pending_update.take()
+        {
+            state.popup = Popup::UpdateAvailable {
+                info,
+                select_yes: false,
+                note: None,
+            };
+            needs_redraw = true;
+        }
+        needs_redraw
     }
 
     fn poll_fs_scan(&mut self, state: &mut TuiState) -> bool {
@@ -471,5 +506,62 @@ impl TuiChannels {
             }
         }
         Ok(needs_redraw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn poll_update_check_queues_while_busy_and_opens_when_idle() {
+        let dir = TempDir::new().unwrap();
+        let paths = SystemPaths::from_root(dir.path());
+        let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths);
+        let (tx, rx) = mpsc::channel();
+        let mut ch = TuiChannels {
+            fs_cancel: Arc::new(AtomicBool::new(false)),
+            fs_rx: None,
+            apps_cancel: Arc::new(AtomicBool::new(false)),
+            apps_rx: None,
+            health_cancel: Arc::new(AtomicBool::new(false)),
+            health_rx: None,
+            action_cancel: Arc::new(AtomicBool::new(false)),
+            action_rx: None,
+            bg_rxs: Vec::new(),
+            update_rx: Some(rx),
+            latest_prep_req_id: 0,
+            pending_app: None,
+        };
+
+        let info = UpdateInfo {
+            new_version: "0.9.0".into(),
+            installed_version: "0.2.23".into(),
+            download_url: "https://example.invalid/smfl-linux-x86_64.tar.gz".into(),
+            asset_size_bytes: Some(1_048_576),
+            sha256_url: None,
+        };
+        tx.send(Some(info.clone())).unwrap();
+
+        // Queues behind an open popup instead of clobbering it
+        st.popup = Popup::Help;
+        assert!(ch.poll_update_check(&mut st));
+        assert_eq!(st.pending_update.as_ref(), Some(&info));
+        assert!(matches!(st.popup, Popup::Help));
+        assert!(ch.update_rx.is_none());
+
+        // Opens automatically once UI is idle
+        st.popup = Popup::None;
+        assert!(ch.poll_update_check(&mut st));
+        assert!(st.pending_update.is_none());
+        assert!(matches!(
+            st.popup,
+            Popup::UpdateAvailable {
+                select_yes: false,
+                ..
+            }
+        ));
     }
 }

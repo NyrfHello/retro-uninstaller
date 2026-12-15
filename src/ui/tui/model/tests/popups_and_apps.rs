@@ -394,3 +394,91 @@ fn esc_and_h_from_apps_and_inspected_artifact_stay_or_return_to_apps() {
     assert_eq!(st2.scan_root, orig_root);
     assert!(st2.fs_tree.as_ref().is_some_and(|t| t.path == orig_root));
 }
+
+#[test]
+fn update_available_modal_handles_navigation_changelog_cooldown_and_confirm() {
+    use crate::update::UpdateInfo;
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths);
+    st.apps_scanning = false;
+
+    let info = UpdateInfo {
+        new_version: "0.9.0".into(),
+        installed_version: "0.2.23".into(),
+        download_url: "https://example.invalid/smfl-linux-x86_64.tar.gz".into(),
+        asset_size_bytes: Some(1_468_006),
+        sha256_url: None,
+    };
+
+    st.popup = Popup::UpdateAvailable {
+        info: info.clone(),
+        select_yes: false,
+        note: None,
+    };
+
+    // c emits OpenChangelog while keeping modal open
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Char('c')), &guard),
+        TuiEffect::OpenChangelog
+    ));
+    assert!(matches!(st.popup, Popup::UpdateAvailable { .. }));
+
+    // Toggle between [ Later ] and [ Yes ] with Left/Right/h/l/Tab
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Left), &guard),
+        TuiEffect::None
+    ));
+    assert!(matches!(
+        st.popup,
+        Popup::UpdateAvailable {
+            select_yes: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Tab), &guard),
+        TuiEffect::None
+    ));
+    assert!(matches!(
+        st.popup,
+        Popup::UpdateAvailable {
+            select_yes: false,
+            ..
+        }
+    ));
+
+    // Confirming [ Later ] closes modal and emits DismissUpdate
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Enter), &guard),
+        TuiEffect::DismissUpdate
+    ));
+    assert!(matches!(st.popup, Popup::None));
+
+    // Esc closes modal and emits DismissUpdate
+    st.popup = Popup::UpdateAvailable {
+        info: info.clone(),
+        select_yes: true,
+        note: None,
+    };
+    assert!(matches!(
+        st.handle_key(key(KeyCode::Esc), &guard),
+        TuiEffect::DismissUpdate
+    ));
+    assert!(matches!(st.popup, Popup::None));
+
+    // Selecting [ Yes ] and pressing Enter emits ExecuteSelfUpdate
+    st.popup = Popup::UpdateAvailable {
+        info: info.clone(),
+        select_yes: false,
+        note: None,
+    };
+    st.handle_key(key(KeyCode::Char('h')), &guard);
+    match st.handle_key(key(KeyCode::Enter), &guard) {
+        TuiEffect::ExecuteSelfUpdate(picked) => assert_eq!(picked, info),
+        other => panic!("expected ExecuteSelfUpdate, got {other:?}"),
+    }
+    assert!(matches!(st.popup, Popup::None));
+}

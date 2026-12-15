@@ -4,11 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::backup::BackupSummary;
 use crate::disktree::size::{format_bytes, format_unix_timestamp};
 use crate::ui::tui::model::{HealthEntry, HealthKind, TuiState};
+use crate::update::UpdateInfo;
 
 use super::super::TuiTheme;
 use super::{render_confirm_popup, wrapped_popup_rect};
@@ -272,5 +273,89 @@ pub(super) fn draw_confirm_health_clean(
         scroll,
         confirm_yes,
         " [ Yes (clean) ] ",
+    );
+}
+
+pub(super) fn draw_update_popup(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &TuiTheme,
+    is_plain: bool,
+    info: &UpdateInfo,
+    select_yes: bool,
+    note: Option<&str>,
+) {
+    let ver_line = format!(
+        "  smfl v{} is out (installed: v{})  ",
+        info.new_version, info.installed_version
+    );
+    let size_line = format!("  Update size: {}", info.size_label());
+    let changelog_line = "  Press [c] to view changelog";
+    let footer_hint = " ←/→ select · Enter confirm · Esc later ";
+
+    let yes_style = if select_yes {
+        theme.selected_style(is_plain)
+    } else {
+        Style::default().fg(theme.accent)
+    };
+    let later_style = if !select_yes {
+        theme.selected_style(is_plain)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+
+    let (pad_left, pad_mid) = if area.width < 40 {
+        (" ", "  ")
+    } else {
+        ("         ", "       ")
+    };
+
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(ver_line.clone()),
+        Line::from(size_line.clone()),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw(pad_left),
+            Span::styled(" [ Yes ] ", yes_style),
+            Span::raw(pad_mid),
+            Span::styled(" [ Later ] ", later_style),
+        ]),
+        Line::from(""),
+        Line::styled(changelog_line, Style::default().fg(theme.dim)),
+    ];
+    if let Some(msg) = note {
+        lines.push(Line::styled(
+            format!("  {msg}"),
+            Style::default().fg(theme.warn),
+        ));
+    }
+
+    let content_w = [
+        ver_line.chars().count(),
+        size_line.chars().count() + 2,
+        changelog_line.chars().count() + 2,
+        footer_hint.chars().count() + 2,
+        note.map_or(0, |m| m.chars().count() + 4),
+        44,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(46);
+    let popup_w = (content_w + 2).min(usize::from(area.width)) as u16;
+    let rect = wrapped_popup_rect(popup_w, &lines, 9, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(" Update Available ")
+        .title_bottom(footer_hint)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .style(Style::default().fg(theme.fg)),
+        rect,
     );
 }
