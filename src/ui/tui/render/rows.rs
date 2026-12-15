@@ -47,7 +47,7 @@ pub(super) fn draw_rows_list(
         })
         .max()
         .unwrap_or(14)
-        .clamp(14, 28);
+        .clamp(14, 36);
 
     let items: Vec<ListItem<'_>> = if rows.is_empty() {
         vec![ListItem::new(Line::styled(
@@ -323,7 +323,18 @@ fn format_row<'a>(
             let mark = if *marked { "*" } else { " " };
             let date_col = format_unix_timestamp(summary.created_unix_secs);
             let size_col = format!("{:>9}", format_bytes(summary.archive_size_bytes));
-            let entries_col = format!("{:>4} path(s)", summary.entry_count);
+            let is_corrupt = summary.inspect_error.is_some();
+            let entries_col = if is_corrupt {
+                " [CORRUPT] ".to_string()
+            } else {
+                format!("{:>4} path(s)", summary.entry_count)
+            };
+            let entries_color = if is_corrupt { theme.danger } else { theme.warn };
+            let target_color = if is_corrupt {
+                theme.danger
+            } else {
+                theme.accent
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{mark} "),
@@ -331,11 +342,14 @@ fn format_row<'a>(
                 ),
                 Span::styled(format!("{date_col}  "), Style::default().fg(theme.dim)),
                 Span::styled(format!("{size_col}  "), Style::default().fg(theme.fg)),
-                Span::styled(format!("{entries_col}  "), Style::default().fg(theme.warn)),
+                Span::styled(
+                    format!("{entries_col}  "),
+                    Style::default().fg(entries_color),
+                ),
                 Span::styled(
                     summary.target.clone(),
                     Style::default()
-                        .fg(theme.accent)
+                        .fg(target_color)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(

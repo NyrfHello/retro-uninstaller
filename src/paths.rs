@@ -45,9 +45,52 @@ impl SystemPaths {
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
 
-        let custom_config_file = get_env("SMFL_CONFIG")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let custom_config_file = match get_env("SMFL_CONFIG").filter(|v| !v.is_empty()) {
+            Some(raw_os) => {
+                let raw_lossy = raw_os.to_string_lossy();
+                if raw_lossy.trim().is_empty() || raw_lossy.contains('\0') {
+                    return Err(SmflError::Environment(
+                        "SMFL_CONFIG cannot be empty or contain NUL".into(),
+                    ));
+                }
+                let expanded = if let Some(s) = raw_os.to_str() {
+                    if s == "~" {
+                        return Err(SmflError::Environment(
+                            "SMFL_CONFIG must point to a config file, not '~'".into(),
+                        ));
+                    } else if let Some(rest) = s.strip_prefix("~/") {
+                        home.join(rest)
+                    } else {
+                        PathBuf::from(s)
+                    }
+                } else {
+                    PathBuf::from(raw_os)
+                };
+                if !expanded.is_absolute()
+                    || expanded
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(SmflError::Environment(format!(
+                        "SMFL_CONFIG must be an absolute path without '..': {}",
+                        expanded.display()
+                    )));
+                }
+                let norm = crate::safety::normalize_lexical(&expanded).ok_or_else(|| {
+                    SmflError::Environment(format!(
+                        "invalid SMFL_CONFIG path: {}",
+                        expanded.display()
+                    ))
+                })?;
+                if norm == home {
+                    return Err(SmflError::Environment(
+                        "SMFL_CONFIG must point to a config file, not HOME".into(),
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
 
         Ok(Self {
             config_dir: xdg_or("XDG_CONFIG_HOME", ".config"),
@@ -198,5 +241,23 @@ mod tests {
         let paths = SystemPaths::from_lookup(|k| env.get(k).map(OsString::from)).unwrap();
         assert_eq!(paths.config_dir, PathBuf::from("/tmp/h/.config"));
         assert_eq!(paths.data_dir, PathBuf::from("/tmp/h/.local/share"));
+    }
+
+    #[test]
+    fn from_lookup_expands_and_validates_smfl_config() {
+        let env_tilde = HashMap::from([("HOME", "/tmp/h"), ("SMFL_CONFIG", "~/custom/smfl.toml")]);
+        let paths = SystemPaths::from_lookup(|k| env_tilde.get(k).map(OsString::from)).unwrap();
+        assert_eq!(
+            paths.custom_config_file,
+            Some(PathBuf::from("/tmp/h/custom/smfl.toml"))
+        );
+
+        for bad in ["rel/config.toml", "~", "~/../etc/passwd", "   "] {
+            let env_bad = HashMap::from([("HOME", "/tmp/h"), ("SMFL_CONFIG", bad)]);
+            assert!(
+                SystemPaths::from_lookup(|k| env_bad.get(k).map(OsString::from)).is_err(),
+                "expected SMFL_CONFIG='{bad}' to be rejected"
+            );
+        }
     }
 }

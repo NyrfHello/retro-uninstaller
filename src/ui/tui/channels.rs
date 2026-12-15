@@ -11,7 +11,7 @@ use crate::safety::SafetyGuard;
 use crate::ui::tui::actions::{
     ActionMessage, BgLoadMessage, handle_action_outcome, trigger_fs_rescan,
 };
-use crate::ui::tui::model::{Popup, TuiState, ViewTab};
+use crate::ui::tui::model::{Popup, ToolScreen, TuiState, ViewTab};
 use crate::ui::tui::scanner_bg::{
     AppsScanMessage, HealthScanMessage, ScanMessage, spawn_apps_scan, spawn_fs_scan,
 };
@@ -27,6 +27,7 @@ pub(super) struct TuiChannels {
     pub(super) action_cancel: Arc<AtomicBool>,
     pub(super) action_rx: Option<Receiver<ActionMessage>>,
     pub(super) bg_rxs: Vec<Receiver<BgLoadMessage>>,
+    pub(super) latest_prep_req_id: u64,
     pub(super) pending_app: Option<String>,
 }
 
@@ -68,8 +69,14 @@ impl TuiChannels {
             action_cancel: Arc::new(AtomicBool::new(false)),
             action_rx: None,
             bg_rxs: Vec::new(),
+            latest_prep_req_id: 0,
             pending_app: initial_app_filter,
         }
+    }
+
+    pub(super) fn next_prep_req_id(&mut self) -> u64 {
+        self.latest_prep_req_id = self.latest_prep_req_id.wrapping_add(1);
+        self.latest_prep_req_id
     }
 
     pub(super) fn cancel_all(&self) {
@@ -105,6 +112,7 @@ impl TuiChannels {
                     ScanMessage::Progress(p) => state.fs_progress = p,
                     ScanMessage::Finished(tree) => {
                         state.set_fs_tree(tree);
+                        state.clear_path_kind_cache();
                         state.fs_scanning = false;
                         if let Some(target) = state.pending_fs_target.take() {
                             state.navigate_to_closest_fs_path(&target);
@@ -152,6 +160,7 @@ impl TuiChannels {
                     AppsScanMessage::Progress(p) => state.apps_progress = p,
                     AppsScanMessage::Finished(apps) => {
                         state.apps = apps;
+                        state.clear_path_kind_cache();
                         state.apps_scanning = false;
                         state.apps_loaded = true;
                         state.refresh_path_mtimes();
@@ -241,6 +250,9 @@ impl TuiChannels {
                             }
                         }
                         BgLoadMessage::TrashLoaded(Err(err)) => {
+                            if state.status_msg == "Loading Trash..." {
+                                state.status_msg.clear();
+                            }
                             state.popup = Popup::Notice {
                                 title: "Trash Read Error".into(),
                                 message: err,
@@ -262,6 +274,9 @@ impl TuiChannels {
                             }
                         }
                         BgLoadMessage::BackupsLoaded(Err(err)) => {
+                            if state.status_msg == "Loading rollback backups..." {
+                                state.status_msg.clear();
+                            }
                             state.popup = Popup::Notice {
                                 title: "Backup List Error".into(),
                                 message: err,
@@ -284,11 +299,112 @@ impl TuiChannels {
                         BgLoadMessage::BackupInspected {
                             entries: Err(err), ..
                         } => {
+                            if state.status_msg == "Inspecting backup archive..." {
+                                state.status_msg.clear();
+                            }
                             state.popup = Popup::Notice {
                                 title: "Backup Inspect Failed".into(),
                                 message: err,
                                 is_error: true,
                             };
+                        }
+                        BgLoadMessage::RestorePrepared {
+                            req_id,
+                            summary,
+                            collisions,
+                        } => {
+                            if req_id != self.latest_prep_req_id {
+                                continue;
+                            }
+                            if state.status_msg.starts_with("Inspecting restore paths in ") {
+                                state.status_msg.clear();
+                            }
+                            if matches!(state.popup, Popup::None)
+                                && state.active_screen == Some(ToolScreen::Restore)
+                            {
+                                match collisions {
+                                    Ok(cols) => state.open_confirm_restore(summary, cols),
+                                    Err(err) => {
+                                        state.popup = Popup::Notice {
+                                            title: "Backup Archive Error".into(),
+                                            message: format!(
+                                                "Cannot inspect {}: {err}",
+                                                summary.file_name
+                                            ),
+                                            is_error: true,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        BgLoadMessage::PathOwnerLoaded {
+                            target_path,
+                            owners,
+                        } => {
+                            if state.status_msg == "Inspecting package owner..." {
+                                state.status_msg.clear();
+                            }
+                            let expected = state.paths.display_path(&target_path);
+                            if let Popup::Info(ref mut info) = state.popup
+                                && info.path == expected
+                                && let Some(ref mut relations) = info.relations
+                            {
+                                relations.owners = owners;
+                            }
+                        }
+                        BgLoadMessage::PurgePrepared {
+                            req_id,
+                            app_name,
+                            procs,
+                            required_by,
+                            removal_preview,
+                            references,
+                        } => {
+                            if req_id != self.latest_prep_req_id {
+                                continue;
+                            }
+                            if state.status_msg.starts_with("Preparing purge") {
+                                state.status_msg.clear();
+                            }
+                            if matches!(state.popup, Popup::None)
+                                && state.active_screen.is_none()
+                                && state.active_tab == ViewTab::Apps
+                            {
+                                state.open_confirm_purge_app_with_preflight(
+                                    &app_name,
+                                    procs,
+                                    required_by,
+                                    removal_preview,
+                                    references,
+                                );
+                            }
+                        }
+                        BgLoadMessage::BatchPurgePrepared {
+                            req_id,
+                            app_names,
+                            procs,
+                            required_by,
+                            removal_preview,
+                            references,
+                        } => {
+                            if req_id != self.latest_prep_req_id {
+                                continue;
+                            }
+                            if state.status_msg.starts_with("Preparing purge") {
+                                state.status_msg.clear();
+                            }
+                            if matches!(state.popup, Popup::None)
+                                && state.active_screen.is_none()
+                                && state.active_tab == ViewTab::Apps
+                            {
+                                state.open_confirm_purge_batch_with_preflight(
+                                    &app_names,
+                                    procs,
+                                    required_by,
+                                    removal_preview,
+                                    references,
+                                );
+                            }
                         }
                     }
                 }
@@ -328,6 +444,7 @@ impl TuiChannels {
                     }
                     ActionMessage::Done(outcome) => {
                         state.action_running = false;
+                        state.action_quit_warned = false;
                         finished_outcomes.push(*outcome);
                     }
                 }

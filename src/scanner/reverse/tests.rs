@@ -221,4 +221,20 @@ fn scans_desktop_systemd_and_dotfiles_for_paths_and_user_binaries() {
     assert!(!rendered.contains('\x1b'));
     assert!(!rendered.contains('\r'));
     assert!(rendered.contains("echo red"));
+
+    // Multiline backslash-continued ExecStart= in systemd unit matches reverse reference scan
+    std::fs::write(
+        systemd_dir.join("cont-ref.service"),
+        format!(
+            "[Service]\nExecStart=/usr/bin/env \\\n  FOO=1 \\\n  {}\n",
+            bin_file.display()
+        ),
+    )
+    .unwrap();
+    let cont_hits = scan_path_references(&bin_file, &paths);
+    assert!(
+        cont_hits
+            .iter()
+            .any(|r| r.origin.ends_with("cont-ref.service"))
+    );
 }

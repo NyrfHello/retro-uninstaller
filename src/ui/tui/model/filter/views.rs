@@ -24,10 +24,18 @@ impl ParsedFilter {
                     .artifacts
                     .iter()
                     .any(|a| a.category == ArtifactCategory::Cache),
-                TypeFilter::Manager(mgr) => app
-                    .manager
-                    .split(',')
-                    .any(|m| m.trim().eq_ignore_ascii_case(mgr)),
+                TypeFilter::Manager(mgr) => {
+                    app.manager
+                        .split(',')
+                        .any(|m| m.trim().eq_ignore_ascii_case(mgr))
+                        || (mgr.eq_ignore_ascii_case("appimage")
+                            && app.packages.iter().any(|p| {
+                                p.standalone_paths.iter().any(|sp| {
+                                    sp.extension()
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+                                })
+                            }))
+                }
                 _ => false,
             };
             if !ok {
@@ -66,6 +74,7 @@ impl ParsedFilter {
         &self,
         art: &Artifact,
         fs_tree: Option<&FsNode>,
+        path_kind: impl Fn(&std::path::Path) -> super::super::PathKind,
         deep: bool,
     ) -> bool {
         if !self
@@ -79,8 +88,9 @@ impl ParsedFilter {
             let ok = match tf {
                 TypeFilter::Cache => art.category == ArtifactCategory::Cache,
                 TypeFilter::Category(cat) => art.category == *cat,
-                TypeFilter::Dir => art.path.is_dir(),
-                TypeFilter::File => art.path.is_file(),
+                TypeFilter::Dir => path_kind(&art.path) == super::super::PathKind::Dir,
+                TypeFilter::File => path_kind(&art.path) == super::super::PathKind::File,
+                TypeFilter::Symlink => path_kind(&art.path) == super::super::PathKind::Symlink,
                 _ => false,
             };
             if !ok {

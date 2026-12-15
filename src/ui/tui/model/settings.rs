@@ -104,9 +104,12 @@ impl TuiState {
             SettingItem::DeepScan => {
                 self.deep_scan = !self.deep_scan;
                 self.apps_loaded = false;
-                if self.active_tab == ViewTab::Apps && !self.apps_scanning {
+                if self.active_tab == ViewTab::Apps {
                     self.apps_scanning = true;
                     TuiEffect::StartAppsScan
+                } else if self.apps_scanning {
+                    self.apps_scanning = false;
+                    TuiEffect::CancelAppsScan
                 } else {
                     TuiEffect::None
                 }

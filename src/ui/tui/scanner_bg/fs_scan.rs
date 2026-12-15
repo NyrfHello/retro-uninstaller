@@ -126,10 +126,12 @@ pub fn scan_fs_sync(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| root.display().to_string());
 
+    let error_abort = AtomicBool::new(false);
     let ctx = WalkCtx {
         scan_root: root,
         paths,
         cancel,
+        error_abort: &error_abort,
         #[cfg(unix)]
         seen_inodes: ShardedIdSet::new(),
         #[cfg(unix)]
@@ -169,7 +171,7 @@ pub fn scan_fs_sync(
                 let err_ref = &first_err;
                 scope.spawn(move || {
                     loop {
-                        if ctx_ref.cancel.load(Ordering::Relaxed) {
+                        if ctx_ref.is_cancelled() {
                             break;
                         }
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -187,6 +189,7 @@ pub fn scan_fs_sync(
                                 if err_slot.is_none() {
                                     *err_slot = Some(err);
                                 }
+                                ctx_ref.error_abort.store(true, Ordering::Relaxed);
                                 finished_ref.store(total_jobs, Ordering::Release);
                                 let _ = wake_tx.try_send(());
                                 break;
@@ -198,9 +201,7 @@ pub fn scan_fs_sync(
             }
             drop(wake_tx);
             let mut last_emit = Instant::now();
-            while finished_jobs.load(Ordering::Acquire) < total_jobs
-                && !ctx.cancel.load(Ordering::Relaxed)
-            {
+            while finished_jobs.load(Ordering::Acquire) < total_jobs && !ctx.is_cancelled() {
                 let wait_res = wake_rx.recv_timeout(std::time::Duration::from_millis(35));
                 if last_emit.elapsed().as_millis() >= 35 {
                     on_progress(ctx.snapshot());

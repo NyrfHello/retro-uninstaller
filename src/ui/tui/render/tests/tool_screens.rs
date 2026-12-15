@@ -83,6 +83,7 @@ fn renders_restore_screen_and_restore_prune_manifest_popups() {
         created_unix_secs: 1_700_000_000,
         entry_count: 3,
         archive_size_bytes: 8192,
+        inspect_error: None,
     };
     st.backups = vec![summary.clone()];
 

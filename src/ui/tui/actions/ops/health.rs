@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -7,13 +8,13 @@ use crate::error::Result;
 use crate::paths::SystemPaths;
 use crate::pkgmanager::{RealCommandRunner, all_managers, uninstall_via_manager};
 use crate::safety::SafetyGuard;
-use crate::scanner::{clean_broken_mimeapps_entries_for_paths, clean_broken_mimeapps_for_paths};
+use crate::scanner::{clean_broken_mimeapps_entries_for_file, clean_broken_mimeapps_for_file};
 use crate::ui::tui::TerminalGuard;
 use crate::ui::tui::model::{HealthEntry, HealthKind, SizeMode, TuiState};
 
 use super::super::worker::{
-    combine_remove_error, done_msg, measure_paths_unique, remove_targets_step, run_backup_step,
-    run_suspended, spawn_action_worker,
+    combine_remove_error, done_msg, measure_paths_unique, measure_reclaimed_bytes,
+    remove_targets_step, run_backup_step, run_suspended, spawn_action_worker,
 };
 use super::super::{ActionMessage, ActionOutcome};
 
@@ -26,7 +27,8 @@ pub(in crate::ui::tui::actions) fn execute_health_files_and_mimeapps_step(
     guard: &SafetyGuard,
 ) -> (Vec<String>, Vec<PathBuf>, String, Option<String>) {
     let mut fs_entries: Vec<(&HealthEntry, PathBuf)> = Vec::new();
-    let mut mime_entries: Vec<(&HealthEntry, usize)> = Vec::new();
+    let mut mime_by_path: BTreeMap<PathBuf, Vec<(&HealthEntry, usize)>> = BTreeMap::new();
+    let default_mime_path = paths.config_dir.join("mimeapps.list");
     for entry in entries {
         match &entry.kind {
             HealthKind::BrokenDesktop
@@ -38,7 +40,14 @@ pub(in crate::ui::tui::actions) fn execute_health_files_and_mimeapps_step(
                 }
             }
             HealthKind::BrokenMimeapp { line_number } => {
-                mime_entries.push((entry, *line_number));
+                let target_path = entry
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| default_mime_path.clone());
+                mime_by_path
+                    .entry(target_path)
+                    .or_default()
+                    .push((entry, *line_number));
             }
             HealthKind::ManagerOrphan { .. } => {}
         }
@@ -50,18 +59,19 @@ pub(in crate::ui::tui::actions) fn execute_health_files_and_mimeapps_step(
             return (Vec::new(), Vec::new(), String::new(), Some(err.to_string()));
         }
     }
-    let mime_path = paths.config_dir.join("mimeapps.list");
-    if !mime_entries.is_empty()
-        && let Err(err) = guard.check_restorable(&mime_path)
-    {
-        return (Vec::new(), Vec::new(), String::new(), Some(err.to_string()));
+    for mime_path in mime_by_path.keys() {
+        if let Err(err) = guard.check_restorable(mime_path) {
+            return (Vec::new(), Vec::new(), String::new(), Some(err.to_string()));
+        }
     }
 
     let mut backup_note = String::new();
-    if do_backup && (!fs_targets.is_empty() || !mime_entries.is_empty()) {
+    if do_backup && (!fs_targets.is_empty() || !mime_by_path.is_empty()) {
         let mut backup_targets = fs_targets.clone();
-        if !mime_entries.is_empty() && mime_path.exists() && !backup_targets.contains(&mime_path) {
-            backup_targets.push(mime_path.clone());
+        for mime_path in mime_by_path.keys() {
+            if mime_path.exists() && !backup_targets.contains(mime_path) {
+                backup_targets.push(mime_path.clone());
+            }
         }
         if !backup_targets.is_empty() {
             let _ = tx.send(ActionMessage::Progress {
@@ -96,48 +106,53 @@ pub(in crate::ui::tui::actions) fn execute_health_files_and_mimeapps_step(
         return (completed_ids, removed_paths, backup_note, Some(msg));
     }
 
-    if !mime_entries.is_empty() {
+    if !mime_by_path.is_empty() {
         let _ = tx.send(ActionMessage::Progress {
             title: "Health Cleanup".into(),
             detail: "Updating mimeapps.list handlers...".into(),
             done: fs_targets.len(),
             total: fs_targets.len() + 1,
         });
-        let mut keyed_entries: Vec<(String, Vec<String>)> = Vec::new();
-        let mut fallback_lines: Vec<usize> = Vec::new();
-        for (entry, line_num) in &mime_entries {
-            let needle = format!(":{line_num} (");
-            if let Some((_, rhs_wrapped)) = entry.label.split_once(&needle)
-                && let Some(preview) = rhs_wrapped.strip_suffix(')')
-                && let Some(parsed) =
-                    crate::scanner::references::parse_mime_entry_from_preview(preview)
-            {
-                keyed_entries.push(parsed);
+        for (mime_path, mime_entries) in &mime_by_path {
+            let mut keyed_entries: Vec<(String, Vec<String>)> = Vec::new();
+            let mut fallback_lines: Vec<usize> = Vec::new();
+            for (entry, line_num) in mime_entries {
+                let needle = format!(":{line_num} (");
+                if let Some((_, rhs_wrapped)) = entry.label.split_once(&needle)
+                    && let Some(preview) = rhs_wrapped.strip_suffix(')')
+                    && let Some(parsed) =
+                        crate::scanner::references::parse_mime_entry_from_preview(preview)
+                {
+                    keyed_entries.push(parsed);
+                } else {
+                    fallback_lines.push(*line_num);
+                }
+            }
+            let keyed_res = if !keyed_entries.is_empty() {
+                clean_broken_mimeapps_entries_for_file(mime_path, paths, &keyed_entries, guard)
             } else {
-                fallback_lines.push(*line_num);
-            }
-        }
-        let keyed_res = if !keyed_entries.is_empty() {
-            clean_broken_mimeapps_entries_for_paths(paths, &keyed_entries, guard)
-        } else {
-            Ok(0)
-        };
-        let fallback_res = if !fallback_lines.is_empty() {
-            clean_broken_mimeapps_for_paths(paths, &fallback_lines, guard)
-        } else {
-            Ok(0)
-        };
-        match keyed_res.and_then(|a| fallback_res.map(|b| a + b)) {
-            Ok(_) => {
-                completed_ids.extend(mime_entries.iter().map(|(e, _)| e.id.clone()));
-            }
-            Err(err) => {
-                return (
-                    completed_ids,
-                    removed_paths,
-                    backup_note,
-                    Some(format!("Failed updating mimeapps.list: {err}")),
-                );
+                Ok(0)
+            };
+            let fallback_res = if !fallback_lines.is_empty() {
+                clean_broken_mimeapps_for_file(mime_path, paths, &fallback_lines, guard)
+            } else {
+                Ok(0)
+            };
+            match keyed_res.and_then(|a| fallback_res.map(|b| a + b)) {
+                Ok(_) => {
+                    completed_ids.extend(mime_entries.iter().map(|(e, _)| e.id.clone()));
+                }
+                Err(err) => {
+                    return (
+                        completed_ids,
+                        removed_paths,
+                        backup_note,
+                        Some(format!(
+                            "Failed updating {}: {err}",
+                            paths.display_path(mime_path)
+                        )),
+                    );
+                }
             }
         }
     }
@@ -201,9 +216,10 @@ pub(in crate::ui::tui::actions) fn execute_health_clean_outcome_with_errors(
     let touched_mime = entries
         .iter()
         .any(|e| matches!(e.kind, HealthKind::BrokenMimeapp { .. }));
-    let fs_reclaimed = measure_paths_unique(&file_targets, size_mode);
+    let pre_fs = measure_paths_unique(&file_targets, size_mode);
     let (file_ids, deleted_paths, backup_note, err_opt) =
         execute_health_files_and_mimeapps_step(tx, cancel, entries, do_backup, paths, guard);
+    let fs_reclaimed = measure_reclaimed_bytes(pre_fs, &file_targets, &deleted_paths, size_mode);
     completed_ids.extend(file_ids);
     if let Some(err) = err_opt {
         pkg_errors.push(err);

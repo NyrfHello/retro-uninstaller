@@ -1,14 +1,17 @@
 use super::super::super::{initial_fs_scan_root, should_break_drain, should_process_key};
 use super::super::ops::{
-    execute_empty_trash_step, execute_trash_delete_step, execute_trash_restore_step,
-    execute_trash_targets_step,
+    execute_empty_trash_step, execute_trash_delete_items, execute_trash_restore_items,
+    execute_trash_targets_items,
 };
 use super::super::purge::collect_purge_paths;
-use super::super::worker::{remove_targets_step, run_backup_step};
+use super::super::worker::{
+    measure_paths_unique, measure_reclaimed_bytes, remove_targets_step, run_backup_step,
+};
 use super::super::*;
 use crate::config::Config;
 use crate::paths::SystemPaths;
 use crate::safety::SafetyGuard;
+use crate::ui::tui::model::SizeMode;
 use crate::ui::tui::model::{Popup, TuiState, ViewTab};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::PathBuf;
@@ -202,7 +205,7 @@ fn trash_action_steps_move_restore_delete_and_empty_safely() {
 
     let (tx, _rx) = mpsc::channel();
     let cancel = AtomicBool::new(false);
-    let (moved, err) = execute_trash_targets_step(
+    let (moved, err) = execute_trash_targets_items(
         &tx,
         &cancel,
         &[target_a.clone(), target_b.clone()],
@@ -221,21 +224,120 @@ fn trash_action_steps_move_restore_delete_and_empty_safely() {
         .find(|i| i.original_path == target_a)
         .unwrap()
         .clone();
-    let (restored, err_r) =
-        execute_trash_restore_step(&tx, &cancel, std::slice::from_ref(&item_a), &paths, &guard);
+    let (restored, restored_ids, err_r) =
+        execute_trash_restore_items(&tx, &cancel, std::slice::from_ref(&item_a), &paths, &guard);
     assert!(err_r.is_none());
     assert_eq!(restored, vec![target_a.clone()]);
+    assert_eq!(restored_ids, vec![item_a.id.clone()]);
     assert!(target_a.exists());
 
     // Move target_a again so we have 2 items for delete + empty verification
     let item_a2 = crate::trash::move_to_trash(&target_a, &paths, &guard).unwrap();
-    let (del_cnt, err_d) = execute_trash_delete_step(&tx, &cancel, &[item_a2], &guard);
+    let (del_ids, err_d) = execute_trash_delete_items(&tx, &cancel, &[item_a2], &guard);
     assert!(err_d.is_none());
-    assert_eq!(del_cnt, 1);
+    assert_eq!(del_ids.len(), 1);
     assert_eq!(crate::trash::list_trash(&paths).unwrap().len(), 1);
 
     let (empty_cnt, _, err_e) = execute_empty_trash_step(&paths, &guard);
     assert!(err_e.is_none());
     assert_eq!(empty_cnt, 1);
     assert!(crate::trash::list_trash(&paths).unwrap().is_empty());
+}
+
+#[test]
+fn measure_reclaimed_bytes_excludes_failed_and_cancelled_targets_only() {
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let guard = SafetyGuard::new(&paths, &Config::default());
+    std::fs::create_dir_all(&paths.cache_dir).unwrap();
+
+    let kept = paths.cache_dir.join("kept.bin");
+    let gone = paths.cache_dir.join("gone.bin");
+    std::fs::write(&kept, vec![1u8; 400]).unwrap();
+    std::fs::write(&gone, vec![2u8; 1000]).unwrap();
+
+    let targets = vec![kept.clone(), gone.clone()];
+    let pre = measure_paths_unique(&targets, SizeMode::Apparent);
+    assert_eq!(pre, 1400);
+
+    // Nothing removed -> 0 bytes reclaimed regardless of pre size
+    assert_eq!(
+        measure_reclaimed_bytes(pre, &targets, &[], SizeMode::Apparent),
+        0
+    );
+
+    // Simulated partial removal (protected fails, gone succeeds, kept untouched) counts only gone bytes
+    let (tx, _rx) = mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let protected = PathBuf::from("/usr/bin/nonexistent-smfl-reclaim-test");
+    let mixed = vec![protected, gone.clone(), kept.clone()];
+    let pre_mixed = measure_paths_unique(&mixed, SizeMode::Apparent);
+    let step = remove_targets_step(
+        &tx,
+        &cancel,
+        "Cleanup",
+        &[mixed[0].clone(), gone.clone()],
+        &paths,
+        &guard,
+    );
+    assert_eq!(step.removed, vec![gone]);
+    assert_eq!(
+        measure_reclaimed_bytes(pre_mixed, &mixed, &step.removed, SizeMode::Apparent),
+        1000
+    );
+    assert!(kept.exists());
+
+    // Mixed native+standalone failed native uninstall keeps only standalone_paths
+    use super::super::purge::retain_only_standalone_paths;
+    use crate::pkgmanager::InstalledPackage;
+    use crate::scanner::{Artifact, ArtifactCategory};
+    use crate::ui::tui::scanner_bg::AppFootprint;
+
+    let standalone_bin = paths.home.join(".local/bin/mytool");
+    let native_cfg = paths.config_dir.join("mytool");
+    let mixed_app = AppFootprint {
+        name: "mytool".into(),
+        manager: "pacman,standalone".into(),
+        is_orphan: false,
+        packages: vec![
+            InstalledPackage {
+                manager: "pacman",
+                canonical_id: "mytool".into(),
+                display_name: "mytool".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec![],
+                standalone_paths: vec![],
+                installed_size_bytes: 1000,
+            },
+            InstalledPackage {
+                manager: "standalone",
+                canonical_id: "mytool".into(),
+                display_name: "mytool".into(),
+                extra_identifiers: vec![],
+                uninstall_cmd: vec![],
+                standalone_paths: vec![standalone_bin.clone()],
+                installed_size_bytes: 0,
+            },
+        ],
+        artifacts: vec![
+            Artifact {
+                category: ArtifactCategory::Config,
+                path: native_cfg.clone(),
+                size_bytes: 50,
+                reason: "cfg".into(),
+            },
+            Artifact {
+                category: ArtifactCategory::Binary,
+                path: standalone_bin.clone(),
+                size_bytes: 100,
+                reason: "bin".into(),
+            },
+        ],
+        pkg_bytes: 1000,
+        residual_bytes: 150,
+        total_bytes: 1150,
+    };
+    let mut paths_to_remove = vec![native_cfg, standalone_bin.clone()];
+    retain_only_standalone_paths(&mut paths_to_remove, &mixed_app);
+    assert_eq!(paths_to_remove, vec![standalone_bin]);
 }

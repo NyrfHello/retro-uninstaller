@@ -11,8 +11,9 @@ use crate::ui::tui::TerminalGuard;
 use crate::ui::tui::model::{Popup, TuiState};
 
 use super::super::worker::{
-    done_msg, measure_paths_unique, remove_targets_step, restored_overlaps_scan_root,
-    run_backup_step, run_suspended, spawn_action_worker, validate_targets_deletable,
+    done_msg, measure_paths_unique, measure_reclaimed_bytes, remove_targets_step,
+    restored_overlaps_scan_root, run_backup_step, run_suspended, spawn_action_worker,
+    validate_targets_deletable,
 };
 use super::super::{ActionMessage, ActionOutcome};
 
@@ -88,11 +89,8 @@ pub(in crate::ui::tui) fn start_delete_action(
             }
             let step =
                 remove_targets_step(&tx, &cancel, "Deleting Files", &targets, &paths_c, &guard_c);
-            let reclaimed_actual = if step.perm_denied.is_empty() {
-                reclaimed
-            } else {
-                reclaimed.saturating_sub(measure_paths_unique(&step.perm_denied, size_mode))
-            };
+            let reclaimed_actual =
+                measure_reclaimed_bytes(reclaimed, &targets, &step.removed, size_mode);
             let _ = tx.send(done_msg(ActionOutcome::Delete {
                 removed: step.removed,
                 perm_denied: step.perm_denied,

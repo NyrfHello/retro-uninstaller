@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::disktree::{is_preserved_toolchain_cache, is_user_cache_dir};
 use crate::paths::SystemPaths;
@@ -9,6 +9,37 @@ use crate::ui::tui::scanner_bg::FsNode;
 use super::super::{DisplayRow, Popup, SizeMode, ToolScreen, TuiEffect, TuiState, ViewTab};
 
 impl TuiState {
+    /// Validates every marked path against the safety rule, deduplicates nested children
+    /// covered by a marked ancestor, and sums top-level sizes once.
+    pub(in crate::ui::tui::model) fn collect_validated_marked_targets<F>(
+        &mut self,
+        check: F,
+    ) -> Option<(Vec<PathBuf>, u64)>
+    where
+        F: Fn(&Path) -> std::result::Result<(), String>,
+    {
+        for p in &self.marked {
+            if let Err(msg) = check(p) {
+                self.popup = Popup::Notice {
+                    title: "Safety Guardrail Blocked".into(),
+                    message: msg,
+                    is_error: true,
+                };
+                return None;
+            }
+        }
+        let mut targets: Vec<PathBuf> = Vec::new();
+        let mut total_bytes = 0u64;
+        for p in &self.marked {
+            if targets.iter().any(|anc| p != anc && p.starts_with(anc)) {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(self.size_for_path(p));
+            targets.push(p.clone());
+        }
+        Some((targets, total_bytes))
+    }
+
     pub(in crate::ui::tui::model) fn prepare_delete(
         &mut self,
         rows: &[DisplayRow],
@@ -31,27 +62,17 @@ impl TuiState {
         }
 
         if !self.marked.is_empty() {
-            let mut targets = Vec::new();
-            let mut total_bytes = 0u64;
-            for p in &self.marked {
-                if let Err(err) = guard.check_deletable(p) {
-                    self.popup = Popup::Notice {
-                        title: "Safety Guardrail Blocked".into(),
-                        message: err.to_string(),
-                        is_error: true,
-                    };
-                    return TuiEffect::None;
-                }
-                total_bytes = total_bytes.saturating_add(self.size_for_path(p));
-                targets.push(p.clone());
+            if let Some((targets, total_bytes)) = self.collect_validated_marked_targets(|p| {
+                guard.check_deletable(p).map_err(|e| e.to_string())
+            }) {
+                self.popup = Popup::ConfirmDelete {
+                    title: format!("{} marked item(s)", targets.len()),
+                    targets,
+                    total_bytes,
+                    confirm_yes: false,
+                    scroll: 0,
+                };
             }
-            self.popup = Popup::ConfirmDelete {
-                title: format!("{} marked item(s)", targets.len()),
-                targets,
-                total_bytes,
-                confirm_yes: false,
-                scroll: 0,
-            };
             return TuiEffect::None;
         }
 
@@ -134,6 +155,7 @@ impl TuiState {
                 {
                     for art in &app.artifacts {
                         if art.category == ArtifactCategory::Cache
+                            && !is_preserved_toolchain_cache(&art.path, &self.paths)
                             && guard.check_deletable(&art.path).is_ok()
                         {
                             caches.push(art.path.clone());

@@ -157,6 +157,7 @@ fn restore_screen_lists_backups_inspects_restores_deletes_and_prunes() {
             created_unix_secs: 600 - i * 50,
             entry_count: (i as usize) + 1,
             archive_size_bytes: 1024 * (i + 1),
+            inspect_error: None,
         })
         .collect();
 
@@ -171,8 +172,12 @@ fn restore_screen_lists_backups_inspects_restores_deletes_and_prunes() {
     let eff_i = st.handle_key(key(KeyCode::Char('i')), &guard);
     assert!(matches!(eff_i, TuiEffect::InspectBackupArchive(_)));
 
-    // Enter opens ConfirmRestore, Space / 'r' toggle remove_after_restore, 'y' emits ExecuteRestoreBackup
-    st.handle_key(key(KeyCode::Enter), &guard);
+    // Enter emits PrepareRestoreBackup, open_confirm_restore opens ConfirmRestore, Space / 'r' toggle remove_after_restore, 'y' emits ExecuteRestoreBackup
+    let eff_prep = st.handle_key(key(KeyCode::Enter), &guard);
+    match eff_prep {
+        TuiEffect::PrepareRestoreBackup(summary) => st.open_confirm_restore(summary, Vec::new()),
+        other => panic!("expected PrepareRestoreBackup, got {other:?}"),
+    }
     assert!(matches!(
         st.popup,
         Popup::ConfirmRestore {
@@ -284,6 +289,7 @@ fn health_screen_displays_all_categories_filters_marks_and_confirms_with_backup_
             size_bytes: 512,
             reason: "Orphan residual".into(),
         }],
+        failed_managers: Vec::new(),
     };
 
     st.apply_health_result(report);
@@ -363,4 +369,12 @@ fn final_review_tool_screen_guards_left_h_bksp_b_and_stays_isolated() {
     st.handle_key(key(KeyCode::Esc), &guard);
     assert_eq!(st.active_screen, None);
     assert_eq!(st.fs_trail, vec![root.join("sub")]);
+
+    let warn_report = crate::scanner::SystemHealthScan {
+        failed_managers: vec!["flatpak".into()],
+        ..Default::default()
+    };
+    st.apply_health_result(warn_report);
+    assert!(st.status_msg.contains("flatpak"));
+    assert!(st.status_msg.contains("skipped"));
 }

@@ -84,6 +84,9 @@ impl TuiState {
         if !Self::lookup_fs_chain(tree, &resolved, &mut chain) {
             return false;
         }
+        if !self.show_hidden && chain.iter().any(|n| n.is_hidden) {
+            self.show_hidden = true;
+        }
         let mut new_trail = Vec::with_capacity(chain.len());
         let mut new_history = Vec::with_capacity(chain.len());
         let mut parent = tree;

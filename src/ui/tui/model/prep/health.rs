@@ -11,7 +11,7 @@ use super::super::{
 impl TuiState {
     fn mime_health_entry(&self, r: ConfigReference) -> HealthEntry {
         HealthEntry {
-            id: format!("mime:{}", r.line_number),
+            id: format!("mime:{}:{}", r.path.display(), r.line_number),
             kind: HealthKind::BrokenMimeapp {
                 line_number: r.line_number,
             },
@@ -121,6 +121,14 @@ impl TuiState {
         let ids: BTreeSet<&str> = self.health_items.iter().map(|h| h.id.as_str()).collect();
         self.marked_health.retain(|id| ids.contains(id.as_str()));
         self.clamp_cursor();
+        if !report.failed_managers.is_empty() {
+            self.status_msg = format!(
+                "Warning: {} query failed; orphan/Flatpak checks skipped",
+                report.failed_managers.join(", ")
+            );
+        } else if self.status_msg == "Scanning system health..." {
+            self.status_msg.clear();
+        }
     }
 
     pub(in crate::ui::tui::model) fn filtered_health_items<'a>(

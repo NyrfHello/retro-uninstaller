@@ -132,18 +132,20 @@ pub fn ask_yes_no<R: BufRead, W: Write>(
     palette: &Palette,
 ) -> Result<bool> {
     let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
-    write!(writer, "{} {question} {hint}: ", palette.warn("[?]"))?;
-    writer.flush()?;
+    loop {
+        write!(writer, "{} {question} {hint}: ", palette.warn("[?]"))?;
+        writer.flush()?;
 
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Ok(false);
-    }
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Ok(true),
-        "n" | "no" => Ok(false),
-        "" => Ok(default_yes),
-        _ => Ok(false),
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(false);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            "" => return Ok(default_yes),
+            _ => writeln!(writer, "{} Enter 'y' or 'n'.", palette.warn("[!]"))?,
+        }
     }
 }
 
@@ -349,5 +351,15 @@ mod tests {
             ask_tree_action(&mut r, &mut w, false, 3, &p).unwrap(),
             TreeAction::Info(Some(1))
         );
+    }
+
+    #[test]
+    fn ask_yes_no_reprompts_on_invalid_input() {
+        let p = Palette::new(ThemeName::Plain);
+        let mut r = Cursor::new(b"maybe\ny\n".to_vec());
+        let mut w = Vec::new();
+        assert!(ask_yes_no(&mut r, &mut w, "Proceed?", false, &p).unwrap());
+        let out = String::from_utf8(w).unwrap();
+        assert!(out.contains("Enter 'y' or 'n'"));
     }
 }

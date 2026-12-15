@@ -7,8 +7,8 @@ use crate::paths::SystemPaths;
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
 use super::exec::{
-    binary_exists_in, extract_exec_cmd_and_args, extract_flatpak_run_app_id, extract_wrapper_cmds,
-    is_shell_binary,
+    binary_exists_in, extract_exec_cmd_and_args, extract_exec_cmd_args_and_chdir,
+    extract_flatpak_run_app_id, extract_wrapper_cmds, is_shell_binary,
 };
 use super::{DesktopMeta, parse_desktop_file};
 
@@ -28,31 +28,42 @@ pub(crate) struct DesktopIndex {
 impl DesktopIndex {
     pub(crate) fn build(paths: &SystemPaths, cancel: &AtomicBool) -> Self {
         let mut index = Self::default();
-        for (dir, reason) in [
+        for (dir, max_depth, reason) in [
             (
                 paths.data_dir.join("applications"),
+                4,
                 "Application .desktop entry",
             ),
             (
                 paths.config_dir.join("autostart"),
+                1,
                 "Autostart .desktop entry",
             ),
         ] {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            if !dir.is_dir() {
                 continue;
-            };
-            for entry in entries.flatten() {
+            }
+            for entry in WalkDir::new(&dir)
+                .max_depth(max_depth)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
                 if cancel.load(Ordering::Relaxed) {
                     return index;
+                }
+                let ft = entry.file_type();
+                if !ft.is_file() && !(ft.is_symlink() && entry.path().is_file()) {
+                    continue;
                 }
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                     continue;
                 }
                 let file_name = entry.file_name().to_string_lossy().into_owned();
-                let meta = parse_desktop_file(&path);
+                let meta = parse_desktop_file(path);
                 index.entries.push(IndexedDesktopEntry {
-                    path,
+                    path: path.to_path_buf(),
                     file_name,
                     meta,
                     reason,
@@ -160,78 +171,128 @@ fn match_desktop_entry(
     matched.then_some(())
 }
 
+fn check_desktop_cmd(
+    raw: &str,
+    work_dir: Option<&str>,
+    paths: &SystemPaths,
+    installed_ids: &BTreeSet<String>,
+    check_flatpak: bool,
+    path: &Path,
+    label: &str,
+    collector: &mut ScanCollector<'_>,
+) -> bool {
+    let Some((bin, args, env_chdir)) = extract_exec_cmd_args_and_chdir(raw) else {
+        return false;
+    };
+    let effective_wd = env_chdir.as_deref().or(work_dir);
+
+    let bin_base = Path::new(&bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&bin);
+
+    if bin_base == "flatpak"
+        && let Some(app_id) = extract_flatpak_run_app_id(&args)
+    {
+        if check_flatpak && !installed_ids.contains(&app_id.to_ascii_lowercase()) {
+            collector.push(
+                ArtifactCategory::Desktop,
+                path.to_path_buf(),
+                format!("Broken Flatpak .desktop {label} (app '{app_id}' not installed)"),
+            );
+            return true;
+        }
+        return false;
+    }
+
+    let is_shell_inline = is_shell_binary(&bin)
+        && args
+            .first()
+            .is_some_and(|f| f.starts_with('-') && f.contains('c'));
+    let wrapper_cmds = if is_shell_inline {
+        extract_wrapper_cmds(raw)
+    } else {
+        Vec::new()
+    };
+    if is_shell_inline && !wrapper_cmds.is_empty() {
+        for wrapped in &wrapper_cmds {
+            if !binary_exists_in(wrapped, effective_wd, paths) {
+                collector.push(
+                    ArtifactCategory::Desktop,
+                    path.to_path_buf(),
+                    format!("Broken .desktop {label} (missing '{wrapped}')"),
+                );
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if !binary_exists_in(&bin, effective_wd, paths) {
+        collector.push(
+            ArtifactCategory::Desktop,
+            path.to_path_buf(),
+            format!("Broken .desktop {label} (missing '{bin}')"),
+        );
+        return true;
+    }
+    false
+}
+
 pub(crate) fn scan_broken(
     paths: &SystemPaths,
     installed_ids: &BTreeSet<String>,
+    check_flatpak: bool,
     collector: &mut ScanCollector<'_>,
 ) {
-    for (dir, label) in [
-        (paths.data_dir.join("applications"), "launcher"),
-        (paths.config_dir.join("autostart"), "autostart entry"),
+    for (dir, max_depth, label) in [
+        (paths.data_dir.join("applications"), 4, "launcher"),
+        (paths.config_dir.join("autostart"), 1, "autostart entry"),
     ] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        if !dir.is_dir() {
             continue;
-        };
-        for entry in entries.flatten() {
+        }
+        for entry in WalkDir::new(&dir)
+            .max_depth(max_depth)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let ft = entry.file_type();
+            if !ft.is_file() && !(ft.is_symlink() && entry.path().is_file()) {
+                continue;
+            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
                 continue;
             }
-            let Some(meta) = parse_desktop_file(&path) else {
+            let Some(meta) = parse_desktop_file(path) else {
                 continue;
             };
-            let target = meta.try_exec.as_deref().or(meta.exec.as_deref());
-            let Some(raw) = target else { continue };
-            let Some((bin, args)) = extract_exec_cmd_and_args(raw) else {
-                continue;
-            };
-
-            let bin_base = Path::new(&bin)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&bin);
-
-            if bin_base == "flatpak"
-                && let Some(app_id) = extract_flatpak_run_app_id(&args)
-            {
-                if !installed_ids.contains(&app_id.to_ascii_lowercase()) {
-                    collector.push(
-                        ArtifactCategory::Desktop,
-                        path,
-                        format!("Broken Flatpak .desktop {label} (app '{app_id}' not installed)"),
-                    );
-                }
-                continue;
-            }
-
-            let is_shell_inline = is_shell_binary(&bin)
-                && args
-                    .first()
-                    .is_some_and(|f| f.starts_with('-') && f.contains('c'));
-            let wrapper_cmds = if is_shell_inline {
-                extract_wrapper_cmds(raw)
-            } else {
-                Vec::new()
-            };
-            if is_shell_inline && !wrapper_cmds.is_empty() {
-                for wrapped in &wrapper_cmds {
-                    if !binary_exists_in(wrapped, meta.work_dir.as_deref(), paths) {
-                        collector.push(
-                            ArtifactCategory::Desktop,
-                            path,
-                            format!("Broken .desktop {label} (missing '{wrapped}')"),
-                        );
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            if !binary_exists_in(&bin, meta.work_dir.as_deref(), paths) {
-                collector.push(
-                    ArtifactCategory::Desktop,
+            if let Some(ref try_exec) = meta.try_exec
+                && check_desktop_cmd(
+                    try_exec,
+                    meta.work_dir.as_deref(),
+                    paths,
+                    installed_ids,
+                    check_flatpak,
                     path,
-                    format!("Broken .desktop {label} (missing '{bin}')"),
+                    label,
+                    collector,
+                )
+            {
+                continue;
+            }
+            if let Some(ref exec) = meta.exec {
+                let _ = check_desktop_cmd(
+                    exec,
+                    meta.work_dir.as_deref(),
+                    paths,
+                    installed_ids,
+                    check_flatpak,
+                    path,
+                    label,
+                    collector,
                 );
             }
         }

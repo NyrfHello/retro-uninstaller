@@ -24,7 +24,7 @@ impl TuiState {
                     *scroll = scroll.saturating_sub(1);
                     TuiEffect::None
                 }
-                KeyCode::Down | KeyCode::PageDown => {
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
                     let max_scroll = app.artifacts.len().saturating_sub(4);
                     if *scroll < max_scroll {
                         *scroll += 1;

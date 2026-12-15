@@ -98,4 +98,16 @@ fn scan_fs_sync_deduplicates_hardlinks_across_parallel_subdirs_and_skips_virtual
         Path::new("/run/media"),
         media_target
     ));
+    assert!(!should_skip_virtual_dir(
+        Path::new("/proc"),
+        Path::new("/proc")
+    ));
+    assert!(!should_skip_virtual_dir(
+        Path::new("/sys"),
+        Path::new("/sys/class")
+    ));
+    assert!(!should_skip_virtual_dir(
+        Path::new("/dev"),
+        Path::new("/dev")
+    ));
 }

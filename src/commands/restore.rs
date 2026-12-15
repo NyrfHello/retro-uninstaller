@@ -1,10 +1,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::backup::{
-    RestoreConflictPolicy, detect_restore_collisions, inspect_backup, list_backups_cmd,
-    restore_backup, restore_backup_with_policy,
-};
+use crate::backup::{RestoreConflictPolicy, list_backups_cmd, prepare_restore, restore_prepared};
 use crate::commands::AppContext;
 use crate::error::Result;
 use crate::ui::prompt::ask_yes_no;
@@ -22,9 +19,9 @@ pub fn execute<R: BufRead, W: Write>(
         if std::fs::symlink_metadata(raw_file).is_err() && raw_file.components().count() == 1 {
             let in_backup_dir = ctx.paths.backup_dir().join(raw_file);
             let in_legacy_dir = ctx.paths.legacy_backup_dir().join(raw_file);
-            if in_backup_dir.exists() {
+            if std::fs::symlink_metadata(&in_backup_dir).is_ok() {
                 in_backup_dir
-            } else if in_legacy_dir.exists() {
+            } else if std::fs::symlink_metadata(&in_legacy_dir).is_ok() {
                 in_legacy_dir
             } else {
                 raw_file.to_path_buf()
@@ -35,14 +32,37 @@ pub fn execute<R: BufRead, W: Write>(
     let file = resolved.as_path();
 
     ctx.printer.banner("SMFL RESTORE")?;
-    if file.is_dir() {
-        return Err(crate::error::SmflError::InvalidTarget(format!(
-            "'{}' is a directory; expected a .tar.gz rollback archive",
-            file.display()
-        )));
+    match std::fs::symlink_metadata(file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(crate::error::SmflError::SafetyViolation {
+                path: file.to_path_buf(),
+                reason: "refusing to restore from symlink archive path".into(),
+            });
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(crate::error::SmflError::InvalidTarget(format!(
+                "'{}' is a directory; expected a .tar.gz rollback archive",
+                file.display()
+            )));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(crate::error::SmflError::InvalidTarget(format!(
+                "'{}' is not a regular .tar.gz rollback archive",
+                file.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(crate::error::SmflError::NotFound(format!(
+                "backup archive not found: {}",
+                file.display()
+            )));
+        }
+        Err(e) => return Err(crate::error::SmflError::Io(e)),
     }
-    let manifest = inspect_backup(file)?;
-    let collisions = detect_restore_collisions(file, ctx.guard)?;
+    let prepared = prepare_restore(file, ctx.guard)?;
+    let manifest = &prepared.manifest;
+    let collisions = &prepared.collisions;
 
     ctx.printer.info(&format!(
         "Archive target: '{}' ({} entry/entries)",
@@ -58,14 +78,13 @@ pub fn execute<R: BufRead, W: Write>(
             "Restoring will overwrite {} existing destination path(s):",
             collisions.len()
         ))?;
-        for col in &collisions {
+        for col in collisions {
             ctx.printer
                 .substep(&format!("EXISTS: {}", ctx.paths.display_path(col)))?;
         }
     }
 
     if ctx.opts.dry_run {
-        let _ = restore_backup(file, ctx.guard, true)?;
         ctx.printer
             .info("[DRY RUN] Archive verified safely. No files were written.")?;
         return Ok(());
@@ -104,8 +123,7 @@ pub fn execute<R: BufRead, W: Write>(
         }
     }
 
-    let report =
-        restore_backup_with_policy(file, ctx.guard, false, RestoreConflictPolicy::Overwrite)?;
+    let report = restore_prepared(prepared, ctx.guard, RestoreConflictPolicy::Overwrite)?;
     for p in &report.restored_paths {
         ctx.printer
             .plus(&format!("Restored {}", ctx.paths.display_path(p)))?;

@@ -1,20 +1,24 @@
 use std::collections::HashSet;
 
 use crate::disktree::size::format_bytes;
-use crate::trash::TrashItem;
+use crate::trash;
 use crate::ui::tui::model::{Popup, TuiState};
 
 use super::super::ActionOutcome;
 use super::super::worker::restored_overlaps_scan_root;
 
-fn sync_trash_list(state: &mut TuiState, trash_list: Option<Vec<TrashItem>>) {
-    if let Some(list) = trash_list {
-        state.trash_items = list;
-        state.trash_loaded = true;
-        let ids: HashSet<String> = state.trash_items.iter().map(|i| i.id.clone()).collect();
-        state.marked_trash.retain(|id| ids.contains(id));
-        state.clamp_cursor();
+fn remove_trash_ids(state: &mut TuiState, removed_ids: &[String]) {
+    if removed_ids.is_empty() {
+        return;
     }
+    let removed_set: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+    state
+        .trash_items
+        .retain(|item| !removed_set.contains(item.id.as_str()));
+    state
+        .marked_trash
+        .retain(|id| !removed_set.contains(id.as_str()));
+    state.clamp_cursor();
 }
 
 pub(super) fn handle_trash_outcome(state: &mut TuiState, outcome: ActionOutcome) -> bool {
@@ -22,13 +26,19 @@ pub(super) fn handle_trash_outcome(state: &mut TuiState, outcome: ActionOutcome)
     match outcome {
         ActionOutcome::TrashDone {
             moved,
+            added_items,
             reclaimed,
-            trash_list,
             error,
         } => {
-            if let Some(list) = trash_list {
-                state.trash_items = list;
-                state.trash_loaded = true;
+            if state.trash_loaded && !added_items.is_empty() {
+                let mut seen: HashSet<String> =
+                    state.trash_items.iter().map(|i| i.id.clone()).collect();
+                for item in added_items {
+                    if seen.insert(item.id.clone()) {
+                        state.trash_items.push(item);
+                    }
+                }
+                trash::sort_trash_items(&mut state.trash_items);
             }
             if !moved.is_empty() {
                 state.remove_deleted_paths(&moved);
@@ -49,10 +59,10 @@ pub(super) fn handle_trash_outcome(state: &mut TuiState, outcome: ActionOutcome)
         }
         ActionOutcome::TrashRestoreDone {
             restored,
-            trash_list,
+            restored_ids,
             error,
         } => {
-            sync_trash_list(state, trash_list);
+            remove_trash_ids(state, &restored_ids);
             if restored_overlaps_scan_root(state, &restored) {
                 needs_fs_rescan = true;
             }
@@ -68,10 +78,10 @@ pub(super) fn handle_trash_outcome(state: &mut TuiState, outcome: ActionOutcome)
         }
         ActionOutcome::TrashDeleteDone {
             deleted_count,
-            trash_list,
+            deleted_ids,
             error,
         } => {
-            sync_trash_list(state, trash_list);
+            remove_trash_ids(state, &deleted_ids);
             if let Some((title, msg)) = error {
                 state.popup = Popup::Notice {
                     title,

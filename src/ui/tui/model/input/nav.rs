@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::safety::SafetyGuard;
-
-use super::super::{DisplayRow, SortField, SortOrder, ToolScreen, TuiEffect, TuiState, ViewTab};
+use super::super::{
+    DisplayRow, SavedFsContext, SortField, SortOrder, ToolScreen, TuiEffect, TuiState, ViewTab,
+};
 
 impl TuiState {
     pub(super) fn clear_filter(&mut self) {
@@ -116,7 +116,7 @@ impl TuiState {
     }
 
     pub(super) fn toggle_tab(&mut self) -> TuiEffect {
-        self.apps_return_root = None;
+        let returning_from_artifact = self.apps_return_root.take().is_some();
         self.marked.clear();
         self.marked_apps.clear();
         self.clear_filter();
@@ -134,6 +134,9 @@ impl TuiState {
                     self.apps_scanning = true;
                     return TuiEffect::StartAppsScan;
                 }
+                if returning_from_artifact && self.saved_fs_context.is_some() {
+                    return self.restore_saved_fs_context();
+                }
             }
             ViewTab::Apps => {
                 if self.selected_app_name.is_some() {
@@ -142,8 +145,16 @@ impl TuiState {
                     self.apps_cursor_saved = self.cursor;
                 }
                 self.active_tab = ViewTab::Files;
+                let restore_eff = if self.saved_fs_context.is_some() {
+                    self.restore_saved_fs_context()
+                } else {
+                    TuiEffect::None
+                };
                 self.cursor = self.files_cursor_saved;
                 self.clamp_cursor();
+                if !matches!(restore_eff, TuiEffect::None) {
+                    return restore_eff;
+                }
                 if self.fs_tree.is_none() && !self.fs_scanning {
                     self.fs_scanning = true;
                     return TuiEffect::StartFsScan(self.scan_root.clone());
@@ -163,7 +174,7 @@ impl TuiState {
         self.clamp_cursor();
     }
 
-    pub(super) fn enter_selected(&mut self, rows: &[DisplayRow], guard: &SafetyGuard) -> TuiEffect {
+    pub(super) fn enter_selected(&mut self, rows: &[DisplayRow]) -> TuiEffect {
         let Some(row) = rows.get(self.cursor) else {
             return TuiEffect::None;
         };
@@ -217,8 +228,19 @@ impl TuiState {
                         self.pending_fs_target = Some(path.clone());
                         return TuiEffect::None;
                     }
-                    self.fs_trail.clear();
-                    self.fs_cursor_history.clear();
+                    if self.saved_fs_context.is_none() {
+                        self.saved_fs_context = Some(SavedFsContext {
+                            scan_root: self.scan_root.clone(),
+                            fs_tree: self.fs_tree.take(),
+                            fs_trail: std::mem::take(&mut self.fs_trail),
+                            fs_cursor_history: std::mem::take(&mut self.fs_cursor_history),
+                            files_cursor_saved: self.files_cursor_saved,
+                        });
+                    } else {
+                        self.fs_tree = None;
+                        self.fs_trail.clear();
+                        self.fs_cursor_history.clear();
+                    }
                     self.scan_root = path.clone();
                     self.pending_fs_target = None;
                     self.fs_scanning = true;
@@ -230,10 +252,7 @@ impl TuiState {
                 self.prepare_restore_trash();
                 TuiEffect::None
             }
-            DisplayRow::BackupEntry { .. } => {
-                self.prepare_restore_backup(guard);
-                TuiEffect::None
-            }
+            DisplayRow::BackupEntry { .. } => self.prepare_restore_backup(),
             DisplayRow::HealthItem { entry, .. } => {
                 self.open_health_entry_info(entry);
                 TuiEffect::None
@@ -251,9 +270,10 @@ impl TuiState {
                     self.apps_return_root = None;
                     self.active_tab = ViewTab::Apps;
                     self.marked.clear();
+                    let restore_eff = self.restore_saved_fs_context();
                     self.cursor = self.apps_artifact_cursor_saved;
                     self.clamp_cursor();
-                    return TuiEffect::None;
+                    return restore_eff;
                 }
                 if self.fs_trail.pop().is_some() {
                     self.cursor = self.fs_cursor_history.pop().unwrap_or(0);

@@ -9,9 +9,15 @@ fn final_review_systemd_combined_prefix_percent_home_and_flatpak_mime() {
     let cfg = Config::default();
     let guard = SafetyGuard::new(&paths, &cfg);
 
-    // Install a real binary under ~/.local/bin/my-daemon for %h/ expansion
+    // Install a real executable binary under ~/.local/bin/my-daemon for %h/ expansion
     std::fs::create_dir_all(paths.home.join(".local/bin")).unwrap();
-    std::fs::write(paths.home.join(".local/bin/my-daemon"), b"ok").unwrap();
+    let my_daemon = paths.home.join(".local/bin/my-daemon");
+    std::fs::write(&my_daemon, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&my_daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let unit_dir = paths.config_dir.join("systemd/user");
     std::fs::create_dir_all(&unit_dir).unwrap();
@@ -110,7 +116,13 @@ fn health_does_not_flag_active_browsers_hidden_wrappers_or_failed_sandbox_querie
     std::fs::create_dir_all(paths.config_dir.join("google-chrome")).unwrap();
     std::fs::create_dir_all(paths.config_dir.join("wrapperapp")).unwrap();
     std::fs::create_dir_all(paths.home.join(".local/bin")).unwrap();
-    std::fs::write(paths.home.join(".local/bin/wrap-bin"), b"#!/bin/sh\n").unwrap();
+    let wrap_bin = paths.home.join(".local/bin/wrap-bin");
+    std::fs::write(&wrap_bin, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrap_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
     std::fs::write(
         paths.data_dir.join("applications/wrapperapp.desktop"),
@@ -173,7 +185,13 @@ fn health_handles_desktop_workdir_nix_profile_mimeapps_drift_and_systemd_continu
     // 1. .desktop with Path= working dir + relative Exec=./launch-app
     let app_dir = paths.system_opt.join("custombundle");
     std::fs::create_dir_all(&app_dir).unwrap();
-    std::fs::write(app_dir.join("launch-app"), b"bin").unwrap();
+    let launch_app = app_dir.join("launch-app");
+    std::fs::write(&launch_app, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&launch_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::create_dir_all(paths.data_dir.join("applications")).unwrap();
     std::fs::write(
         paths.data_dir.join("applications/custombundle.desktop"),
@@ -278,4 +296,128 @@ fn health_handles_desktop_workdir_nix_profile_mimeapps_drift_and_systemd_continu
     let after = std::fs::read_to_string(&mime_file).unwrap();
     assert!(after.contains("text/plain=sub-nested.desktop;"));
     assert!(!after.contains("gone-a.desktop"));
+}
+
+#[test]
+fn nested_desktop_env_split_exec_perms_systemd_conditions_and_collector_dedup() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let cfg = Config::default();
+    let guard = SafetyGuard::new(&paths, &cfg);
+
+    // 1. Nested ~/.local/share/applications/sub/broken.desktop + DesktopIndex recursion
+    let sub_apps = paths.data_dir.join("applications/vendor");
+    std::fs::create_dir_all(&sub_apps).unwrap();
+    let nested_desk = sub_apps.join("nested-vendor.desktop");
+    std::fs::write(
+        &nested_desk,
+        "[Desktop Entry]\nName=NestedVendor\nExec=missing-nested-bin\n",
+    )
+    .unwrap();
+    let res = scan_package_residuals(
+        &ScanQuery::from_packages("nested-vendor", &[]),
+        &paths,
+        &cfg,
+        &guard,
+        false,
+    )
+    .unwrap();
+    assert!(res.artifacts.iter().any(|a| a.path == nested_desk));
+
+    // 2. env -C / --split-string & executable bit checks in binary_exists
+    let work_dir = dir.path().join("env_work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let exec_script = work_dir.join("run.sh");
+    let non_exec = work_dir.join("plain.txt");
+    std::fs::write(&exec_script, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&exec_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&non_exec, b"not-executable").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    std::fs::write(
+        sub_apps.join("env-good.desktop"),
+        format!(
+            "[Desktop Entry]\nName=EnvGood\nExec=/usr/bin/env -C {} -S \"FOO=1 ./run.sh --flag\"\n",
+            work_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sub_apps.join("non-exec.desktop"),
+        format!(
+            "[Desktop Entry]\nName=NonExec\nExec={}\n",
+            non_exec.display()
+        ),
+    )
+    .unwrap();
+
+    // 3. Systemd ConditionPathExists= gating, external symlinked unit, masked /dev/null, and lock ignores
+    let unit_dir = paths.config_dir.join("systemd/user");
+    std::fs::create_dir_all(&unit_dir).unwrap();
+    std::fs::write(
+        unit_dir.join("guarded.service"),
+        "[Unit]\nConditionPathExists=/nonexistent/opt/flag\n[Service]\nExecStart=/nonexistent/opt/bin\n",
+    )
+    .unwrap();
+    let ext_unit = dir.path().join("external-broken.service");
+    std::fs::write(&ext_unit, "[Service]\nExecStart=/nonexistent/ext-daemon\n").unwrap();
+    symlink(&ext_unit, unit_dir.join("linked-broken.service")).unwrap();
+    symlink("/dev/null", unit_dir.join("masked.service")).unwrap();
+
+    std::fs::create_dir_all(paths.config_dir.join("emacs")).unwrap();
+    symlink("user@host.1234", paths.config_dir.join("emacs/.#lock")).unwrap();
+
+    let health = scan_system_health(&paths, &cfg, &guard, &EmptyRunner, false).unwrap();
+    assert!(health.broken_desktops.iter().any(|a| a.path == nested_desk));
+    assert!(
+        !health
+            .broken_desktops
+            .iter()
+            .any(|a| a.path.ends_with("env-good.desktop"))
+    );
+    assert!(
+        health
+            .broken_desktops
+            .iter()
+            .any(|a| a.path.ends_with("non-exec.desktop"))
+    );
+    assert!(
+        !health
+            .broken_systemd
+            .iter()
+            .any(|a| a.path.ends_with("guarded.service"))
+    );
+    assert!(
+        health
+            .broken_systemd
+            .iter()
+            .any(|a| a.path.ends_with("linked-broken.service"))
+    );
+    assert!(
+        !health
+            .broken_systemd
+            .iter()
+            .any(|a| a.path.ends_with("masked.service"))
+    );
+    assert!(
+        !health
+            .dead_symlinks
+            .iter()
+            .any(|a| a.path.ends_with(".#lock"))
+    );
+
+    // 4. ScanCollector deduplicates descendant-before-ancestor inserts
+    let parent_dir = paths.config_dir.join("dedup_app");
+    let child_file = parent_dir.join("sub/file.bin");
+    std::fs::create_dir_all(child_file.parent().unwrap()).unwrap();
+    std::fs::write(&child_file, vec![1u8; 100]).unwrap();
+    let mut collector = ScanCollector::new(&guard);
+    collector.push(ArtifactCategory::Config, child_file, "child");
+    collector.push(ArtifactCategory::Config, parent_dir.clone(), "parent");
+    let collected = collector.finish();
+    assert_eq!(collected.artifacts.len(), 1);
+    assert_eq!(collected.artifacts[0].path, parent_dir);
+    assert_eq!(collected.total_bytes, 100);
 }

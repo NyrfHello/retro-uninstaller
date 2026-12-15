@@ -324,3 +324,78 @@ fn header_excludes_tool_screens_footer_shows_ctrl_shortcuts_and_help_fits_80x24(
     assert!(help_out.contains("^t"));
     assert!(help_out.contains("Press Esc, Enter, q, or ? to close"));
 }
+
+#[test]
+fn renders_aur_and_usr_local_sudo_notice_long_manager_tags_and_narrow_status_breadcrumb() {
+    use crate::pkgmanager::InstalledPackage;
+    use crate::scanner::{Artifact, ArtifactCategory};
+    use crate::ui::tui::scanner_bg::AppFootprint;
+
+    let dir = TempDir::new().unwrap();
+    let paths = SystemPaths::from_root(dir.path());
+    let mut st = TuiState::new(paths.home.clone(), ViewTab::Apps, true, paths.clone());
+    st.apps_scanning = false;
+    st.status_msg = "Operation finished cleanly with lots of context".into();
+    let aur_app = AppFootprint {
+        name: "aur-helper".into(),
+        manager: "pacman,flatpak,standalone".into(),
+        is_orphan: false,
+        packages: vec![InstalledPackage {
+            manager: "aur",
+            canonical_id: "aur-helper".into(),
+            display_name: "aur-helper".into(),
+            extra_identifiers: vec![],
+            uninstall_cmd: vec![],
+            standalone_paths: vec![paths.system_local_bin.join("aur-helper")],
+            installed_size_bytes: 512,
+        }],
+        artifacts: vec![Artifact {
+            category: ArtifactCategory::System,
+            path: paths.system_usr_share.join("aur-helper"),
+            size_bytes: 256,
+            reason: "share".into(),
+        }],
+        pkg_bytes: 512,
+        residual_bytes: 256,
+        total_bytes: 768,
+    };
+    let native = AppFootprint {
+        name: "plain-app".into(),
+        manager: "pacman".into(),
+        is_orphan: false,
+        packages: vec![],
+        artifacts: vec![],
+        pkg_bytes: 0,
+        residual_bytes: 0,
+        total_bytes: 0,
+    };
+    st.apps = vec![native, aur_app.clone()];
+
+    // 1. Long multi-manager tags stay aligned and narrow 60-col breadcrumb stays non-panicking
+    let pal = Palette::new(ThemeName::Plain);
+    let mut ls = ListState::default();
+    let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    let buf = term.backend().buffer();
+    let row0: String = (0..60).map(|x| buf[(x, 3)].symbol()).collect();
+    let row1: String = (0..60).map(|x| buf[(x, 4)].symbol()).collect();
+    assert_eq!(row0.find("plain-app"), row1.find("aur-helper"));
+
+    // 2. ConfirmPurgeApp shows sudo notice for aur package / /usr/share / /usr/local artifacts
+    st.popup = Popup::ConfirmPurgeApp {
+        app: aur_app,
+        confirm_yes: false,
+        purge_native: true,
+        running_procs: vec![],
+        stop_running: false,
+        references: vec![],
+        required_by: vec![],
+        removal_preview: vec![],
+        clean_mimeapps: false,
+        scroll: 0,
+    };
+    let mut wide_term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    wide_term.draw(|f| draw(f, &st, &mut ls, &pal)).unwrap();
+    let modal = format!("{:?}", wide_term.backend().buffer());
+    assert!(modal.contains("Uses sudo"));
+}

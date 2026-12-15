@@ -12,8 +12,9 @@ use crate::paths::SystemPaths;
 use crate::safety::SafetyGuard;
 
 use fs_ops::{
-    canonical_preserving_leaf, move_entry_preserving_symlinks, paths_overlap, reserve_trash_slot,
-    resolve_existing_prefix, validate_trash_item_paths,
+    canonical_preserving_leaf, move_entry_preserving_symlinks, paths_overlap,
+    remove_reserved_placeholder, reserve_trash_slot, resolve_existing_prefix,
+    validate_trash_item_paths,
 };
 use trashinfo::{encode_trash_path, format_iso_utc, is_valid_trash_id, parse_trashinfo};
 
@@ -78,22 +79,45 @@ pub fn check_trashable(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) 
     Ok(())
 }
 
+pub(crate) fn sort_trash_items(items: &mut [TrashItem]) {
+    items.sort_by(|a, b| {
+        b.deleted_unix_secs
+            .cmp(&a.deleted_unix_secs)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Moves `target` to FreeDesktop Trash (`$XDG_DATA_HOME/Trash/{files,info}`) cleanly without compression.
 pub fn move_to_trash(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) -> Result<TrashItem> {
     check_trashable(target, paths, guard)?;
+    let abs_target = if target.is_relative() {
+        std::env::current_dir()?.join(target)
+    } else {
+        target.to_path_buf()
+    };
+    let norm_target = crate::safety::normalize_lexical(&abs_target).ok_or_else(|| {
+        SmflError::InvalidTarget(format!("cannot normalize path '{}'", target.display()))
+    })?;
+    if !norm_target.is_absolute() {
+        return Err(SmflError::InvalidTarget(format!(
+            "trash path must resolve to an absolute path: {}",
+            target.display()
+        )));
+    }
     let trash_root = trash_dir(paths);
 
-    let meta = fs::symlink_metadata(target)?;
+    let meta = fs::symlink_metadata(&norm_target)?;
     let is_symlink = meta.file_type().is_symlink();
     let is_dir = !is_symlink && meta.is_dir();
-    let size_bytes = path_size(target);
+    let size_bytes = path_size(&norm_target);
 
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
     fs::create_dir_all(&files_dir)?;
     fs::create_dir_all(&info_dir)?;
 
-    let base_name = target
+    let base_name = norm_target
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
@@ -104,21 +128,23 @@ pub fn move_to_trash(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) ->
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let deletion_date = format_iso_utc(now_secs);
-    let encoded_path = encode_trash_path(target);
+    let encoded_path = encode_trash_path(&norm_target);
     let info_body = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
 
     let (id, data_path, info_path, mut info_file) =
-        reserve_trash_slot(&files_dir, &info_dir, base_name)?;
+        reserve_trash_slot(&files_dir, &info_dir, base_name, is_dir)?;
 
     if let Err(err) = info_file.write_all(info_body.as_bytes()) {
         drop(info_file);
         let _ = fs::remove_file(&info_path);
+        remove_reserved_placeholder(&data_path, is_dir);
         return Err(SmflError::Io(err));
     }
     drop(info_file);
 
-    if let Err(err) = move_entry_preserving_symlinks(target, &data_path, Some(guard)) {
+    if let Err(err) = move_entry_preserving_symlinks(&norm_target, &data_path, Some(guard)) {
         let _ = fs::remove_file(&info_path);
+        remove_reserved_placeholder(&data_path, is_dir);
         return Err(err);
     }
 
@@ -126,7 +152,7 @@ pub fn move_to_trash(target: &Path, paths: &SystemPaths, guard: &SafetyGuard) ->
         id,
         data_path,
         info_path,
-        original_path: target.to_path_buf(),
+        original_path: norm_target,
         deletion_date,
         deleted_unix_secs: now_secs,
         size_bytes,
@@ -186,12 +212,7 @@ pub fn list_trash(paths: &SystemPaths) -> Result<Vec<TrashItem>> {
         });
     }
 
-    out.sort_by(|a, b| {
-        b.deleted_unix_secs
-            .cmp(&a.deleted_unix_secs)
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_trash_items(&mut out);
     Ok(out)
 }
 
@@ -229,7 +250,7 @@ pub fn restore_trash_item(
     }
 
     move_entry_preserving_symlinks(&item.data_path, &item.original_path, None)?;
-    if item.info_path.exists() {
+    if fs::symlink_metadata(&item.info_path).is_ok() {
         let _ = fs::remove_file(&item.info_path);
     }
     Ok(item.original_path.clone())

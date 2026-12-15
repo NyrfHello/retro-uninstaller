@@ -1,7 +1,7 @@
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::backup::{BackupSummary, plan_backup_prune};
-use crate::safety::SafetyGuard;
 
 use super::super::filter::ParsedFilter;
 use super::super::{DisplayRow, Popup, SortField, SortOrder, TuiEffect, TuiState};
@@ -51,29 +51,29 @@ impl TuiState {
         Vec::new()
     }
 
-    pub(in crate::ui::tui::model) fn prepare_restore_backup(&mut self, guard: &SafetyGuard) {
+    pub(in crate::ui::tui::model) fn prepare_restore_backup(&mut self) -> TuiEffect {
         let rows = self.visible_rows();
         if let Some(DisplayRow::BackupEntry { summary, .. }) = rows.get(self.cursor) {
-            let collisions =
-                match crate::backup::detect_restore_collisions(&summary.archive_path, guard) {
-                    Ok(cols) => cols,
-                    Err(err) if summary.archive_path.exists() => {
-                        self.popup = Popup::Notice {
-                            title: "Backup Archive Error".into(),
-                            message: format!("Cannot inspect {}: {err}", summary.file_name),
-                            is_error: true,
-                        };
-                        return;
-                    }
-                    Err(_) => Vec::new(),
+            if let Some(ref err) = summary.inspect_error {
+                self.popup = Popup::Notice {
+                    title: "Backup Archive Error".into(),
+                    message: format!("Cannot inspect {}: {err}", summary.file_name),
+                    is_error: true,
                 };
-            self.popup = Popup::ConfirmRestore {
-                summary: summary.clone(),
-                collisions,
-                remove_after_restore: true,
-                confirm_yes: false,
-            };
+                return TuiEffect::None;
+            }
+            return TuiEffect::PrepareRestoreBackup(summary.clone());
         }
+        TuiEffect::None
+    }
+
+    pub fn open_confirm_restore(&mut self, summary: BackupSummary, collisions: Vec<PathBuf>) {
+        self.popup = Popup::ConfirmRestore {
+            summary,
+            collisions,
+            remove_after_restore: true,
+            confirm_yes: false,
+        };
     }
 
     pub(in crate::ui::tui::model) fn prepare_delete_backups(&mut self) -> TuiEffect {

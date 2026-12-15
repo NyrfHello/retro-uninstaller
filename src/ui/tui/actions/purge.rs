@@ -16,16 +16,18 @@ mod batch;
 mod helpers;
 
 use super::worker::{
-    done_msg, measure_paths_unique, remove_targets_step, run_backup_step, run_suspended,
-    spawn_action_worker, validate_targets_deletable,
+    done_msg, measure_paths_unique, measure_reclaimed_bytes, remove_targets_step, run_backup_step,
+    run_suspended, spawn_action_worker, validate_targets_deletable,
 };
 use super::{ActionMessage, ActionOutcome};
 use crate::error::Result;
 
 pub(super) use batch::continue_batch_after_backup;
 pub(in crate::ui::tui) use batch::start_batch_purge_action;
-pub(in crate::ui::tui) use helpers::collect_purge_preflight;
-pub(super) use helpers::{apply_mime_cleanup_for_apps, collect_purge_paths};
+pub(super) use helpers::{
+    apply_mime_cleanup_for_apps, collect_purge_paths, retain_only_standalone_paths,
+};
+pub(in crate::ui::tui) use helpers::{collect_purge_config_refs, collect_purge_preflight};
 use helpers::{retain_non_failed_manager_paths, stop_app_processes_after_backup};
 
 #[allow(clippy::too_many_arguments)]
@@ -48,7 +50,6 @@ pub(in crate::ui::tui) fn start_purge_app_action(
         return Ok(());
     }
 
-    let size_mode = state.size_mode;
     if do_backup && !all_paths.is_empty() {
         let paths_c = paths.clone();
         let app_name = app.name.clone();
@@ -60,12 +61,10 @@ pub(in crate::ui::tui) fn start_purge_app_action(
             action_cancel,
             action_rx,
             move |tx, cancel| {
-                let reclaimed = measure_paths_unique(&all_paths, size_mode);
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tx.send(done_msg(ActionOutcome::PurgeBackupReady {
                         app,
                         all_paths,
-                        reclaimed: 0,
                         backup_note: String::new(),
                         purge_native,
                         stop_procs,
@@ -85,7 +84,6 @@ pub(in crate::ui::tui) fn start_purge_app_action(
                         let _ = tx.send(done_msg(ActionOutcome::PurgeBackupReady {
                             app,
                             all_paths,
-                            reclaimed,
                             backup_note,
                             purge_native,
                             stop_procs,
@@ -98,7 +96,6 @@ pub(in crate::ui::tui) fn start_purge_app_action(
                         let _ = tx.send(done_msg(ActionOutcome::PurgeBackupReady {
                             app,
                             all_paths,
-                            reclaimed: 0,
                             backup_note: String::new(),
                             purge_native,
                             stop_procs,
@@ -116,13 +113,11 @@ pub(in crate::ui::tui) fn start_purge_app_action(
         return Ok(());
     }
 
-    let reclaimed = measure_paths_unique(&all_paths, size_mode);
     continue_purge_after_backup(
         term,
         state,
         app,
         all_paths,
-        reclaimed,
         String::new(),
         purge_native,
         stop_procs,
@@ -141,7 +136,6 @@ pub(super) fn continue_purge_after_backup(
     state: &mut TuiState,
     app: AppFootprint,
     mut all_paths: Vec<PathBuf>,
-    reclaimed: u64,
     backup_note: String,
     purge_native: bool,
     stop_procs: Vec<RunningProcess>,
@@ -188,16 +182,26 @@ pub(super) fn continue_purge_after_backup(
 
     let partial_pkg_failure = !pkg_errors.is_empty();
     let has_standalone = app.packages.iter().any(|p| p.manager == "standalone");
-    if has_native && partial_pkg_failure && succeeded_native == 0 && !has_standalone {
-        state.popup = Popup::Notice {
-            title: "Package Removal Failed".into(),
-            message: pkg_errors.join("; "),
-            is_error: true,
-        };
-        return Ok(());
-    }
-
-    if partial_pkg_failure {
+    if has_native && partial_pkg_failure && succeeded_native == 0 {
+        if has_standalone {
+            retain_only_standalone_paths(&mut all_paths, &app);
+            if all_paths.is_empty() {
+                state.popup = Popup::Notice {
+                    title: "Package Removal Failed".into(),
+                    message: pkg_errors.join("; "),
+                    is_error: true,
+                };
+                return Ok(());
+            }
+        } else {
+            state.popup = Popup::Notice {
+                title: "Package Removal Failed".into(),
+                message: pkg_errors.join("; "),
+                is_error: true,
+            };
+            return Ok(());
+        }
+    } else if partial_pkg_failure {
         retain_non_failed_manager_paths(&mut all_paths, &failed_managers, paths);
     }
     let failed_list: Vec<(&'static str, String)> = failed_managers.into_iter().collect();
@@ -215,6 +219,7 @@ pub(super) fn continue_purge_after_backup(
         action_cancel,
         action_rx,
         move |tx, cancel| {
+            let pre_bytes = measure_paths_unique(&all_paths, size_mode);
             let step = remove_targets_step(
                 &tx,
                 &cancel,
@@ -223,11 +228,8 @@ pub(super) fn continue_purge_after_backup(
                 &paths_c,
                 &guard_c,
             );
-            let reclaimed_actual = if step.perm_denied.is_empty() {
-                reclaimed
-            } else {
-                reclaimed.saturating_sub(measure_paths_unique(&step.perm_denied, size_mode))
-            };
+            let reclaimed_actual =
+                measure_reclaimed_bytes(pre_bytes, &all_paths, &step.removed, size_mode);
             let mut errs = pkg_errors;
             if let Some(m) = step.error {
                 errs.push(m);

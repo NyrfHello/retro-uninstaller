@@ -104,9 +104,8 @@ pub(super) fn parse_type_filter(kind: &str) -> Option<TypeFilter> {
         "system" => Some(TypeFilter::Category(ArtifactCategory::System)),
         "dotfile" => Some(TypeFilter::Category(ArtifactCategory::Dotfile)),
         "binary" | "bin" => Some(TypeFilter::Category(ArtifactCategory::Binary)),
-        "pacman" | "apt" | "dnf" | "zypper" | "flatpak" | "snap" | "standalone" => {
-            Some(TypeFilter::Manager(kind.to_string()))
-        }
+        "pacman" | "apt" | "dnf" | "zypper" | "flatpak" | "snap" | "standalone" | "aur" | "pip"
+        | "pipx" | "cargo" | "npm" | "appimage" => Some(TypeFilter::Manager(kind.to_string())),
         _ => None,
     }
 }

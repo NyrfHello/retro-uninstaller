@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
@@ -6,7 +7,13 @@ use crate::paths::SystemPaths;
 use crate::scanner::desktop::{binary_exists, extract_exec_cmd_and_args};
 use crate::scanner::{ArtifactCategory, ScanCollector, ScanQuery};
 
-const IGNORED_LOCK_SYMLINKS: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket"];
+const IGNORED_LOCK_SYMLINKS: &[&str] = &[
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "lock",
+    ".parentlock",
+];
 
 #[derive(Default)]
 pub(crate) struct SystemdIndex {
@@ -69,11 +76,18 @@ pub(crate) fn scan_residuals(
     SystemdIndex::build(paths, &cancel).scan(query, collector);
 }
 
+fn is_masked_unit(path: &Path) -> bool {
+    std::fs::read_link(path).is_ok_and(|target| target == Path::new("/dev/null"))
+}
+
 fn extract_exec_start_bases(path: &Path) -> Vec<String> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    if is_masked_unit(path) {
+        return Vec::new();
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() {
         return Vec::new();
     }
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -110,10 +124,29 @@ fn extract_exec_start_bases(path: &Path) -> Vec<String> {
     bases
 }
 
+fn is_transient_lock_symlink(path: &Path, name: &str) -> bool {
+    if IGNORED_LOCK_SYMLINKS.contains(&name) || name.starts_with(".#") {
+        return true;
+    }
+    if (name.ends_with(".lock") || name.ends_with("Lock"))
+        && let Ok(target) = std::fs::read_link(path)
+    {
+        return !target.to_string_lossy().contains('/');
+    }
+    false
+}
+
+fn is_dead_symlink(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => false,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(40),
+    }
+}
+
 pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollector<'_>) {
     let roots = [
         (paths.home.join(".local/bin"), 1),
-        (paths.data_dir.join("applications"), 1),
+        (paths.data_dir.join("applications"), 4),
         (paths.config_dir.join("systemd/user"), 3),
         (paths.config_dir.clone(), 2),
     ];
@@ -128,11 +161,14 @@ pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollec
             .into_iter()
             .flatten()
         {
-            let name = entry.file_name().to_string_lossy();
-            if IGNORED_LOCK_SYMLINKS.contains(&name.as_ref()) {
+            if !entry.file_type().is_symlink() {
                 continue;
             }
-            if entry.file_type().is_symlink() && !entry.path().exists() {
+            let name = entry.file_name().to_string_lossy();
+            if is_transient_lock_symlink(entry.path(), name.as_ref()) {
+                continue;
+            }
+            if is_dead_symlink(entry.path()) {
                 collector.push(
                     ArtifactCategory::Symlink,
                     entry.path().to_path_buf(),
@@ -143,7 +179,7 @@ pub(crate) fn scan_dead_symlinks(paths: &SystemPaths, collector: &mut ScanCollec
     }
 }
 
-fn logical_unit_lines(raw: &str) -> Vec<String> {
+pub(crate) fn logical_unit_lines(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut continuing = false;
@@ -182,34 +218,108 @@ fn logical_unit_lines(raw: &str) -> Vec<String> {
     out
 }
 
+fn expand_systemd_home<'a>(raw: &'a str, paths: &SystemPaths) -> std::borrow::Cow<'a, str> {
+    if let Some(rest) = raw.strip_prefix("%h/") {
+        std::borrow::Cow::Owned(paths.home.join(rest).to_string_lossy().into_owned())
+    } else if raw == "%h" {
+        std::borrow::Cow::Owned(paths.home.to_string_lossy().into_owned())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+fn unit_conditions_satisfied(lines: &[String], paths: &SystemPaths) -> bool {
+    let mut has_trigger = false;
+    let mut trigger_passed = false;
+    for line in lines {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "ConditionPathExists" {
+            continue;
+        }
+        let mut expr = val.trim();
+        let is_trigger = expr.starts_with('|');
+        if is_trigger {
+            expr = &expr[1..];
+            has_trigger = true;
+        }
+        let negated = expr.starts_with('!');
+        if negated {
+            expr = &expr[1..];
+        }
+        let expanded = expand_systemd_home(expr.trim(), paths);
+        let cond_ok = if expanded.is_empty()
+            || has_unexpanded_systemd_specifier(&expanded)
+            || !Path::new(expanded.as_ref()).is_absolute()
+        {
+            true
+        } else {
+            let exists = std::fs::metadata(expanded.as_ref()).is_ok();
+            if negated { !exists } else { exists }
+        };
+        if is_trigger {
+            if cond_ok {
+                trigger_passed = true;
+            }
+        } else if !cond_ok {
+            return false;
+        }
+    }
+    !has_trigger || trigger_passed
+}
+
 pub(crate) fn scan_broken_units(paths: &SystemPaths, collector: &mut ScanCollector<'_>) {
-    for dir in [
+    let unit_dirs = [
         paths.config_dir.join("systemd/user"),
         paths.data_dir.join("systemd/user"),
-    ] {
+    ];
+    let canon_unit_dirs: Vec<PathBuf> = unit_dirs
+        .iter()
+        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .collect();
+    let mut seen_canonical = HashSet::new();
+
+    for dir in &unit_dirs {
         if !dir.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(&dir)
+        for entry in WalkDir::new(dir)
             .max_depth(3)
             .follow_links(false)
             .into_iter()
             .flatten()
         {
             let path = entry.path();
-            if path == dir {
+            if path == dir || is_masked_unit(path) {
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
+            let Ok(meta) = std::fs::metadata(path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if !meta.is_file() {
                 continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                if entry.file_type().is_symlink()
+                    && canon_unit_dirs.iter().any(|ud| canon.starts_with(ud))
+                {
+                    // Internal .wants/ symlink to another unit already scanned in systemd/user
+                    continue;
+                }
+                if !seen_canonical.insert(canon) {
+                    continue;
+                }
             }
             let Ok(raw) = std::fs::read_to_string(path) else {
                 continue;
             };
-            for line in logical_unit_lines(&raw) {
+            let lines = logical_unit_lines(&raw);
+            if !unit_conditions_satisfied(&lines, paths) {
+                continue;
+            }
+            for line in lines {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
                     continue;
@@ -217,9 +327,15 @@ pub(crate) fn scan_broken_units(paths: &SystemPaths, collector: &mut ScanCollect
                 let Some((key, val)) = trimmed.split_once('=') else {
                     continue;
                 };
+                let key_trimmed = key.trim();
                 if !matches!(
-                    key.trim(),
-                    "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecReload"
+                    key_trimmed,
+                    "ExecStart"
+                        | "ExecStartPre"
+                        | "ExecStartPost"
+                        | "ExecReload"
+                        | "ExecCondition"
+                        | "TryExec"
                 ) {
                     continue;
                 }
@@ -238,15 +354,7 @@ pub(crate) fn scan_broken_units(paths: &SystemPaths, collector: &mut ScanCollect
                     continue;
                 };
                 let cmd_clean = cmd.trim_start_matches(PREFIX_CHARS);
-                let expanded_cmd: std::borrow::Cow<'_, str> = if let Some(rest) =
-                    cmd_clean.strip_prefix("%h/")
-                {
-                    std::borrow::Cow::Owned(paths.home.join(rest).to_string_lossy().into_owned())
-                } else if cmd_clean == "%h" {
-                    std::borrow::Cow::Owned(paths.home.to_string_lossy().into_owned())
-                } else {
-                    std::borrow::Cow::Borrowed(cmd_clean)
-                };
+                let expanded_cmd = expand_systemd_home(cmd_clean, paths);
                 if expanded_cmd.is_empty() || has_unexpanded_systemd_specifier(&expanded_cmd) {
                     continue;
                 }

@@ -38,7 +38,10 @@ pub(super) fn draw_fs_scanning_modal(
             format_bytes(state.fs_progress.apparent_bytes)
         )),
         Line::from(""),
-        Line::styled("Esc: abort scan   q: quit", Style::default().fg(theme.dim)),
+        Line::styled(
+            "Esc: abort scan   Tab: Apps   ?: help   q: quit",
+            Style::default().fg(theme.dim),
+        ),
     ];
     let para = Paragraph::new(text)
         .wrap(Wrap { trim: true })
@@ -67,7 +70,10 @@ pub(super) fn draw_apps_scanning_modal(
             state.apps_progress.scanned, state.apps_progress.total
         )),
         Line::from(""),
-        Line::styled("Esc: abort scan   q: quit", Style::default().fg(theme.dim)),
+        Line::styled(
+            "Esc: abort scan   Tab: Files   ?: help   q: quit",
+            Style::default().fg(theme.dim),
+        ),
     ];
     let para = Paragraph::new(text)
         .wrap(Wrap { trim: true })
@@ -93,7 +99,10 @@ pub(super) fn draw_health_scanning_modal(
         Line::from("Scanning system health..."),
         Line::from("Desktops, systemd units, mimeapps, symlinks & orphans"),
         Line::from(""),
-        Line::styled("Esc: abort scan   q: quit", Style::default().fg(theme.dim)),
+        Line::styled(
+            "Esc: abort scan   ?: help   q: quit",
+            Style::default().fg(theme.dim),
+        ),
     ];
     let para = Paragraph::new(text)
         .wrap(Wrap { trim: true })
@@ -126,7 +135,7 @@ pub(super) fn draw_action_modal(
         Line::from(progress_line),
         Line::from(""),
         Line::styled(
-            "Esc: cancel pending work   q: quit",
+            "Esc / q: cancel pending work (press q again to force quit)",
             Style::default().fg(theme.dim),
         ),
     ];

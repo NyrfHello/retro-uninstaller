@@ -27,7 +27,29 @@ use crate::ui::theme::Palette;
 pub fn run(cli: Cli) -> Result<()> {
     let mut paths = SystemPaths::from_env()?;
     if let Some(ref cfg_path) = cli.opts.config {
-        paths.custom_config_file = Some(cfg_path.clone());
+        let raw_lossy = cfg_path.to_string_lossy();
+        if raw_lossy.trim().is_empty() || raw_lossy.contains('\0') {
+            return Err(crate::error::SmflError::InvalidTarget(
+                "config path cannot be empty or contain NUL".into(),
+            ));
+        }
+        let expanded = if let Some(s) = cfg_path.to_str() {
+            paths.expand_tilde(s)
+        } else {
+            cfg_path.clone()
+        };
+        let abs = if expanded.is_absolute() {
+            expanded
+        } else {
+            std::env::current_dir()?.join(expanded)
+        };
+        let norm = crate::safety::normalize_lexical(&abs).ok_or_else(|| {
+            crate::error::SmflError::InvalidTarget(format!(
+                "invalid config path: {}",
+                cfg_path.display()
+            ))
+        })?;
+        paths.custom_config_file = Some(norm);
     }
     let config = Config::load(&paths)?;
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())

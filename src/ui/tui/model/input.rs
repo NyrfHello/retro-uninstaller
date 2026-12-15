@@ -20,9 +20,24 @@ impl TuiState {
         if self.action_running {
             return match key.code {
                 KeyCode::Esc => TuiEffect::CancelScan,
-                KeyCode::Char('q') => TuiEffect::Quit,
+                KeyCode::Char('q') => {
+                    if self.action_quit_warned {
+                        TuiEffect::Quit
+                    } else {
+                        self.action_quit_warned = true;
+                        self.action_detail =
+                            "Quit blocked mid-action: cancelling (press q again to force quit)"
+                                .into();
+                        self.status_msg = "Cancelling pending action...".into();
+                        TuiEffect::CancelScan
+                    }
+                }
                 _ => TuiEffect::None,
             };
+        }
+
+        if !matches!(self.popup, Popup::None) {
+            return self.handle_popup_key(key);
         }
 
         let active_tab_scanning = match self.active_screen {
@@ -34,6 +49,14 @@ impl TuiState {
             },
         };
         if active_tab_scanning {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                return match key.code {
+                    KeyCode::Char('h') => self.open_tool_screen(ToolScreen::Health),
+                    KeyCode::Char('r') => self.open_tool_screen(ToolScreen::Restore),
+                    KeyCode::Char('t') => self.open_tool_screen(ToolScreen::Trash),
+                    _ => TuiEffect::None,
+                };
+            }
             return match key.code {
                 KeyCode::Esc => {
                     if self.active_screen == Some(ToolScreen::Health) {
@@ -43,12 +66,19 @@ impl TuiState {
                     TuiEffect::CancelScan
                 }
                 KeyCode::Char('q') => TuiEffect::Quit,
+                KeyCode::Tab | KeyCode::Char('u') if self.active_screen.is_none() => {
+                    self.toggle_tab()
+                }
+                KeyCode::Char('?') => {
+                    self.popup = Popup::Help;
+                    TuiEffect::None
+                }
+                KeyCode::Char('z') => {
+                    self.popup = Popup::Settings { cursor: 0 };
+                    TuiEffect::None
+                }
                 _ => TuiEffect::None,
             };
-        }
-
-        if !matches!(self.popup, Popup::None) {
-            return self.handle_popup_key(key);
         }
 
         if self.filter_active {
@@ -145,7 +175,7 @@ impl TuiState {
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 let rows = self.visible_rows();
-                self.enter_selected(&rows, guard)
+                self.enter_selected(&rows)
             }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Char('<') => {
                 if self.active_screen.is_none() {
@@ -175,6 +205,16 @@ impl TuiState {
                 self.clear_filter();
                 self.cursor = 0;
                 let home = self.paths.home.clone();
+                if self.saved_fs_context.is_some() {
+                    let restore_eff = self.restore_saved_fs_context();
+                    if self.navigate_to_fs_path(&home) {
+                        return restore_eff;
+                    }
+                    if self.fs_scanning && home.starts_with(&self.scan_root) {
+                        self.pending_fs_target = Some(home);
+                        return restore_eff;
+                    }
+                }
                 if self.navigate_to_fs_path(&home) {
                     return TuiEffect::None;
                 }
@@ -182,6 +222,7 @@ impl TuiState {
                     self.pending_fs_target = Some(home);
                     return TuiEffect::None;
                 }
+                self.saved_fs_context = None;
                 self.fs_trail.clear();
                 self.fs_cursor_history.clear();
                 self.scan_root = home.clone();
@@ -324,14 +365,14 @@ impl TuiState {
                 }
                 TuiEffect::None
             }
-            KeyCode::Char('R') => {
-                match self.active_screen {
-                    Some(ToolScreen::Trash) => self.prepare_restore_trash(),
-                    Some(ToolScreen::Restore) => self.prepare_restore_backup(guard),
-                    _ => {}
+            KeyCode::Char('R') => match self.active_screen {
+                Some(ToolScreen::Trash) => {
+                    self.prepare_restore_trash();
+                    TuiEffect::None
                 }
-                TuiEffect::None
-            }
+                Some(ToolScreen::Restore) => self.prepare_restore_backup(),
+                _ => TuiEffect::None,
+            },
             KeyCode::Char('P') => {
                 if self.active_screen == Some(ToolScreen::Restore) {
                     self.prepare_prune_backups();

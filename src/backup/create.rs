@@ -1,7 +1,7 @@
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,6 +46,7 @@ pub struct BackupSummary {
     pub created_unix_secs: u64,
     pub entry_count: usize,
     pub archive_size_bytes: u64,
+    pub inspect_error: Option<String>,
 }
 
 fn sanitize_filename_part(raw: &str) -> String {
@@ -67,19 +68,36 @@ fn sanitize_filename_part(raw: &str) -> String {
     }
 }
 
-fn unique_archive_path(dir: &Path, target: &str, ts: u64) -> PathBuf {
+fn try_reserve_archive(path: PathBuf) -> Result<Option<(PathBuf, File)>> {
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(file) => Ok(Some((path, file))),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(SmflError::Io(e)),
+    }
+}
+
+fn reserve_archive_file(dir: &Path, target: &str, ts: u64) -> Result<(PathBuf, File)> {
     let base = sanitize_filename_part(target);
-    let first = dir.join(format!("{base}-{ts}.tar.gz"));
-    if !first.exists() {
-        return first;
+    if let Some(res) = try_reserve_archive(dir.join(format!("{base}-{ts}.tar.gz")))? {
+        return Ok(res);
     }
     for n in 1..1000u32 {
-        let candidate = dir.join(format!("{base}-{ts}-{n}.tar.gz"));
-        if !candidate.exists() {
-            return candidate;
+        if let Some(res) = try_reserve_archive(dir.join(format!("{base}-{ts}-{n}.tar.gz")))? {
+            return Ok(res);
         }
     }
-    dir.join(format!("{base}-{ts}-{}.tar.gz", std::process::id()))
+    let pid = std::process::id();
+    if let Some(res) = try_reserve_archive(dir.join(format!("{base}-{ts}-{pid}.tar.gz")))? {
+        return Ok(res);
+    }
+    for n in 1..64u32 {
+        if let Some(res) = try_reserve_archive(dir.join(format!("{base}-{ts}-{pid}-{n}.tar.gz")))? {
+            return Ok(res);
+        }
+    }
+    Err(SmflError::Backup(
+        "failed reserving unique backup archive path".into(),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,9 +237,9 @@ pub fn create_backup(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let archive_path = unique_archive_path(&backup_dir, target, ts);
+    let (archive_path, file) = reserve_archive_file(&backup_dir, target, ts)?;
 
-    let write_res = write_backup_archive(&archive_path, &backup_dir, target, ts, &items);
+    let write_res = write_backup_archive(file, &archive_path, &backup_dir, target, ts, &items);
     if write_res.is_err() {
         let _ = std::fs::remove_file(&archive_path);
     }
@@ -230,13 +248,13 @@ pub fn create_backup(
 }
 
 fn write_backup_archive(
+    file: File,
     archive_path: &Path,
     backup_dir: &Path,
     target: &str,
     ts: u64,
     items: &[(PathBuf, BackupEntry)],
 ) -> Result<()> {
-    let file = File::create(archive_path)?;
     let enc = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(enc);
     builder.follow_symlinks(false);

@@ -57,6 +57,7 @@ pub(super) struct WalkCtx<'a> {
     pub(super) scan_root: &'a Path,
     pub(super) paths: &'a SystemPaths,
     pub(super) cancel: &'a AtomicBool,
+    pub(super) error_abort: &'a AtomicBool,
     #[cfg(unix)]
     pub(super) seen_inodes: ShardedIdSet,
     #[cfg(unix)]
@@ -66,6 +67,10 @@ pub(super) struct WalkCtx<'a> {
 }
 
 impl WalkCtx<'_> {
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.error_abort.load(Ordering::Relaxed)
+    }
+
     pub(super) fn record_path(&self, path: &Path) {
         let count = self.stats.items_scanned.load(Ordering::Relaxed);
         if count.is_multiple_of(128)
@@ -107,7 +112,10 @@ pub(super) fn meta_mtime_secs(meta: &std::fs::Metadata) -> u64 {
 }
 
 pub(super) fn should_skip_virtual_dir(path: &Path, scan_root: &Path) -> bool {
-    if VIRTUAL_KERNEL_ROOTS.iter().any(|v| path == Path::new(v)) {
+    if VIRTUAL_KERNEL_ROOTS
+        .iter()
+        .any(|v| path == Path::new(v) && !scan_root.starts_with(v))
+    {
         return true;
     }
     if SKIPPED_MOUNT_ROOTS

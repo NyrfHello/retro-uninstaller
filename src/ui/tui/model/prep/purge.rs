@@ -50,16 +50,16 @@ impl TuiState {
         self.open_confirm_purge_app_with_deps(app_name, running_procs, Vec::new(), Vec::new());
     }
 
-    pub fn open_confirm_purge_app_with_deps(
+    pub fn open_confirm_purge_app_with_preflight(
         &mut self,
         app_name: &str,
         running_procs: Vec<RunningProcess>,
         required_by: Vec<String>,
         removal_preview: Vec<String>,
+        references: Vec<ConfigReference>,
     ) {
         if let Some(app) = self.apps.iter().find(|a| a.name == app_name) {
             let query = ScanQuery::from_packages(&app.name, &app.packages);
-            let references = scan_config_references(&query, &self.paths);
             let direct_procs: Vec<RunningProcess> = running_procs
                 .into_iter()
                 .filter(|p| is_direct_process_match(p, &query.terms))
@@ -81,12 +81,34 @@ impl TuiState {
         }
     }
 
-    pub fn open_confirm_purge_batch_with_deps(
+    pub fn open_confirm_purge_app_with_deps(
+        &mut self,
+        app_name: &str,
+        running_procs: Vec<RunningProcess>,
+        required_by: Vec<String>,
+        removal_preview: Vec<String>,
+    ) {
+        let Some(app) = self.apps.iter().find(|a| a.name == app_name) else {
+            return;
+        };
+        let query = ScanQuery::from_packages(&app.name, &app.packages);
+        let references = scan_config_references(&query, &self.paths);
+        self.open_confirm_purge_app_with_preflight(
+            app_name,
+            running_procs,
+            required_by,
+            removal_preview,
+            references,
+        );
+    }
+
+    pub fn open_confirm_purge_batch_with_preflight(
         &mut self,
         app_names: &[String],
         running_procs: Vec<RunningProcess>,
         required_by: Vec<String>,
         removal_preview: Vec<String>,
+        references: Vec<ConfigReference>,
     ) {
         let apps: Vec<AppFootprint> = self
             .apps
@@ -98,20 +120,10 @@ impl TuiState {
             return;
         }
         let mut combined_terms: BTreeSet<String> = BTreeSet::new();
-        let mut references: Vec<ConfigReference> = Vec::new();
         for app in &apps {
             let q = ScanQuery::from_packages(&app.name, &app.packages);
             for t in &q.terms {
                 combined_terms.insert(t.clone());
-            }
-            for r in scan_config_references(&q, &self.paths) {
-                if !references.iter().any(|existing| {
-                    existing.path == r.path
-                        && existing.line_number == r.line_number
-                        && existing.line_preview == r.line_preview
-                }) {
-                    references.push(r);
-                }
             }
         }
         let terms_vec: Vec<String> = combined_terms.into_iter().collect();
@@ -133,5 +145,38 @@ impl TuiState {
             clean_mimeapps,
             scroll: 0,
         };
+    }
+
+    pub fn open_confirm_purge_batch_with_deps(
+        &mut self,
+        app_names: &[String],
+        running_procs: Vec<RunningProcess>,
+        required_by: Vec<String>,
+        removal_preview: Vec<String>,
+    ) {
+        let mut references: Vec<ConfigReference> = Vec::new();
+        for app in self
+            .apps
+            .iter()
+            .filter(|a| app_names.iter().any(|n| n == &a.name))
+        {
+            let q = ScanQuery::from_packages(&app.name, &app.packages);
+            for r in scan_config_references(&q, &self.paths) {
+                if !references.iter().any(|existing| {
+                    existing.path == r.path
+                        && existing.line_number == r.line_number
+                        && existing.line_preview == r.line_preview
+                }) {
+                    references.push(r);
+                }
+            }
+        }
+        self.open_confirm_purge_batch_with_preflight(
+            app_names,
+            running_procs,
+            required_by,
+            removal_preview,
+            references,
+        );
     }
 }

@@ -103,17 +103,24 @@ pub(super) fn draw_breadcrumb(
         && state.filter_deep;
     let cursor_extra = usize::from(state.filter_active);
     let deep_extra = if show_deep { 7 } else { 0 };
-    let max_query_chars = (area.width as usize).saturating_sub(18 + cursor_extra + deep_extra);
+    let status_reserve = if state.status_msg.is_empty() {
+        0
+    } else {
+        (2 + state.status_msg.chars().count()).min((area.width as usize) / 2)
+    };
+    let max_query_chars =
+        (area.width as usize).saturating_sub(18 + cursor_extra + deep_extra + status_reserve);
     let shown_query = truncate_left(&state.filter_query, max_query_chars);
     // "[Find: " (7) + shown_query + cursor + "] [f]" (5) + optional " [deep]" (7)
     let find_len = 12 + cursor_extra + deep_extra + shown_query.chars().count();
-    let max_loc_chars = (area.width as usize).saturating_sub(find_len + 6);
+    let max_loc_chars = (area.width as usize).saturating_sub(find_len + status_reserve + 6);
     let prefix = if max_loc_chars >= 4 {
         format!(" --- {} ", truncate_left(&loc, max_loc_chars))
     } else {
         " --- ".to_string()
     };
 
+    let prefix_len = prefix.chars().count();
     let mut spans = vec![Span::styled(
         prefix,
         Style::default()
@@ -154,9 +161,19 @@ pub(super) fn draw_breadcrumb(
         ));
     }
 
-    if !state.status_msg.is_empty() {
+    let used_width = prefix_len + find_len;
+    if !state.status_msg.is_empty() && (area.width as usize) > used_width + 2 {
+        let avail = (area.width as usize).saturating_sub(used_width + 2);
+        let msg = if state.status_msg.chars().count() <= avail {
+            state.status_msg.clone()
+        } else if avail <= 3 {
+            ".".repeat(avail)
+        } else {
+            let head: String = state.status_msg.chars().take(avail - 3).collect();
+            format!("{head}...")
+        };
         spans.push(Span::styled(
-            format!("  {}", state.status_msg),
+            format!("  {msg}"),
             Style::default().fg(theme.fg),
         ));
     }

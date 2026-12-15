@@ -16,11 +16,27 @@ use crate::ui::prompt::ask_yes_no;
 use super::create::{BackupManifest, BackupSummary, MANIFEST_NAME, parse_manifest_from_entry};
 
 pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
-    if !archive_path.exists() {
-        return Err(SmflError::NotFound(format!(
-            "backup archive not found: {}",
-            archive_path.display()
-        )));
+    match std::fs::symlink_metadata(archive_path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(SmflError::SafetyViolation {
+                path: archive_path.to_path_buf(),
+                reason: "refusing to inspect symlink backup archive".into(),
+            });
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(SmflError::InvalidTarget(format!(
+                "'{}' is not a regular .tar.gz rollback archive",
+                archive_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SmflError::NotFound(format!(
+                "backup archive not found: {}",
+                archive_path.display()
+            )));
+        }
+        Err(e) => return Err(SmflError::Io(e)),
     }
     let file = File::open(archive_path)?;
     let dec = GzDecoder::new(file);
@@ -40,19 +56,7 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupManifest> {
 }
 
 pub(super) fn inspect_backup_for_listing(archive_path: &Path) -> Result<BackupManifest> {
-    let file = File::open(archive_path)?;
-    let dec = GzDecoder::new(file);
-    let mut archive = Archive::new(dec);
-    for entry_res in archive.entries()?.take(4) {
-        let entry = entry_res?;
-        let path = entry.path()?;
-        if path.as_ref() == Path::new(MANIFEST_NAME) {
-            return parse_manifest_from_entry(entry);
-        }
-    }
-    Err(SmflError::Restore(
-        "backup archive is missing .smfl-manifest.json header".into(),
-    ))
+    inspect_backup(archive_path)
 }
 
 fn is_backup_archive_file(path: &Path, meta: &std::fs::Metadata) -> bool {
@@ -101,10 +105,11 @@ pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let (target, created_unix_secs, entry_count) = match inspect_backup_for_listing(&path) {
-                Ok(m) => (m.target, m.created_unix_secs, m.entries.len()),
-                Err(_) => (file_name.clone(), mtime_secs, 0),
-            };
+            let (target, created_unix_secs, entry_count, inspect_error) =
+                match inspect_backup_for_listing(&path) {
+                    Ok(m) => (m.target, m.created_unix_secs, m.entries.len(), None),
+                    Err(err) => (file_name.clone(), mtime_secs, 0, Some(err.to_string())),
+                };
             out.push(BackupSummary {
                 archive_path: path,
                 file_name,
@@ -112,6 +117,7 @@ pub fn list_backups(paths: &SystemPaths) -> Result<Vec<BackupSummary>> {
                 created_unix_secs,
                 entry_count,
                 archive_size_bytes: meta.len(),
+                inspect_error,
             });
         }
     }
@@ -203,17 +209,31 @@ pub fn list_backups_cmd<R: BufRead, W: Write>(ctx: &mut AppContext<'_, R, W>) ->
     }
 
     let mut total_bytes = 0u64;
+    let mut corrupt_count = 0usize;
     for (idx, b) in backups.iter().enumerate() {
         total_bytes = total_bytes.saturating_add(b.archive_size_bytes);
-        ctx.printer.line(&format!(
-            "  [{:>2}] {}  {:>9}  {} ({} path(s)) -> {}",
-            idx + 1,
-            format_unix_timestamp(b.created_unix_secs),
-            format_bytes(b.archive_size_bytes),
-            b.target,
-            b.entry_count,
-            ctx.paths.display_path(&b.archive_path)
-        ))?;
+        if let Some(ref err) = b.inspect_error {
+            corrupt_count += 1;
+            ctx.printer.line(&format!(
+                "  [{:>2}] {}  {:>9}  {} [CORRUPT/UNREADABLE: {}] -> {}",
+                idx + 1,
+                format_unix_timestamp(b.created_unix_secs),
+                format_bytes(b.archive_size_bytes),
+                b.target,
+                err,
+                ctx.paths.display_path(&b.archive_path)
+            ))?;
+        } else {
+            ctx.printer.line(&format!(
+                "  [{:>2}] {}  {:>9}  {} ({} path(s)) -> {}",
+                idx + 1,
+                format_unix_timestamp(b.created_unix_secs),
+                format_bytes(b.archive_size_bytes),
+                b.target,
+                b.entry_count,
+                ctx.paths.display_path(&b.archive_path)
+            ))?;
+        }
     }
     ctx.printer.separator()?;
     ctx.printer.info(&format!(
@@ -221,6 +241,11 @@ pub fn list_backups_cmd<R: BufRead, W: Write>(ctx: &mut AppContext<'_, R, W>) ->
         backups.len(),
         format_bytes(total_bytes)
     ))?;
+    if corrupt_count > 0 {
+        ctx.printer.warn(&format!(
+            "{corrupt_count} backup archive(s) could not be read or are missing a valid manifest."
+        ))?;
+    }
     ctx.printer.substep("Restore: smfl restore <archive>")?;
     ctx.printer
         .substep("Prune old backups: smfl backups prune --keep 5")?;
