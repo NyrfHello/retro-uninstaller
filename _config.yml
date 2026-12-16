@@ -1,6 +1,24 @@
 theme: jekyll-theme-midnight
 title: smfl (storage manager for linux)
 description: storage manager for linux. made with rust to spot heavy apps in a size-sorted list, explore disk usage, clean leftovers, and .tar.gz rollback.
+lang: en-US
 
 kramdown:
   parse_block_html: true
+
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
+  - jekyll-relative-links
+
+kramdown:
+  input: GFM
+  parse_block_html: true
+  syntax_highlighter: rouge
+
+exclude:
+  - src/
+  - target/
+  - Cargo.toml
+  - Cargo.lock
+  - LICENSE
