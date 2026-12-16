@@ -1,5 +1,3 @@
-## smfl (storage manager for linux)
-
 <div align="center">
   <img width="520" alt="smfl: Storage Manager For Linux" src="https://github.com/user-attachments/assets/24804cbb-78ea-40af-a02c-41752750c0d0" />
   <br />
