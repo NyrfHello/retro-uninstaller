@@ -44,7 +44,7 @@
 ## Preview
 
 <div align="center">
-  <img width="1175" height="694" alt="tui" src="https://github.com/user-attachments/assets/b4742eba-286d-4400-a49b-00fac380e2c1" />
+  <img width="100%" alt="tui" src="https://github.com/user-attachments/assets/b4742eba-286d-4400-a49b-00fac380e2c1" />
 </div>
 
 ---
